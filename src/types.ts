@@ -2,7 +2,10 @@ export type BlackboardEntryType =
   | 'root_intent'
   | 'user_impulse'
   | 'steering_summary'
+  | 'plan_anchor'
   | 'pending_tool'
+  | 'surface_log'
+  | 'system_error'
   | 'fact'
   | 'hypothesis'
   | 'tool_result'
@@ -33,6 +36,14 @@ export interface BlackboardWriteInput {
   timestamp?: number;
 }
 
+export interface ActiveSiblingInfo {
+  id: string;
+  baseEpoch: number;
+  energy: number;
+  focusPrompt: string;
+  runningMs: number;
+}
+
 export interface ThoughtPacket {
   id: string;
   parentId: string | null;
@@ -43,6 +54,7 @@ export interface ThoughtPacket {
   focusPrompt: string;
   contextTags: string[];
   pinnedEntryIds?: string[];
+  activeSiblings?: ActiveSiblingInfo[];
 }
 
 export interface InjectUserInputResult {
@@ -52,7 +64,7 @@ export interface InjectUserInputResult {
 
 export type WritableEntryType = Exclude<
   BlackboardEntryType,
-  'root_intent' | 'user_impulse' | 'pending_tool'
+  'root_intent' | 'user_impulse' | 'pending_tool' | 'surface_log' | 'system_error'
 >;
 
 export interface WriteBoardAction {
@@ -152,7 +164,8 @@ export interface LLMProvider {
   infer(
     packet: ThoughtPacket,
     blackboardSlice: BlackboardEntry[],
-    tools: ToolDescriptor[]
+    tools: ToolDescriptor[],
+    signal?: AbortSignal
   ): Promise<ThoughtAction[]>;
 }
 

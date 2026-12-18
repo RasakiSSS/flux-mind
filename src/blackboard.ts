@@ -4,6 +4,7 @@ export interface BlackboardOptions {
   halfLifeMs?: number;
   salienceFloor?: number;
   maxPinnedImpulses?: number;
+  maxPinnedSurfaceLogs?: number;
 }
 
 export type BlackboardWriteListener = (
@@ -59,6 +60,7 @@ export class Blackboard {
   private readonly halfLifeMs: number;
   private readonly salienceFloor: number;
   private readonly maxPinnedImpulses: number;
+  private readonly maxPinnedSurfaceLogs: number;
   private readonly entries: BlackboardEntry[] = [];
   private readonly entryMap = new Map<string, BlackboardEntry>();
   private readonly supersededIds = new Set<string>();
@@ -68,6 +70,7 @@ export class Blackboard {
     this.halfLifeMs = Math.max(1000, options.halfLifeMs ?? 30_000);
     this.salienceFloor = clamp(options.salienceFloor ?? 0.05, 0.01, 0.5);
     this.maxPinnedImpulses = Math.max(1, options.maxPinnedImpulses ?? 5);
+    this.maxPinnedSurfaceLogs = Math.max(0, options.maxPinnedSurfaceLogs ?? 2);
   }
 
   getHalfLifeMs(): number {
@@ -117,10 +120,10 @@ export class Blackboard {
       else rawSupersedes.push(input.supersedes);
     }
 
-    // Automatically supersede previous active steering_summary entries when a new one is written.
-    if (input.type === 'steering_summary') {
+    // Automatically supersede previous active steering_summary or plan_anchor entries when a new one is written.
+    if (input.type === 'steering_summary' || input.type === 'plan_anchor') {
       for (const prev of this.entries) {
-        if (prev.type === 'steering_summary' && !this.supersededIds.has(prev.id)) {
+        if (prev.type === input.type && !this.supersededIds.has(prev.id)) {
           rawSupersedes.push(prev.id);
         }
       }
@@ -132,9 +135,15 @@ export class Blackboard {
         ? 1.0
         : input.type === 'steering_summary'
           ? 0.98
-          : input.type === 'pending_tool'
-            ? 0.9
-            : 0.75;
+          : input.type === 'plan_anchor'
+            ? 0.97
+            : input.type === 'system_error'
+              ? 0.94
+              : input.type === 'surface_log'
+                ? 0.92
+                : input.type === 'pending_tool'
+                  ? 0.9
+                  : 0.75;
 
     const entry: BlackboardEntry = {
       id,
@@ -229,6 +238,9 @@ export class Blackboard {
     if (entry.type === 'user_impulse' && !this.supersededIds.has(entry.id)) return 1.0;
     if (entry.type === 'steering_summary' && !this.supersededIds.has(entry.id)) {
       return Math.max(0.95, entry.salience);
+    }
+    if (entry.type === 'plan_anchor' && !this.supersededIds.has(entry.id)) {
+      return Math.max(0.96, entry.salience);
     }
     if (entry.type === 'pending_tool' && !this.supersededIds.has(entry.id)) {
       return entry.salience;
@@ -325,6 +337,34 @@ export class Blackboard {
       }
     }
 
+    // 4) Pin active plan_anchor (non-decaying long-horizon blueprint & progress ledger).
+    if (pinned.length < maxEntries) {
+      const activePlans = active.filter(
+        (e) => e.type === 'plan_anchor' && !pinnedIds.has(e.id)
+      );
+      if (activePlans.length > 0) {
+        const latestPlan = activePlans[activePlans.length - 1]!;
+        pinned.push(project(latestPlan));
+        pinnedIds.add(latestPlan.id);
+      }
+    }
+
+    // 5) Pin latest active surface_log entries within remaining maxEntries capacity so subsequent
+    //    thoughts retain continuity with what has already been surfaced to the user.
+    if (this.maxPinnedSurfaceLogs > 0 && pinned.length < maxEntries) {
+      const surfaceLogs = active.filter(
+        (e) => e.type === 'surface_log' && !pinnedIds.has(e.id)
+      );
+      if (surfaceLogs.length > 0) {
+        const capacity = Math.min(this.maxPinnedSurfaceLogs, maxEntries - pinned.length);
+        const recentSurfaces = surfaceLogs.slice(-capacity);
+        for (const item of recentSurfaces) {
+          pinned.push(project(item));
+          pinnedIds.add(item.id);
+        }
+      }
+    }
+
     if (pinned.length >= maxEntries) {
       return pinned;
     }
@@ -352,7 +392,8 @@ export class Blackboard {
 
       const epochBonus = entry.epoch === this.epoch ? 0.05 : 0;
       const pendingBonus = entry.type === 'pending_tool' ? 0.15 : 0;
-      const score = entry.salience * 0.6 + tagScore * 0.4 + epochBonus + pendingBonus;
+      const errorBonus = entry.type === 'system_error' ? 0.18 : 0;
+      const score = entry.salience * 0.6 + tagScore * 0.4 + epochBonus + pendingBonus + errorBonus;
       scored.push({ entry, score });
     }
 

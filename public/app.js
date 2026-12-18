@@ -54,6 +54,8 @@ const el = {
   timescaleWrap: document.getElementById('timescale-wrap'),
   timescaleSlider: document.getElementById('timescale-slider'),
   timescaleValue: document.getElementById('timescale-value'),
+  budgetWrap: document.getElementById('budget-wrap'),
+  budgetSelect: document.getElementById('budget-select'),
   epochBadge: document.getElementById('epoch-badge'),
   epochValue: document.getElementById('epoch-value'),
   engineStatePill: document.getElementById('engine-state-pill'),
@@ -121,6 +123,7 @@ const state = {
   mode: 'mock',
   scenario: 's2',
   timeScale: 6,
+  liveBudget: 100,
   hasStarted: false,
   isActive: false,
   epoch: 1,
@@ -406,8 +409,8 @@ function updateSendButtonAppearance() {
     el.btnSend.classList.add('impulse-mode');
     el.chatInput.classList.add('impulse-ready');
   } else if (state.hasStarted) {
-    el.btnSend.textContent = '⚡ 追加插话（延续黑板）';
-    el.btnSend.classList.add('impulse-mode');
+    el.btnSend.textContent = '💬 继续对话（延续记忆）';
+    el.btnSend.classList.remove('impulse-mode');
     el.chatInput.classList.remove('impulse-ready');
   } else {
     el.btnSend.textContent = '▶ 启动意识流';
@@ -1775,6 +1778,7 @@ function computeDynamicSalience(entry, isSuperseded, halfLifeMs, now) {
   if (entry.type === 'root_intent') return 1.0;
   if (!isSuperseded && entry.type === 'user_impulse') return 1.0;
   if (!isSuperseded && entry.type === 'steering_summary') return Math.max(0.95, entry.salience ?? 0.98);
+  if (!isSuperseded && entry.type === 'plan_anchor') return Math.max(0.96, entry.salience ?? 0.97);
   if (!isSuperseded && entry.type === 'pending_tool') return entry.salience ?? 0.9;
 
   const base = typeof entry.salience === 'number' ? entry.salience : 0.75;
@@ -1809,7 +1813,8 @@ function renderBlackboard() {
     const isPinnedType =
       entry.type === 'root_intent' ||
       entry.type === 'user_impulse' ||
-      entry.type === 'steering_summary';
+      entry.type === 'steering_summary' ||
+      entry.type === 'plan_anchor';
     if (isPinnedType && !isSup) {
       pinnedEntries.push(entry);
     } else {
@@ -1834,7 +1839,10 @@ function renderBlackboard() {
       root_intent: 'cyan',
       user_impulse: 'amber',
       steering_summary: 'amber',
+      plan_anchor: 'purple',
       pending_tool: 'amber',
+      surface_log: 'cyan',
+      system_error: 'red',
       tool_result: 'blue',
       fact: 'emerald',
       hypothesis: 'purple',
@@ -1872,6 +1880,9 @@ function renderBlackboard() {
             <span>E${entry.epoch}</span>
             ${isSup ? '<span class="pill-tag red">已废止</span>' : ''}
             ${entry.type === 'pending_tool' && !isSup ? '<span class="pill-tag amber">⏳ 执行中</span>' : ''}
+            ${entry.type === 'plan_anchor' && !isSup ? '<span class="pill-tag purple">🗺 蓝图锚点</span>' : ''}
+            ${entry.type === 'surface_log' && !isSup ? '<span class="pill-tag cyan">💬 已回复</span>' : ''}
+            ${entry.type === 'system_error' && !isSup ? '<span class="pill-tag red">⚠ 异常</span>' : ''}
           </div>
           ${
             canSupersede
@@ -2001,7 +2012,7 @@ function startNewSession(promptText) {
     prompt,
     mode: state.mode,
     scenario: state.scenario,
-    energy: 100,
+    energy: state.mode === 'live' ? state.liveBudget : 100,
     timeScale: state.timeScale,
   });
 }
@@ -2013,7 +2024,12 @@ function sendImpulse(text) {
     startNewSession(clean);
     return;
   }
-  sendWs({ type: 'impulse', text: clean });
+  const payload = { type: 'impulse', text: clean };
+  // In Live post-quiescence continuation, scale follow-up turn energy with selected budget tier.
+  if (state.mode === 'live' && !state.isActive && state.liveBudget > 100) {
+    payload.energy = Math.min(state.liveBudget, 200);
+  }
+  sendWs(payload);
 }
 
 function applyModePresets(mode) {
@@ -2044,6 +2060,7 @@ function bindUiEvents() {
     el.modeLiveBtn.classList.remove('active');
     el.scenarioWrap.style.display = 'inline-flex';
     el.timescaleWrap.style.display = 'inline-flex';
+    if (el.budgetWrap) el.budgetWrap.style.display = 'none';
     applyModePresets('mock');
   });
 
@@ -2060,8 +2077,15 @@ function bindUiEvents() {
     el.modeMockBtn.classList.remove('active');
     el.scenarioWrap.style.display = 'none';
     el.timescaleWrap.style.display = 'none';
+    if (el.budgetWrap) el.budgetWrap.style.display = 'inline-flex';
     applyModePresets('live');
-    showToast(`已切换至 Live 自我分析模式（模型：${state.config.defaultModel} · 沙箱工具 ws_*）`, 2800);
+    showToast(`已切换至 Live 模式（模型：${state.config.defaultModel} · 预算 ${state.liveBudget} · 沙箱工具 ws_*）`, 2800);
+  });
+
+  el.budgetSelect?.addEventListener('change', () => {
+    const val = Number(el.budgetSelect.value);
+    state.liveBudget = Number.isFinite(val) && val >= 50 ? val : 100;
+    showToast(`Live 单轮任务预算已设为 ${state.liveBudget}（约 ${Math.floor(state.liveBudget / 10)} 步串行接力）`, 2200);
   });
 
   el.scenarioSelect.addEventListener('change', () => {

@@ -1,6 +1,6 @@
 {
   "name": "flux-mind",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "Leaderless, one-shot, full-duplex interruptible consciousness-stream Agent runtime kernel",
   "private": true,
   "type": "module",
@@ -13,7 +13,9 @@
     "test:s4": "tsx src/test-sprint4.ts",
     "test:s5": "tsx src/test-sprint5.ts",
     "test:hotfix": "tsx src/test-hotfix.ts",
-    "test": "tsc --noEmit && node --check public/app.js && npm run demo:mock && npm run demo:s2 && npm run test:s3 && npm run test:s4 && npm run test:s5 && npm run test:hotfix",
+    "test:v1.1": "tsx src/test-v1.1.ts",
+    "test:v1.2": "tsx src/test-v1.2.ts",
+    "test": "tsc --noEmit && node --check public/app.js && npm run demo:mock && npm run demo:s2 && npm run test:s3 && npm run test:s4 && npm run test:s5 && npm run test:hotfix && npm run test:v1.1 && npm run test:v1.2",
     "server": "tsx src/server.ts"
   },
   "dependencies": {

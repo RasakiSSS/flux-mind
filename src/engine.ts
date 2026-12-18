@@ -4,6 +4,7 @@ import { bigramDiceSimilarity, SurfaceGate } from './gate.js';
 import { ResonanceEngine } from './resonance.js';
 import { canonicalizeArgs, ToolRegistry } from './tools.js';
 import type {
+  ActiveSiblingInfo,
   BlackboardEntry,
   BlackboardEntryType,
   DispatchToolAction,
@@ -16,6 +17,7 @@ import type {
   SpawnAction,
   SurfaceAction,
   SurfaceOutput,
+  SurfaceUrgency,
   ThoughtAction,
   ThoughtPacket,
   ToolEffect,
@@ -71,6 +73,9 @@ const CONTROL_PLANE_ENTRY_TYPES = new Set<BlackboardEntryType>([
   'root_intent',
   'user_impulse',
   'steering_summary',
+  'plan_anchor',
+  'surface_log',
+  'system_error',
 ]);
 
 export interface ToolDispatchJob {
@@ -301,10 +306,15 @@ export interface FluxEngineOptions {
   maxPinnedImpulses?: number;
   defaultImpulseEnergy?: number;
   maxSessionEnergy?: number;
+  autoReplenishOnIdle?: boolean;
+  maxReplenishedSessionEnergy?: number;
+  preserveSerialRelayEnergy?: boolean;
   resonanceEnergyPool?: number;
   resonanceRules?: ResonanceRule[];
   enableQuiescenceGuard?: boolean;
   quiescenceGuardEnergy?: number;
+  echoSurfaceToBoard?: boolean;
+  echoErrorToBoard?: boolean;
   maxQueueEpochLag?: number;
   impulseDedupWindowMs?: number;
   toolDedupTtlMs?: number;
@@ -335,10 +345,15 @@ export class FluxEngine {
   private readonly maxConcurrency: number;
   private readonly maxSliceEntries: number;
   private readonly defaultImpulseEnergy: number;
-  private readonly maxSessionEnergy: number;
+  private maxSessionEnergy: number;
+  private readonly autoReplenishOnIdle: boolean;
+  private readonly maxReplenishedSessionEnergy: number;
+  private readonly preserveSerialRelayEnergy: boolean;
   private readonly thoughtDedupThreshold: number;
   private readonly enableQuiescenceGuard: boolean;
   private readonly quiescenceGuardEnergy: number;
+  private readonly echoSurfaceToBoard: boolean;
+  private readonly echoErrorToBoard: boolean;
   private readonly maxQueueEpochLag: number;
   private readonly impulseDedupWindowMs: number;
   private readonly traceFilePath: string | null;
@@ -347,14 +362,24 @@ export class FluxEngine {
   private readonly onLogLine?: (formattedLine: string, event: TraceEvent) => void;
 
   private readonly startedAt = Date.now();
+  private readonly abortController = new AbortController();
   private readonly queue: QueuedThought[] = [];
   private readonly activeThoughtMap = new Map<string, ThoughtPacket>();
+  private readonly activeThoughtStartedAt = new Map<string, number>();
   private readonly recentFocusByEpoch = new Map<
     number,
     Array<{ thoughtId: string; normalized: string; raw: string }>
   >();
   private readonly entryWriteSeq = new Map<string, number>();
   private readonly lastSurfacePassSeqByEpoch = new Map<number, number>();
+  private readonly lastSurfaceUrgencyByEpoch = new Map<number, SurfaceUrgency>();
+  private readonly lastEnergyDropSeqByEpoch = new Map<number, number>();
+  private readonly lastThoughtDieRemEnergyByEpoch = new Map<number, number>();
+  private readonly energyNoticeEmittedSeqByEpoch = new Map<number, number>();
+  private readonly thoughtErrorsByEpoch = new Map<
+    number,
+    Array<{ thoughtId: string; focusPrompt: string; error: string; seq: number }>
+  >();
   private readonly quiescenceGuardFiredEpochs = new Set<number>();
   private readonly recentImpulses: Array<{
     normalized: string;
@@ -365,6 +390,8 @@ export class FluxEngine {
   }> = [];
   private readonly traceEvents: TraceEvent[] = [];
   private readonly quiescenceWaiters: Array<() => void> = [];
+
+  private disposed = false;
 
   private thoughtSeq = 0;
   private dispatchSeq = 0;
@@ -394,9 +421,17 @@ export class FluxEngine {
     this.maxSliceEntries = options.maxSliceEntries ?? 12;
     this.defaultImpulseEnergy = options.defaultImpulseEnergy ?? 60;
     this.maxSessionEnergy = Math.max(this.eMin, options.maxSessionEnergy ?? 500);
+    this.autoReplenishOnIdle = options.autoReplenishOnIdle === true;
+    this.maxReplenishedSessionEnergy = Math.max(
+      this.maxSessionEnergy,
+      options.maxReplenishedSessionEnergy ?? 5000
+    );
+    this.preserveSerialRelayEnergy = options.preserveSerialRelayEnergy === true;
     this.thoughtDedupThreshold = options.thoughtDedupThreshold ?? 0.85;
     this.enableQuiescenceGuard = options.enableQuiescenceGuard === true;
     this.quiescenceGuardEnergy = Math.max(this.cThink, options.quiescenceGuardEnergy ?? 20);
+    this.echoSurfaceToBoard = options.echoSurfaceToBoard !== false;
+    this.echoErrorToBoard = options.echoErrorToBoard !== false;
     this.maxQueueEpochLag = Math.max(1, options.maxQueueEpochLag ?? 2);
     this.impulseDedupWindowMs = Math.max(0, options.impulseDedupWindowMs ?? 60_000);
     this.resonanceEnergyPool = Math.max(0, options.resonanceEnergyPool ?? 120);
@@ -411,7 +446,12 @@ export class FluxEngine {
     });
     this.gate = new SurfaceGate({
       dedupWindowMs: options.dedupWindowMs ?? 8000,
-      onSurface: options.onSurface,
+      onSurface: options.onSurface
+        ? (output) => {
+            if (this.disposed) return;
+            options.onSurface?.(output);
+          }
+        : undefined,
     });
     this.toolRunner = new ToolRunner(this.tools, {
       ttlMs: options.toolDedupTtlMs ?? 5000,
@@ -425,10 +465,31 @@ export class FluxEngine {
 
     // Track monotonic write order & attach associative resonance listener to blackboard writes.
     this.blackboard.onWrite((entry, activeEntries) => {
+      if (this.disposed) return;
       this.monotonicSeq += 1;
       this.entryWriteSeq.set(entry.id, this.monotonicSeq);
       this.resonance.evaluate(entry, activeEntries);
     });
+  }
+
+  /**
+   * Permanently disposes this engine instance: aborts all in-flight LLM requests,
+   * drops queued thoughts, and silences all future trace/surface callbacks so a
+   * replaced session can never leak ghost events into a newer session.
+   */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.queue.length = 0;
+    this.abortController.abort(new Error('FluxEngine disposed'));
+    const waiters = this.quiescenceWaiters.splice(0, this.quiescenceWaiters.length);
+    for (const resolve of waiters) {
+      resolve();
+    }
+  }
+
+  isDisposed(): boolean {
+    return this.disposed;
   }
 
   getEnergyLedger(): EngineEnergyLedger {
@@ -508,6 +569,9 @@ export class FluxEngine {
   }
 
   supersedeEntry(entryId: string, reason = 'manual_memory_surgery'): { ok: boolean; error?: string } {
+    if (this.disposed) {
+      return { ok: false, error: 'Engine has been disposed.' };
+    }
     const cleanId = entryId.trim();
     if (!cleanId) {
       return { ok: false, error: 'entryId is required.' };
@@ -552,6 +616,7 @@ export class FluxEngine {
   }
 
   startIntent(prompt: string, initialEnergy = 100): string {
+    if (this.disposed) return '';
     const cleanPrompt = prompt.trim();
     const rootIntentId = `intent_${Date.now().toString(36)}`;
     this.currentRootIntentId = rootIntentId;
@@ -646,6 +711,9 @@ export class FluxEngine {
   }
 
   injectUserInput(text: string, energy = this.defaultImpulseEnergy): InjectUserInputResult {
+    if (this.disposed) {
+      return { epoch: this.blackboard.getEpoch(), deduplicated: false };
+    }
     const cleanText = text.trim();
     if (!cleanText) {
       return { epoch: this.blackboard.getEpoch(), deduplicated: false };
@@ -656,19 +724,29 @@ export class FluxEngine {
       return { epoch: this.blackboard.getEpoch(), deduplicated: false };
     }
 
+    const wasQuiescent = this.isQuiescent();
+    const isIdleFollowUp = wasQuiescent && this.autoReplenishOnIdle;
     const currentEpoch = this.blackboard.getEpoch();
     const normalized = normalizePrompt(cleanText);
     const now = Date.now();
 
-    // Idempotent duplicate impulse check: active user_impulse match OR identical to latest impulse within window.
-    const activeMatch = this.blackboard
-      .getActiveEntries()
-      .find((e) => e.type === 'user_impulse' && normalizePrompt(e.content) === normalized);
+    // Idempotent duplicate impulse check:
+    // - During active runs (or fixed-budget mode): match any active user_impulse OR recent 60s window.
+    // - After quiescence in interactive multi-turn mode: only block rapid accidental double-clicks (<= 10s),
+    //   so legitimate follow-up commands like "继续" work across turns.
+    const activeMatch = isIdleFollowUp
+      ? undefined
+      : this.blackboard
+          .getActiveEntries()
+          .find((e) => e.type === 'user_impulse' && normalizePrompt(e.content) === normalized);
     const latestRecorded = this.recentImpulses[this.recentImpulses.length - 1];
+    const effectiveDedupWindow = isIdleFollowUp
+      ? Math.min(this.impulseDedupWindowMs, 10_000)
+      : this.impulseDedupWindowMs;
     const recentMatch =
       latestRecorded &&
       latestRecorded.normalized === normalized &&
-      now - latestRecorded.timestamp <= this.impulseDedupWindowMs
+      now - latestRecorded.timestamp <= effectiveDedupWindow
         ? latestRecorded
         : undefined;
 
@@ -688,6 +766,16 @@ export class FluxEngine {
         },
       });
       return { epoch: currentEpoch, deduplicated: true };
+    }
+
+    if (isIdleFollowUp && energy >= this.eMin) {
+      const remaining = Math.max(0, this.maxSessionEnergy - this.totalEnergyInjected);
+      if (remaining < energy && this.maxSessionEnergy < this.maxReplenishedSessionEnergy) {
+        this.maxSessionEnergy = Math.min(
+          this.maxReplenishedSessionEnergy,
+          this.totalEnergyInjected + Math.floor(energy)
+        );
+      }
     }
 
     this.hasBeenActive = true;
@@ -781,13 +869,17 @@ export class FluxEngine {
       return { epoch: newEpoch, deduplicated: false };
     }
 
+    const focusPrompt = isIdleFollowUp
+      ? `上一轮已静默，用户在 epoch=${newEpoch} 发起新一轮对话/追问：“${cleanText}”。请结合黑板最新记忆（特别是 surface_log 中已向用户展示的内容与 system_error）直接响应；若属于多章节连载或分步长任务，完成当前步并写黑板锚点后，请主动利用剩余能量 spawn 下一跳持续推进，切勿半途停机。`
+      : `用户刚刚插入新指令（epoch=${newEpoch}）：“${cleanText}”。请立即校准全局排查方向：评估并废止过时假设，调度符合新指令的工具或子念头。`;
+
     const steeringPacket = this.createThoughtPacket({
       parentId: null,
       rootIntentId: this.currentRootIntentId,
       enqueuedEpoch: newEpoch,
       baseEpoch: newEpoch,
       energy: grantedEnergy,
-      focusPrompt: `用户刚刚插入新指令（epoch=${newEpoch}）：“${cleanText}”。请立即校准全局排查方向：评估并废止过时假设，调度符合新指令的工具或子念头。`,
+      focusPrompt,
       contextTags: ['user_impulse', 'steering'],
     });
 
@@ -896,7 +988,7 @@ export class FluxEngine {
   }
 
   private handleResonanceFire(rule: ResonanceRule, triggerEntry: BlackboardEntry): void {
-    if (!this.currentRootIntentId) return;
+    if (this.disposed || !this.currentRootIntentId) return;
 
     const epoch = this.blackboard.getEpoch();
     const desired = Math.floor(rule.triggerEnergy);
@@ -985,7 +1077,14 @@ export class FluxEngine {
     const list = this.recentFocusByEpoch.get(epoch);
     if (!list || list.length === 0) return null;
 
+    const candidateOrdSig = extractOrdinalSignature(normalized);
+
     for (const prev of list) {
+      // Distinct step/chapter/line-range numbers (e.g. "第 2 步" vs "第 3 步", "lines 100-200" vs "201-300")
+      // are sequential progression, never duplicate forks.
+      if (candidateOrdSig !== extractOrdinalSignature(prev.normalized)) {
+        continue;
+      }
       const similarity = bigramDiceSimilarity(normalized, prev.normalized);
       if (similarity >= this.thoughtDedupThreshold) {
         return { thoughtId: prev.thoughtId, raw: prev.raw, similarity };
@@ -1014,6 +1113,7 @@ export class FluxEngine {
   }
 
   private pump(): void {
+    if (this.disposed) return;
     let evictedAny = false;
     while (this.activeThoughts < this.maxConcurrency && this.queue.length > 0) {
       const next = this.queue.shift();
@@ -1071,6 +1171,7 @@ export class FluxEngine {
       this.totalThoughtsExecuted += 1;
       this.activeThoughtMap.set(packet.id, packet);
       thoughtStartedAt = Date.now();
+      this.activeThoughtStartedAt.set(packet.id, thoughtStartedAt);
 
       this.recordTrace({
         type: 'THOUGHT_START',
@@ -1099,11 +1200,36 @@ export class FluxEngine {
       );
       const toolDescriptors = this.tools.listDescriptors();
 
+      const nowMs = Date.now();
+      const activeSiblings: ActiveSiblingInfo[] = [];
+      for (const [otherId, otherPacket] of this.activeThoughtMap) {
+        if (otherId === packet.id) continue;
+        const otherStart = this.activeThoughtStartedAt.get(otherId) ?? nowMs;
+        activeSiblings.push({
+          id: otherPacket.id,
+          baseEpoch: otherPacket.baseEpoch,
+          energy: otherPacket.energy,
+          focusPrompt: truncate(otherPacket.focusPrompt, 120),
+          runningMs: Math.max(0, nowMs - otherStart),
+        });
+      }
+      const inferPacket: ThoughtPacket =
+        activeSiblings.length > 0 ? { ...packet, activeSiblings } : packet;
+
       try {
         // Strictly one-shot LLM inference: never await child thoughts or tools inside a Thought.
-        actions = await this.provider.infer(packet, slice, toolDescriptors);
+        actions = await this.provider.infer(
+          inferPacket,
+          slice,
+          toolDescriptors,
+          this.abortController.signal
+        );
       } catch (err) {
         inferError = err instanceof Error ? err.message : String(err);
+      }
+
+      if (this.disposed) {
+        return;
       }
 
       const currentEpochAtCompletion = this.blackboard.getEpoch();
@@ -1130,6 +1256,7 @@ export class FluxEngine {
             error: inferError,
           },
         });
+        this.recordThoughtErrorToBoard(packet, currentEpochAtCompletion, inferError);
       } else {
         const writeActions: WriteBoardAction[] = [];
         const surfaceActions: SurfaceAction[] = [];
@@ -1253,6 +1380,7 @@ export class FluxEngine {
           if (decision.passed) {
             this.monotonicSeq += 1;
             this.lastSurfacePassSeqByEpoch.set(decision.output.epoch, this.monotonicSeq);
+            this.lastSurfaceUrgencyByEpoch.set(decision.output.epoch, decision.output.urgency);
 
             this.recordTrace({
               type: 'SURFACE_PASS',
@@ -1272,6 +1400,7 @@ export class FluxEngine {
                 message: decision.output.message,
               },
             });
+            this.echoSurfaceOutputToBoard(decision.output);
           } else {
             this.recordTrace({
               type: 'SURFACE_BLOCKED',
@@ -1300,22 +1429,24 @@ export class FluxEngine {
         );
       }
     } catch (unexpectedErr) {
+      if (this.disposed) return;
       inferError = unexpectedErr instanceof Error ? unexpectedErr.message : String(unexpectedErr);
       remainingEnergy = 0;
       allocatedTotal = 0;
       this.totalThoughtErrors += 1;
       const errDurationMs = Date.now() - thoughtStartedAt;
+      const errEpoch = this.blackboard.getEpoch();
       try {
         this.recordTrace({
           type: 'THOUGHT_ERROR',
-          epoch: this.blackboard.getEpoch(),
+          epoch: errEpoch,
           thoughtId: packet.id,
           parentId: packet.parentId,
           energy: 0,
           summary: `${packet.id} runtime error (${errDurationMs}ms, E:${packet.energy}->0): ${truncate(inferError, 72)}`,
           data: {
             baseEpoch: packet.baseEpoch,
-            currentEpoch: this.blackboard.getEpoch(),
+            currentEpoch: errEpoch,
             initialEnergy: packet.energy,
             durationMs: errDurationMs,
             error: inferError,
@@ -1324,39 +1455,46 @@ export class FluxEngine {
       } catch {
         // Isolate trace sink failures on error path.
       }
+      this.recordThoughtErrorToBoard(packet, errEpoch, inferError);
     } finally {
       // One-shot termination: ALWAYS release core concurrency slots BEFORE side-effectful tracing.
       const durationMs = Date.now() - thoughtStartedAt;
       this.activeThoughtMap.delete(packet.id);
+      this.activeThoughtStartedAt.delete(packet.id);
       this.activeThoughts = Math.max(0, this.activeThoughts - 1);
 
-      try {
-        this.recordTrace({
-          type: 'THOUGHT_DIE',
-          epoch: this.blackboard.getEpoch(),
-          thoughtId: packet.id,
-          parentId: packet.parentId,
-          energy: remainingEnergy,
-          summary: `${packet.id} die (${durationMs}ms, E:${packet.energy}->rem:${remainingEnergy}->alloc:${allocatedTotal}, actions=${actions.length}${inferError ? ', ERROR' : ''})`,
-          data: {
-            baseEpoch: packet.baseEpoch,
-            currentEpoch: this.blackboard.getEpoch(),
-            initialEnergy: packet.energy,
-            thinkCost: inferError ? packet.energy : this.cThink,
-            remainingEnergy,
-            allocatedEnergy: allocatedTotal,
-            actionCount: actions.length,
-            durationMs,
-            ...(usedFallbackParse ? { fallback_parsed: true } : {}),
-            ...(inferError ? { error: inferError } : {}),
-          },
-        });
-      } catch {
-        // Isolate trace/listener errors so pump() and checkQuiescence() always execute.
-      }
+      if (!this.disposed) {
+        const dieEpoch = this.blackboard.getEpoch();
+        this.lastThoughtDieRemEnergyByEpoch.set(dieEpoch, remainingEnergy);
 
-      this.pump();
-      this.checkQuiescence();
+        try {
+          this.recordTrace({
+            type: 'THOUGHT_DIE',
+            epoch: dieEpoch,
+            thoughtId: packet.id,
+            parentId: packet.parentId,
+            energy: remainingEnergy,
+            summary: `${packet.id} die (${durationMs}ms, E:${packet.energy}->rem:${remainingEnergy}->alloc:${allocatedTotal}, actions=${actions.length}${inferError ? ', ERROR' : ''})`,
+            data: {
+              baseEpoch: packet.baseEpoch,
+              currentEpoch: this.blackboard.getEpoch(),
+              initialEnergy: packet.energy,
+              thinkCost: inferError ? packet.energy : this.cThink,
+              remainingEnergy,
+              allocatedEnergy: allocatedTotal,
+              actionCount: actions.length,
+              durationMs,
+              ...(usedFallbackParse ? { fallback_parsed: true } : {}),
+              ...(inferError ? { error: inferError } : {}),
+            },
+          });
+        } catch {
+          // Isolate trace/listener errors so pump() and checkQuiescence() always execute.
+        }
+
+        this.pump();
+        this.checkQuiescence();
+      }
     }
   }
 
@@ -1417,6 +1555,7 @@ export class FluxEngine {
       allocated: number;
       scaled: boolean;
       reallocated: boolean;
+      passedThrough: boolean;
     }> = [];
 
     let reallocated = false;
@@ -1425,6 +1564,8 @@ export class FluxEngine {
       if (remainingEnergy < this.eMin) {
         for (const item of survivors) {
           const target = item.req.type === 'spawn' ? item.req.focusPrompt : item.req.toolName;
+          this.monotonicSeq += 1;
+          this.lastEnergyDropSeqByEpoch.set(currentEpoch, this.monotonicSeq);
           this.recordTrace({
             type: 'ENERGY_DROP',
             epoch: currentEpoch,
@@ -1450,21 +1591,28 @@ export class FluxEngine {
       const sum = survivors.reduce((acc, item) => acc + item.req.energy, 0);
 
       if (sum <= remainingEnergy) {
+        const isPureSerialRelay =
+          this.preserveSerialRelayEnergy &&
+          candidates.length === 1 &&
+          survivors.length === 1;
+
         for (const item of survivors) {
-          const allocated = Math.floor(item.req.energy);
-          if (allocated < this.eMin) {
+          const requestedFloor = Math.floor(item.req.energy);
+          if (requestedFloor < this.eMin) {
             const target = item.req.type === 'spawn' ? item.req.focusPrompt : item.req.toolName;
+            this.monotonicSeq += 1;
+            this.lastEnergyDropSeqByEpoch.set(currentEpoch, this.monotonicSeq);
             this.recordTrace({
               type: 'ENERGY_DROP',
               epoch: currentEpoch,
               thoughtId: parent.id,
-              energy: allocated,
-              summary: `${parent.id} dropped ${item.req.type} "${truncate(target, 36)}" (req=${item.req.energy}, alloc=${allocated} < E_min=${this.eMin}, rem=${remainingEnergy})`,
+              energy: requestedFloor,
+              summary: `${parent.id} dropped ${item.req.type} "${truncate(target, 36)}" (req=${item.req.energy}, alloc=${requestedFloor} < E_min=${this.eMin}, rem=${remainingEnergy})`,
               data: {
                 kind: item.req.type,
                 target,
                 requestedEnergy: item.req.energy,
-                allocatedEnergy: allocated,
+                allocatedEnergy: requestedFloor,
                 remainingEnergy,
                 eMin: this.eMin,
                 scaled: false,
@@ -1473,12 +1621,15 @@ export class FluxEngine {
               },
             });
           } else {
+            const passedThrough = isPureSerialRelay && requestedFloor < remainingEnergy;
+            const allocated = passedThrough ? remainingEnergy : requestedFloor;
             accepted.push({
               req: item.req,
               originalIndex: item.originalIndex,
               allocated,
               scaled: false,
               reallocated,
+              passedThrough,
             });
           }
         }
@@ -1501,6 +1652,7 @@ export class FluxEngine {
             allocated,
             scaled: true,
             reallocated,
+            passedThrough: false,
           });
         }
         break;
@@ -1589,7 +1741,7 @@ export class FluxEngine {
           thoughtId: child.id,
           parentId: parent.id,
           energy: allocated,
-          summary: `${child.id} <- ${parent.id} (E=${allocated}${scaled ? ` scaled from ${req.energy}` : item.reallocated ? ' greedy-kept' : ''}, baseEpoch=${inheritedEpoch}${parentWasStale ? ', upgraded' : ''}) "${truncate(child.focusPrompt, 46)}"`,
+          summary: `${child.id} <- ${parent.id} (E=${allocated}${scaled ? ` scaled from ${req.energy}` : item.passedThrough ? ` pass-through from ${req.energy}` : item.reallocated ? ' greedy-kept' : ''}, baseEpoch=${inheritedEpoch}${parentWasStale ? ', upgraded' : ''}) "${truncate(child.focusPrompt, 46)}"`,
           data: {
             childId: child.id,
             parentId: parent.id,
@@ -1600,6 +1752,7 @@ export class FluxEngine {
             allocatedEnergy: allocated,
             scaled,
             reallocated: item.reallocated,
+            ...(item.passedThrough ? { passedThrough: true } : {}),
             focusPrompt: child.focusPrompt,
           },
         });
@@ -1748,6 +1901,7 @@ export class FluxEngine {
         return pendingEntry.id;
       },
       onWriteResult: (leaderJob, ok, output, pendingEntryId) => {
+        if (this.disposed) return '';
         const latestEpoch = this.blackboard.getEpoch();
         const resultTags = Array.from(
           new Set([
@@ -1866,6 +2020,7 @@ export class FluxEngine {
     const latestEpoch = this.blackboard.getEpoch();
 
     try {
+      if (this.disposed) return;
       const tags = Array.from(
         new Set([
           'tool_result',
@@ -1912,13 +2067,235 @@ export class FluxEngine {
     } finally {
       // Decrement activeTools AFTER enqueuing relay thought so quiescence cannot trigger prematurely.
       this.activeTools = Math.max(0, this.activeTools - 1);
-      this.pump();
-      this.checkQuiescence();
+      if (!this.disposed) {
+        this.pump();
+        this.checkQuiescence();
+      }
     }
   }
 
+  private echoSurfaceOutputToBoard(output: SurfaceOutput): void {
+    if (!this.echoSurfaceToBoard || this.disposed) return;
+    const excerpt = excerptText(output.message, 1200);
+    const content = `[已向用户输出 ${output.id} | ${output.urgency}] ${excerpt}`;
+    try {
+      this.blackboard.write(
+        {
+          epoch: output.epoch,
+          type: 'surface_log',
+          content,
+          tags: Array.from(new Set(['surface_log', ...output.tags])),
+          salience: 0.92,
+          createdBy: output.thoughtId,
+        },
+        (entry) => {
+          try {
+            this.recordTrace({
+              type: 'BOARD_WRITE',
+              epoch: output.epoch,
+              thoughtId: output.thoughtId,
+              summary: `surface_log ${entry.id} (${output.id}): "${truncate(output.message, 60)}"`,
+              data: {
+                entryId: entry.id,
+                entryType: entry.type,
+                entryEpoch: entry.epoch,
+                currentEpoch: output.epoch,
+                staleSource: false,
+                surfaceId: output.id,
+                tags: entry.tags,
+                salience: entry.salience,
+              },
+            });
+          } catch {
+            // Isolate trace sink failures on surface echo.
+          }
+        }
+      );
+    } catch {
+      // Never disrupt surface path if board echo fails.
+    }
+  }
+
+  private recordThoughtErrorToBoard(
+    packet: ThoughtPacket,
+    epoch: number,
+    errorMessage: string
+  ): void {
+    if (this.disposed) return;
+    this.monotonicSeq += 1;
+    const errorSeq = this.monotonicSeq;
+    const list = this.thoughtErrorsByEpoch.get(epoch) ?? [];
+    list.push({
+      thoughtId: packet.id,
+      focusPrompt: truncate(packet.focusPrompt, 90),
+      error: errorMessage,
+      seq: errorSeq,
+    });
+    this.thoughtErrorsByEpoch.set(epoch, list);
+
+    if (!this.echoErrorToBoard) return;
+    try {
+      this.blackboard.write(
+        {
+          epoch,
+          type: 'system_error',
+          content: `[节点异常 ${packet.id}] 任务「${truncate(packet.focusPrompt, 90)}」失败：${truncate(errorMessage, 200)}`,
+          tags: Array.from(new Set(['system_error', ...packet.contextTags.slice(0, 4)])),
+          salience: 0.94,
+          createdBy: 'engine:error',
+        },
+        (entry) => {
+          try {
+            this.recordTrace({
+              type: 'BOARD_WRITE',
+              epoch,
+              thoughtId: packet.id,
+              summary: `system_error ${entry.id} (${packet.id}): "${truncate(errorMessage, 60)}"`,
+              data: {
+                entryId: entry.id,
+                entryType: entry.type,
+                entryEpoch: entry.epoch,
+                currentEpoch: epoch,
+                staleSource: false,
+                tags: entry.tags,
+                salience: entry.salience,
+              },
+            });
+          } catch {
+            // Isolate trace sink failures on error echo.
+          }
+        }
+      );
+    } catch {
+      // Never disrupt error handling if board echo fails.
+    }
+  }
+
+  private tryEmitErrorQuiescenceNotice(): boolean {
+    if (!this.enableQuiescenceGuard || this.disposed) return false;
+    const epoch = this.blackboard.getEpoch();
+    const errors = this.thoughtErrorsByEpoch.get(epoch);
+    if (!errors || errors.length === 0) return false;
+
+    const lastSurfaceSeq = this.lastSurfacePassSeqByEpoch.get(epoch) ?? 0;
+    const unreportedErrors = errors.filter((item) => item.seq > lastSurfaceSeq);
+    if (unreportedErrors.length === 0) return false;
+
+    const brief = unreportedErrors
+      .slice(-2)
+      .map((item) => `${item.thoughtId}: ${truncate(item.error, 90)}`)
+      .join('；');
+    const message =
+      lastSurfaceSeq > 0
+        ? `后续接力分支在当前回合（E${epoch}）执行异常（${brief}），引擎已安全释放并发槽位并保留此前已交付内容与黑板记忆。你可以直接发送“继续”从当前进度接着推进。`
+        : `当前回合（E${epoch}）因节点执行异常未能产出回复（${brief}），引擎已安全释放并发槽位。你可以直接发送“继续”重试，或拆小单步目标（如每次推进 1~2 章）避免单次生成超时。`;
+
+    const decision = this.gate.evaluate({
+      thoughtId: 'engine:quiescence_guard',
+      baseEpoch: epoch,
+      currentEpoch: epoch,
+      message,
+      confidence: 1,
+      tags: ['system_error', 'quiescence_guard'],
+      urgency: 'final',
+      supersedesPrevious: false,
+    });
+
+    if (decision.passed) {
+      this.monotonicSeq += 1;
+      this.lastSurfacePassSeqByEpoch.set(epoch, this.monotonicSeq);
+      this.lastSurfaceUrgencyByEpoch.set(epoch, decision.output.urgency);
+      try {
+        this.recordTrace({
+          type: 'SURFACE_PASS',
+          epoch,
+          thoughtId: 'engine:quiescence_guard',
+          summary: `engine:quiescence_guard -> USER (${decision.output.id}, final, error-notice): "${truncate(message, 64)}"`,
+          data: {
+            surfaceId: decision.output.id,
+            baseEpoch: epoch,
+            currentEpoch: epoch,
+            urgency: decision.output.urgency,
+            supersedesPrevious: false,
+            errorNotice: true,
+            confidence: 1,
+            message: decision.output.message,
+          },
+        });
+      } catch {
+        // Isolate trace sink failures.
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  private tryEmitEnergyExhaustedNotice(): boolean {
+    if (!this.enableQuiescenceGuard || this.disposed) return false;
+    const epoch = this.blackboard.getEpoch();
+    if (this.lastSurfaceUrgencyByEpoch.get(epoch) === 'final') return false;
+
+    const lastSurfaceSeq = this.lastSurfacePassSeqByEpoch.get(epoch) ?? 0;
+    const lastDropSeq = this.lastEnergyDropSeqByEpoch.get(epoch) ?? 0;
+    const droppedAfterSurface = lastDropSeq > 0 && lastDropSeq >= lastSurfaceSeq;
+
+    const hasActivePlan = this.blackboard
+      .getActiveEntries()
+      .some((e) => e.type === 'plan_anchor');
+    const lastRem = this.lastThoughtDieRemEnergyByEpoch.get(epoch);
+    const planExhausted = hasActivePlan && lastRem !== undefined && lastRem < this.eMin;
+
+    if (!droppedAfterSurface && !planExhausted) return false;
+
+    const triggerSeq = Math.max(lastDropSeq, lastSurfaceSeq, 1);
+    if ((this.energyNoticeEmittedSeqByEpoch.get(epoch) ?? 0) >= triggerSeq) return false;
+
+    const message = `⏸ 本轮能量预算已耗尽（共执行 ${this.totalThoughtsExecuted} 跳，会话累计注能 ${this.totalEnergyInjected}/${this.maxSessionEnergy}），任务已安全停驻在当前检查点（黑板蓝图与已交付记忆已完整保留）。直接发送“继续”即可补充能量无缝接力！`;
+
+    const decision = this.gate.evaluate({
+      thoughtId: 'engine:energy_checkpoint',
+      baseEpoch: epoch,
+      currentEpoch: epoch,
+      message,
+      confidence: 1,
+      tags: ['energy_checkpoint', 'quiescence_guard'],
+      urgency: 'milestone',
+      supersedesPrevious: false,
+    });
+
+    if (decision.passed) {
+      this.monotonicSeq += 1;
+      this.lastSurfacePassSeqByEpoch.set(epoch, this.monotonicSeq);
+      this.energyNoticeEmittedSeqByEpoch.set(epoch, this.monotonicSeq);
+      try {
+        this.recordTrace({
+          type: 'SURFACE_PASS',
+          epoch,
+          thoughtId: 'engine:energy_checkpoint',
+          summary: `engine:energy_checkpoint -> USER (${decision.output.id}, milestone, energy-checkpoint): "${truncate(message, 64)}"`,
+          data: {
+            surfaceId: decision.output.id,
+            baseEpoch: epoch,
+            currentEpoch: epoch,
+            urgency: decision.output.urgency,
+            supersedesPrevious: false,
+            energyCheckpoint: true,
+            confidence: 1,
+            message: decision.output.message,
+          },
+        });
+      } catch {
+        // Isolate trace sink failures.
+      }
+      return true;
+    }
+
+    return false;
+  }
+
   private tryFireQuiescenceGuard(): boolean {
-    if (!this.enableQuiescenceGuard || !this.currentRootIntentId) return false;
+    if (this.disposed || !this.enableQuiescenceGuard || !this.currentRootIntentId) return false;
 
     const epoch = this.blackboard.getEpoch();
     if (this.quiescenceGuardFiredEpochs.has(epoch)) return false;
@@ -1985,11 +2362,17 @@ export class FluxEngine {
   }
 
   private checkQuiescence(): void {
-    if (!this.hasBeenActive || !this.isQuiescent()) return;
+    if (this.disposed || !this.hasBeenActive || !this.isQuiescent()) return;
 
     // Universal Quiescence-Guard: prevent high-value conclusions from dying silently on the blackboard.
     if (this.tryFireQuiescenceGuard()) {
       return;
+    }
+
+    // Error-Transparency Guard: notify user if any THOUGHT_ERROR occurred after the latest surface.
+    if (!this.tryEmitErrorQuiescenceNotice()) {
+      // Energy-Checkpoint Guard: notify user cleanly if a multi-step task paused due to energy depletion.
+      this.tryEmitEnergyExhaustedNotice();
     }
 
     try {
@@ -2028,6 +2411,10 @@ export class FluxEngine {
       ...partial,
     };
 
+    if (this.disposed) {
+      return event;
+    }
+
     this.traceEvents.push(event);
 
     const formatted = formatTraceLine(event);
@@ -2059,8 +2446,21 @@ function normalizePrompt(text: string): string {
   return text.trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
+function extractOrdinalSignature(normalized: string): string {
+  const tokens = normalized.match(/(?:第[零一二三四五六七八九十百千]+[章节步轮回合阶段])|\d+/g);
+  return tokens ? tokens.join('|') : '';
+}
+
 function truncate(text: string, maxLen: number): string {
   const oneLine = text.replace(/\s+/g, ' ').trim();
   if (oneLine.length <= maxLen) return oneLine;
   return `${oneLine.slice(0, maxLen - 1)}…`;
+}
+
+function excerptText(text: string, maxLen: number): string {
+  const clean = text.trim();
+  if (clean.length <= maxLen) return clean;
+  const headLen = Math.floor(maxLen * 0.68);
+  const tailLen = Math.max(80, maxLen - headLen - 24);
+  return `${clean.slice(0, headLen)}\n... (中间略 ${clean.length - headLen - tailLen} 字) ...\n${clean.slice(-tailLen)}`;
 }

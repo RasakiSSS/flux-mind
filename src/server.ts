@@ -143,6 +143,7 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
   const quiet = options.quiet === true;
 
   let boundPort = requestedPort;
+  let sessionGeneration = 0;
   let currentEngine: FluxEngine | null = null;
   let currentMode: 'mock' | 'live' | 'idle' = 'idle';
   let currentScenario: 's1' | 's2' = 's2';
@@ -374,6 +375,11 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
       }
 
       clearPendingSnapshot();
+      sessionGeneration += 1;
+      const mySessionGen = sessionGeneration;
+      if (currentEngine) {
+        currentEngine.dispose();
+      }
       lastSnapshotSentAt = 0;
       currentMode = mode;
       currentScenario = scenario;
@@ -393,6 +399,8 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
         provider,
         tools,
         maxSessionEnergy: options.maxSessionEnergy ?? 500,
+        autoReplenishOnIdle: mode === 'live',
+        preserveSerialRelayEnergy: mode === 'live',
         resonanceEnergyPool: options.resonanceEnergyPool ?? 120,
         resonanceRules,
         enableQuiescenceGuard: mode === 'live',
@@ -401,6 +409,7 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
         traceFilePath,
         quiet,
         onTrace(event) {
+          if (mySessionGen !== sessionGeneration) return;
           broadcast({ type: 'trace', event });
           if (IMMEDIATE_SNAPSHOT_EVENTS.has(event.type)) {
             scheduleSnapshotBroadcast(true);
@@ -409,6 +418,7 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
           }
         },
         onSurface(output) {
+          if (mySessionGen !== sessionGeneration) return;
           broadcast({ type: 'surface', output });
         },
       });
@@ -499,6 +509,10 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
     },
     close() {
       clearPendingSnapshot();
+      sessionGeneration += 1;
+      if (currentEngine) {
+        currentEngine.dispose();
+      }
       return new Promise<void>((resolve) => {
         for (const client of wss.clients) {
           client.terminate();

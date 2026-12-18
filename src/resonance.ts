@@ -43,8 +43,14 @@ export class ResonanceEngine {
   }
 
   evaluate(latestEntry: BlackboardEntry, activeEntries: BlackboardEntry[]): void {
-    // Strictly ignore pending_tool writes; resonance evaluates real evidence/state entries.
-    if (latestEntry.type === 'pending_tool') return;
+    // Strictly ignore transient/audit writes; resonance evaluates real evidence/state entries.
+    if (
+      latestEntry.type === 'pending_tool' ||
+      latestEntry.type === 'surface_log' ||
+      latestEntry.type === 'system_error'
+    ) {
+      return;
+    }
 
     const now = Date.now();
     for (const rule of this.rules.values()) {

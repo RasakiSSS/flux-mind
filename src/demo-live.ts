@@ -86,6 +86,8 @@ async function main(): Promise<void> {
     eMin: 10,
     maxConcurrency,
     defaultImpulseEnergy: impulseEnergy,
+    autoReplenishOnIdle: !useMockFlag,
+    preserveSerialRelayEnergy: !useMockFlag,
     enableQuiescenceGuard: !useMockFlag,
     toolDedupTtlMs: useMockFlag ? 5000 : 60_000,
     traceFilePath: path.resolve(process.cwd(), 'trace.jsonl'),

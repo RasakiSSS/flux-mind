@@ -18,6 +18,7 @@ const VALID_WRITABLE_TYPES = new Set<WritableEntryType>([
   'decision',
   'conclusion',
   'steering_summary',
+  'plan_anchor',
 ]);
 
 const VALID_URGENCIES = new Set<SurfaceUrgency>(['stream_chunk', 'milestone', 'final']);
@@ -101,6 +102,12 @@ function extractBalancedJson(text: string): string | null {
         }
       }
     }
+
+    // If an opening '[' array was never closed (truncated output), stop here instead of
+    // silently falling into the first inner '{...}' so rescueTruncatedJsonObjects can recover ALL complete items.
+    if (opener === '[') {
+      return null;
+    }
   }
   return null;
 }
@@ -109,8 +116,140 @@ function stripThinkTags(rawText: string): string {
   return rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
 }
 
-function stripTrailingCommas(jsonLike: string): string {
-  return jsonLike.replace(/,\s*([}\]])/g, '$1');
+/**
+ * String-aware JSON syntax repair:
+ * 1) Escapes unescaped literal control characters inside string literals
+ *    (Windows CRLF \r\n, CR \r, LF \n, tab \t, and ASCII < 0x20);
+ * 2) Removes trailing commas strictly outside string literals.
+ */
+function repairJsonSyntax(jsonLike: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < jsonLike.length; i += 1) {
+    const ch = jsonLike[i]!;
+    if (inString) {
+      if (escaped) {
+        if (ch === '\r') {
+          if (jsonLike[i + 1] === '\n') i += 1;
+          out += 'n';
+        } else if (ch === '\n') {
+          out += 'n';
+        } else {
+          out += ch;
+        }
+        escaped = false;
+        continue;
+      }
+
+      if (ch === '\\') {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inString = false;
+      } else if (ch === '\r') {
+        if (jsonLike[i + 1] === '\n') i += 1;
+        out += '\\n';
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else {
+        const code = ch.charCodeAt(0);
+        if (code < 0x20) {
+          out += `\\u${code.toString(16).padStart(4, '0')}`;
+        } else {
+          out += ch;
+        }
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+    } else if (ch === ',') {
+      let j = i + 1;
+      while (j < jsonLike.length && /\s/.test(jsonLike[j]!)) {
+        j += 1;
+      }
+      const next = jsonLike[j];
+      if (next === '}' || next === ']') {
+        // Drop trailing comma outside strings.
+        continue;
+      }
+      out += ch;
+    } else {
+      out += ch;
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Rescues already-complete top-level action objects `{...}` from a truncated
+ * JSON array (e.g. cut off mid-tail by max_tokens) so completed chapters or
+ * actions are executed instead of swallowed into a raw-JSON fallback fact.
+ */
+function rescueTruncatedJsonObjects(text: string): unknown[] {
+  const startIdx = text.indexOf('[');
+  const scanFrom = startIdx >= 0 ? startIdx + 1 : 0;
+  const rescued: unknown[] = [];
+
+  let inString = false;
+  let escaped = false;
+  let braceDepth = 0;
+  let objStart = -1;
+
+  for (let i = scanFrom; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      if (braceDepth === 0) {
+        objStart = i;
+      }
+      braceDepth += 1;
+    } else if (ch === '}' && braceDepth > 0) {
+      braceDepth -= 1;
+      if (braceDepth === 0 && objStart >= 0) {
+        const rawObj = text.slice(objStart, i + 1);
+        objStart = -1;
+        let parsed: unknown = null;
+        try {
+          parsed = JSON.parse(rawObj);
+        } catch {
+          try {
+            parsed = JSON.parse(repairJsonSyntax(rawObj));
+          } catch {
+            parsed = null;
+          }
+        }
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const rec = parsed as Record<string, unknown>;
+          if (typeof rec.type === 'string' || typeof rec.action === 'string') {
+            rescued.push(rec);
+          }
+        }
+      }
+    }
+  }
+
+  return rescued;
 }
 
 function tryParseJsonCandidates(cleaned: string): { ok: true; value: unknown } | { ok: false } {
@@ -124,6 +263,15 @@ function tryParseJsonCandidates(cleaned: string): { ok: true; value: unknown } |
     }
   }
 
+  // Handle unclosed opening code fence (e.g., truncated ```json [...).
+  const unclosedFenceStripped = cleaned
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+  if (unclosedFenceStripped && unclosedFenceStripped !== cleaned) {
+    candidates.push(unclosedFenceStripped);
+  }
+
   const balanced = extractBalancedJson(cleaned);
   if (balanced) {
     candidates.push(balanced);
@@ -135,10 +283,18 @@ function tryParseJsonCandidates(cleaned: string): { ok: true; value: unknown } |
       return { ok: true, value: JSON.parse(candidate) };
     } catch {
       try {
-        return { ok: true, value: JSON.parse(stripTrailingCommas(candidate)) };
+        return { ok: true, value: JSON.parse(repairJsonSyntax(candidate)) };
       } catch {
         // Try next candidate.
       }
+    }
+  }
+
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const rescued = rescueTruncatedJsonObjects(candidate);
+    if (rescued.length > 0) {
+      return { ok: true, value: rescued };
     }
   }
 
@@ -373,6 +529,13 @@ class RequestTimeoutError extends Error {
   }
 }
 
+class SessionDisposedError extends Error {
+  constructor(message = 'Session disposed') {
+    super(message);
+    this.name = 'SessionDisposedError';
+  }
+}
+
 export class OpenAICompatProvider implements LLMProvider {
   readonly name = 'OpenAICompatProvider';
   private readonly baseUrl: string;
@@ -416,6 +579,10 @@ export class OpenAICompatProvider implements LLMProvider {
     return this.timeoutRetries;
   }
 
+  previewSystemPrompt(tools: ToolDescriptor[] = []): string {
+    return this.buildSystemPrompt(tools);
+  }
+
   private resolveEndpoint(): string {
     const trimmed = this.baseUrl.replace(/\/+$/, '');
     if (trimmed.endsWith('/chat/completions')) {
@@ -450,23 +617,31 @@ export class OpenAICompatProvider implements LLMProvider {
       '你是 flux-mind 无主从意识流引擎中的一个「阅后即焚（One-Shot）」念头节点（Thought）。',
       '核心执行铁律：',
       '1. 你只做单轮推理，返回一个 JSON 数组 ThoughtAction[] 后立即销毁；你绝不能等待子节点或工具返回。',
-      `2. 能量守恒：本次思考固定消耗 C_think=${this.cThink}，剩余可分配能量 E_rem = max(0, energy - ${this.cThink})。`,
+      '2. 能量守恒与合理切片：本次思考固定消耗 C_think=' + `${this.cThink}，剩余可分配能量 E_rem = max(0, energy - ${this.cThink})。`,
       `   所有 spawn 与 dispatch_tool 申请的能量之和不应超过 E_rem（超额时由调度器贪心保底重分配），低于 E_min=${this.eMin} 的低优请求会被丢弃。`,
-      '   同时切勿重复 spawn 与黑板已有任务高度雷同的子念头（引擎会自动做 THOUGHT_DEDUP 去重拦截）。',
-      '3. 多轮用户插话约束：黑板顶部置顶了 root_intent 以及【所有活跃未废止的 user_impulse / steering_summary】列表。',
-      '   你必须同时遵守全部活跃 user_impulse 的累积约束；风向校准念头可写入 entryType="steering_summary" 并通过 supersedes 合并废止多条零散旧指令。',
-      '4. 在途工具感知（pending_tool）：黑板中的 type=pending_tool 条目代表兄弟分支正在执行的异步工具（完成后会被 tool_result 自动 supersedes）。',
-      '   - 切勿重复派发与 pending_tool 相同工具和参数的调用（单飞去重也会合并）；',
-      '   - 若关键证据对应的 pending_tool 仍在执行，优先写入阶段性事实或等待联想唤醒收敛，避免基于残缺信息仓促输出最终结论。',
+      '   - 串行单链接力（仅 spawn 唯一子念头继续下一步）时，直接把全部 E_rem 分配给该子节点，避免能量中途蒸发；',
+      '   - 并行分叉时请为每个需要继续推进的子分支预留充足能量（建议 >= 25），避免切碎成 10~13 点的哑弹叶节点；',
+      '   - 切勿重复 spawn 与黑板已有任务或 activeSiblings 高度雷同的子念头（引擎会自动做 THOUGHT_DEDUP 去重拦截）。',
+      '3. 多轮用户指令与长程记忆锚点：黑板顶部置顶了 root_intent、活跃 user_impulse / steering_summary、免衰减长程蓝图 plan_anchor，以及最近已向用户输出的 surface_log 和故障记录 system_error。',
+      '   - 你必须同时遵守全部活跃 user_impulse 的累积约束；风向校准念头可写入 entryType="steering_summary" 并通过 supersedes 合并废止多条零散旧指令；',
+      '   - 面对多阶段长任务（如 10+ 步复杂规划、多文件重构、长篇连载），在首跳用 entryType="plan_anchor" 写入【全局蓝图 + 风格/人称/规范铁律 + 进度清单】，关键进度推进时更新 plan_anchor（引擎自动废止旧蓝图并免半衰期衰减永久置顶），严禁中途漂移视角或遗忘主线；',
+      '   - surface_log 代表已经展示给用户的真实历史输出：续写、追问或修改时必须严格承接其中的人物、设定、已交付章节与结论，严禁推翻重来或凭空更换主角/世界观；',
+      '   - 若黑板包含 system_error，用户询问故障或卡顿时应据此如实说明。',
+      '4. 在途状态感知（pending_tool & activeSiblings）：黑板中的 type=pending_tool 代表正在执行的异步工具，元数据中的 activeSiblings 列出此刻后台并发运行中的兄弟念头。',
+      '   - 切勿重复派发与 pending_tool 相同工具和参数的调用，也勿重复 activeSiblings 正在处理的任务；',
+      '   - 当用户询问进度（如“写到哪儿了”）时，结合 activeSiblings 与 pending_tool 如实汇报后台状态；若关键证据仍在采集，优先写入阶段性事实等待汇聚。',
       '5. 写操作工具安全护栏（effect="write"）：标记为 effect=write 的工具具有真实环境副作用。',
       '   在调用任何 write 工具前，必须严格核对所有活跃 user_impulse 是否允许直接修改环境；若你的 baseEpoch 落后于最新 epoch，写操作会被安全护栏拦截并降级为二次复核念头。',
-      '6. 表层发言（surface）与增量升级：',
+      '6. 表层发言（surface）、防刷屏与长任务接力：',
       '   - urgency 可选 "stream_chunk" | "milestone" | "final"（默认 milestone）；',
-      '   - 若你基于更完整的跨分支证据给出最终结论或新增关键修复方案，可设置 urgency="final" 且 supersedesPrevious=true 以突破短窗口去重并升级前序阶段汇报；输出长总结时保持精炼结构化，避免单次 JSON 过长超时。',
+      '   - 并发调研/读取单个文件的低能量探针子分支默认只 write_board 沉淀证据，不要各自发冗长 milestone 刷屏抢话；由校准节点、汇总节点或终局汇聚统一对外发言；',
+      '   - 面对多章节连载、分步深度审计或长文档等串行多阶段任务，严禁把全文硬塞进单次响应导致超时，也严禁只完成第一步就浪费剩余能量停机——正确做法是：本轮 surface 输出当前步 + 更新 plan_anchor 或写入连续性锚点 + 用剩余能量 spawn 唯一接力节点推进下一步，直至任务真正完成；',
+      '   - 当你本轮同时 spawn 后续接力推进下一步时，surface 末尾禁止反问用户“要不要继续”，直接自然收尾让下一跳无缝承接；仅当全部完成（urgency="final"）或确实需要用户决策时再收口询问；',
+      '   - 若你基于更完整的跨分支证据给出最终结论，可设置 urgency="final" 且 supersedesPrevious=true 突破短窗口去重；输出长总结时保持精炼结构化，避免单次 JSON 过长超时。',
       ...workspaceGuide,
       '',
       '可用动作 schema（只能输出纯 JSON 数组，不要夹杂任何解释文字）：',
-      '1) write_board: {"type":"write_board","entryType":"fact|hypothesis|decision|conclusion|steering_summary","content":"...","tags":["..."],"salience":0.8,"supersedes":["可选被废止的条目id"]}',
+      '1) write_board: {"type":"write_board","entryType":"plan_anchor|fact|hypothesis|decision|conclusion|steering_summary","content":"...","tags":["..."],"salience":0.8,"supersedes":["可选被废止的条目id"]}',
       '2) spawn: {"type":"spawn","focusPrompt":"子念头的明确聚焦任务","contextTags":["..."],"energy":20}',
       '3) dispatch_tool: {"type":"dispatch_tool","toolName":"工具名","args":{...},"energy":20,"relayFocusPrompt":"工具完成后接盘念头要分析的任务","relayContextTags":["..."]}',
       '4) surface: {"type":"surface","message":"面向用户的清晰回复","confidence":0.9,"urgency":"milestone|final|stream_chunk","supersedesPrevious":false,"tags":["..."]}',
@@ -495,6 +670,19 @@ export class OpenAICompatProvider implements LLMProvider {
             .join('\n')
         : '(黑板暂无条目)';
 
+    const siblings = packet.activeSiblings ?? [];
+    const siblingSection =
+      siblings.length > 0
+        ? [
+            '',
+            `## 当前并行运转中的兄弟念头（共 ${siblings.length} 个；切勿重复相同任务，被问进度可据此如实汇报）`,
+            ...siblings.map(
+              (s) =>
+                `- [${s.id}] (baseEpoch=${s.baseEpoch}, E=${s.energy}, 已运行 ${Math.round(s.runningMs / 1000)}s): ${s.focusPrompt}`
+            ),
+          ]
+        : [];
+
     return [
       `## 当前念头元数据`,
       `- thoughtId: ${packet.id}`,
@@ -503,18 +691,35 @@ export class OpenAICompatProvider implements LLMProvider {
       `- currentEnergy: ${packet.energy} (扣除 C_think=${this.cThink} 后可分配剩余能量 E_rem=${remaining})`,
       `- contextTags: ${packet.contextTags.join(', ') || 'none'}`,
       `- focusPrompt: ${packet.focusPrompt}`,
-      `- 活跃用户指令数: ${impulseEntries.length} | 当前在途兄弟工具数(pending_tool): ${pendingEntries.length}`,
+      `- 活跃用户指令数: ${impulseEntries.length} | 在途兄弟工具(pending_tool): ${pendingEntries.length} | 并行运行中兄弟念头(activeSiblings): ${siblings.length}`,
+      ...siblingSection,
       '',
-      `## 黑板切片（已置顶 root_intent 与全部活跃 user_impulse / steering_summary，含时间半衰期有效显著性）`,
+      `## 黑板切片（已置顶 root_intent、活跃指令、接盘证据 pinnedEntryIds 与最近已输出 surface_log）`,
       boardLines,
       '',
       '请根据以上上下文，返回本轮单次推理的 ThoughtAction[] JSON 数组：',
     ].join('\n');
   }
 
-  private async fetchWithTimeout(endpoint: string, body: string): Promise<Response> {
+  private async fetchWithTimeout(
+    endpoint: string,
+    body: string,
+    externalSignal?: AbortSignal
+  ): Promise<Response> {
+    if (externalSignal?.aborted) {
+      throw new SessionDisposedError('LLM request aborted because engine was disposed.');
+    }
+
     const controller = new AbortController();
     let didTimeout = false;
+    let didExternalAbort = false;
+
+    const onExternalAbort = () => {
+      didExternalAbort = true;
+      controller.abort(new SessionDisposedError('LLM request aborted because engine was disposed.'));
+    };
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
     const timer = setTimeout(() => {
       didTimeout = true;
       controller.abort(new RequestTimeoutError(this.timeoutMs));
@@ -531,22 +736,30 @@ export class OpenAICompatProvider implements LLMProvider {
         signal: controller.signal,
       });
     } catch (err) {
+      if (didExternalAbort || externalSignal?.aborted) {
+        throw new SessionDisposedError('LLM request aborted because engine was disposed.');
+      }
       if (didTimeout) {
         throw new RequestTimeoutError(this.timeoutMs);
       }
       throw err;
     } finally {
       clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
     }
   }
 
   async infer(
     packet: ThoughtPacket,
     blackboardSlice: BlackboardEntry[],
-    tools: ToolDescriptor[]
+    tools: ToolDescriptor[],
+    signal?: AbortSignal
   ): Promise<ThoughtAction[]> {
     if (!this.apiKey) {
       throw new Error('LLM_API_KEY is missing. Please configure .env or environment variables.');
+    }
+    if (signal?.aborted) {
+      throw new SessionDisposedError('LLM request aborted because engine was disposed.');
     }
 
     const endpoint = this.resolveEndpoint();
@@ -564,8 +777,12 @@ export class OpenAICompatProvider implements LLMProvider {
     let timeoutAttempt = 0;
 
     while (true) {
+      if (signal?.aborted) {
+        throw new SessionDisposedError('LLM request aborted because engine was disposed.');
+      }
+
       try {
-        const response = await this.fetchWithTimeout(endpoint, requestBody);
+        const response = await this.fetchWithTimeout(endpoint, requestBody, signal);
 
         if (!response.ok) {
           const errBody = await response.text().catch(() => '');
@@ -591,6 +808,12 @@ export class OpenAICompatProvider implements LLMProvider {
         });
       } catch (err) {
         lastError = err;
+        if (err instanceof SessionDisposedError || signal?.aborted) {
+          throw err instanceof SessionDisposedError
+            ? err
+            : new SessionDisposedError('LLM request aborted because engine was disposed.');
+        }
+
         const isTimeout =
           err instanceof RequestTimeoutError ||
           (err instanceof Error &&

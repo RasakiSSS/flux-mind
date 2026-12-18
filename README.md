@@ -1,6 +1,6 @@
 # flux-mind
 
-> 无主从、阅后即焚、认知层全双工可打断的意识流 Agent 运行时内核（TypeScript / Node.js，v1.0.0）
+> 无主从、阅后即焚、认知层全双工可打断的意识流 Agent 运行时内核（TypeScript / Node.js，v1.2.0）
 
 `flux-mind` 不基于传统 `while (tool_calls)` 主循环或父等子调用栈，而是将推理拆解为并发流转的短命念头（One-Shot Thought）、带时间半衰期的共享黑板（Blackboard）以及全双工 Epoch 乐观并发控制，并附带零打包依赖的实时可视化控制台 **Flux-Mind Studio**。
 
@@ -23,12 +23,14 @@
 1. **One-Shot 阅后即焚与异步工具接力**
    - 每个 `ThoughtPacket` 仅执行一次单轮 LLM 推理，产出结构化 `ThoughtAction[]`（`write_board | spawn | dispatch_tool | surface`）后立即释放销毁，绝不在念头内部 `await` 子节点或工具。
    - `ToolRunner` 异步执行工具：派发时写入 `pending_tool`，完成后写入 `tool_result` 并自动 `supersedes` 对应在途标记，消耗预分配能量唤醒接盘念头，同时提供基于 `(toolName, canonicalArgs, ttlMs)` 的单飞合并与幂等缓存（`TOOL_DEDUP`）。
-2. **潜意识黑板与半衰期切片（含 `pinnedEntryIds`）**
+2. **潜意识黑板与长程记忆闭环（半衰期切片 · `plan_anchor` · `pinnedEntryIds` · `surface_log` / `system_error`）**
    - 条目采用逻辑废止（`supersededIds`）与墙钟指数半衰期衰减（默认 `halfLifeMs = 30000ms`），并发读写返回独立防御性深拷贝，写监听器逐个异常隔离。
-   - `getSlice()` 固定置顶 `root_intent`、活跃 `steering_summary` 与最近 N 条活跃 `user_impulse`（超限时严格保留尾部最新指令），并支持 `pinnedEntryIds` **无视半衰期衰减与 `maxEntries` 淘汰无条件置顶**——工具接盘念头自动锁定其触发的 `tool_result`，根治低能量排队醒来后的证据盲区。
-3. **能量守恒防 Fork 炸弹**
-   - 每次推理扣除固定基础能耗 `C_think = 10`；子节点与工具申请能量超额时按申请额降序执行**贪心保底重分配**（宁保核心分支，不因等比缩减全军覆没），低于 `E_min = 10` 静默丢弃并记录 `ENERGY_DROP`。
-   - 引擎强制实施会话总能量封顶（`maxSessionEnergy = 500`）与同 Epoch 焦点相似度去重（`THOUGHT_DEDUP`，bigram Dice ≥ 0.85），防止真实 LLM 并发复读烧光预算。
+   - 新增免半衰期衰减的长程蓝图原语 **`plan_anchor`**（写入新蓝图自动废止旧蓝图、受过时控制面保护并在 `getSlice()` 永久置顶），配合最近 2 条活跃 `surface_log` 与无条件置顶的 `pinnedEntryIds`，确保 20+ 步长任务不遗忘总纲、不漂移视角、不丢工具证据。
+   - 所有通过 `SurfaceGate` 的对外发言与 `THOUGHT_ERROR` 自动回写受保护的 `surface_log` / `system_error`；并发念头推理时自动注入 `activeSiblings` 列表，消除兄弟念头进度盲视。
+3. **能量守恒防 Fork 炸弹与长任务串行保额透传**
+   - 每次推理扣除固定基础能耗 `C_think = 10`；并行分叉超额时按申请额降序执行**贪心保底重分配**（宁保核心分支，不因等比缩减全军覆没），低于 `E_min = 10` 静默丢弃并记录 `ENERGY_DROP`。
+   - Live 模式启用 **`preserveSerialRelayEnergy`**：单链串行接力（唯一 `spawn`/`dispatch_tool`）自动将全部 `E_rem` 无损透传给下一跳（仍严格遵守每跳 `-C_think` 守恒），彻底消除长链能量蒸发；配合 Studio 可选任务预算档位（`100 / 200 / 300`）与耗尽检查点提醒，支持 20–30 步长任务无缝续跑。
+   - 引擎强制实施会话总能量封顶（`maxSessionEnergy = 500`，Live 静默新回合平滑补能）与同 Epoch 焦点相似度去重（`THOUGHT_DEDUP`，bigram Dice ≥ 0.85），防止真实 LLM 并发复读烧光预算。
 4. **Epoch 乐观并发与控制面 / 写工具护栏**
    - 用户插话随时触发 `epoch += 1`（相同文本 60s 内幂等去重 `IMPULSE_DEDUP`）；排队念头出队时按 `maxQueueEpochLag = 2` 自动淘汰远古僵尸（`THOUGHT_EVICTED_STALE`），轻度滞后则在读取黑板前刷新 `baseEpoch`。
    - 对推理完成时已过时（`baseEpoch < currentEpoch`）的念头执行分层治理：
@@ -38,9 +40,10 @@
      - **`surface` 发言**交由 `SurfaceGate` 拦截。
 5. **SurfaceGate 表层意识闸门**
    - 拦截所有 `baseEpoch < currentEpoch` 的过时发言（防止“耳背乱说话”），并维护同 Epoch 短窗口去重防刷屏；当新发言携带 `urgency: "final"` 或 `supersedesPrevious: true` 增量升级时允许突破窗口放行。
-6. **Associative Resonance 联想唤醒与 Quiescence-Guard**
+6. **Associative Resonance 联想唤醒、Quiescence-Guard 与会话隔离**
    - 无需主节点轮询：黑板写入事件实时驱动 `ResonanceEngine` 评估跨分支线索规则，条件满足时从独立联想池拨付能量唤醒汇聚念头（`RESONANCE_FIRE`）。
-   - Live 模式默认开启通用 **Quiescence-Guard**：当全网即将静默、且当前 Epoch 存在晚于上次汇报的新增活跃证据时，自动唤醒只读终局汇聚念头（客户端超时默认 0 次重试快败交接），确保结论不会烂在黑板里。
+   - Live 模式默认开启通用 **Quiescence-Guard**：全网静默前若存在未汇总的新增活跃证据，自动唤醒终局汇聚念头；若当前回合晚于最后一次发言出现节点超时/异常（含接力中途超时），或长任务因能量耗尽暂驻检查点，立即给出清晰可恢复提示杜绝无声黑洞。
+   - 重启/新建会话时通过 `engine.dispose()` + `AbortSignal` + 服务端代际隔离立刻终止旧引擎在途请求与回调，彻底杜绝跨会话幽灵串台；Live 模式支持静默后多轮对话平滑补能，同时保留运转中高频突发的 `SESSION_BUDGET_CAPPED` 防护。
 
 ---
 
@@ -104,7 +107,7 @@ npm run server
 npm test
 ```
 
-串行执行 TypeScript 类型检查、`public/app.js` 语法检查以及全部 6 套确定性验证套件（共 45 项断言）：`demo:mock`、`demo:s2`、`test:s3`、`test:s4`、`test:s5`、`test:hotfix`。
+串行执行 TypeScript 类型检查、`public/app.js` 语法检查以及全部 8 套确定性验证套件（共 58 项断言）：`demo:mock`、`demo:s2`、`test:s3`、`test:s4`、`test:s5`、`test:hotfix`、`test:v1.1`、`test:v1.2`。
 
 ---
 
@@ -121,7 +124,7 @@ npm test
 - `workspace-tools.ts`：限定在工作区沙箱内的真实只读代码探索与受护栏保护的 `reports/*.md` 报告写入工具集。
 - `server.ts`：静态资源托管、`/api/config` 配置接口与节流合并推送的全双工 WebSocket 服务层。
 - `demo-mock.ts` / `demo-sprint2.ts` / `demo-live.ts`：Phase 1 基础剧本、Sprint 2 全特性剧本与终端全双工交互入口。
-- `test-sprint3.ts` / `test-sprint4.ts` / `test-sprint5.ts` / `test-hotfix.ts`：覆盖 Studio WS、本地仿真 OpenAI 容错、内核自愈与 v1.0.0 热修的零外网自动化测试套件。
+- `test-sprint3.ts` / `test-sprint4.ts` / `test-sprint5.ts` / `test-hotfix.ts` / `test-v1.1.ts` / `test-v1.2.ts`：覆盖 Studio WS、本地仿真 OpenAI 容错、内核自愈、热修、记忆闭环/会话隔离与长任务原语的零外网自动化测试套件。
 
 ### `public/`
 - `index.html`：Flux-Mind Studio 三栏响应式控制台结构（全双工对话流 / SVG 实时意识流拓扑图 / 黑板与 Trace 面板）。
