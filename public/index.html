@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flux-Mind Studio — 无主从意识流实时遥测控制台</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="studio-shell">
+    <!-- ==================== Top HUD Header ==================== -->
+    <header class="hud-header">
+      <div class="hud-left">
+        <div class="brand">
+          <span class="brand-glyph" aria-hidden="true">◈</span>
+          <span class="brand-title">FLUX-MIND</span>
+          <span class="brand-tag">STUDIO</span>
+        </div>
+
+        <div id="ws-status-pill" class="hud-pill status-connecting" title="WebSocket 连接状态">
+          <span class="dot"></span>
+          <span id="ws-status-text">CONNECTING</span>
+        </div>
+
+        <div class="control-group" role="group" aria-label="运行模式">
+          <button id="mode-mock-btn" class="seg-btn active" type="button" data-mode="mock">Mock</button>
+          <button id="mode-live-btn" class="seg-btn" type="button" data-mode="live">Live</button>
+        </div>
+
+        <div id="scenario-wrap" class="control-select-wrap">
+          <label class="ctrl-label" for="scenario-select">剧本</label>
+          <select id="scenario-select" class="hud-select">
+            <option value="s2" selected>Sprint 2 完整剧本</option>
+            <option value="s1">Sprint 1 基础剧本</option>
+          </select>
+        </div>
+
+        <div id="timescale-wrap" class="control-slider-wrap" title="Mock 慢放倍率（放慢推理与工具延迟，方便肉眼观测与中途插话）">
+          <label class="ctrl-label" for="timescale-slider">慢放</label>
+          <input id="timescale-slider" type="range" min="0.5" max="10" step="0.5" value="6" />
+          <span id="timescale-value" class="mono-val">6.0x</span>
+        </div>
+      </div>
+
+      <div class="hud-right">
+        <div id="epoch-badge" class="epoch-badge" title="当前乐观并发 Epoch 版本">
+          <span class="epoch-label">EPOCH</span>
+          <span id="epoch-value" class="epoch-num">E1</span>
+        </div>
+
+        <div id="engine-state-pill" class="hud-pill engine-quiescent">
+          <span class="dot"></span>
+          <span id="engine-state-text">QUIESCENT 全网静默</span>
+        </div>
+
+        <div class="energy-hud" title="会话总能量账本 (totalEnergyInjected / maxSessionEnergy)">
+          <div class="energy-hud-top">
+            <span class="ctrl-label">会话能量</span>
+            <span id="energy-ledger-text" class="mono-val">0 / 500</span>
+          </div>
+          <div class="energy-bar-track">
+            <div id="energy-bar-fill" class="energy-bar-fill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div class="resonance-hud" title="黑板联想唤醒池剩余能量">
+          <span class="res-icon">✦</span>
+          <span class="ctrl-label">联想池</span>
+          <span id="resonance-pool-text" class="mono-val">120</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Live Mode Toast / Notice -->
+    <div id="hud-toast" class="hud-toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- ==================== 3-Column Main Telemetry Grid ==================== -->
+    <main class="studio-grid">
+      <!-- Left Column: True Full-Duplex Dialogue Stream -->
+      <section class="panel panel-chat">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span class="title-dot cyan"></span>
+            <span>全双工对话流</span>
+          </div>
+          <label class="toggle-chip" title="以半透明删除线透视被 SurfaceGate 拦下的过时/重复发言">
+            <input id="toggle-ghost-surfaces" type="checkbox" checked />
+            <span>透视拦截</span>
+            <span id="blocked-count-badge" class="mini-badge red">0</span>
+          </label>
+        </div>
+
+        <div id="chat-stream" class="chat-stream">
+          <div class="empty-hint">
+            <div class="empty-title">意识流引擎已就绪</div>
+            <p>
+              点击下方 <strong>启动意识流</strong>（默认 6x 慢放），观察右侧念头分叉与工具接力；
+              运转期间可随时点击快捷胶囊或直接敲回车<strong>中途插话</strong>，无需等待、绝不中断。
+            </p>
+          </div>
+        </div>
+
+        <div class="chat-dock">
+          <div class="quick-capsules">
+            <button
+              class="capsule-btn"
+              type="button"
+              data-impulse="别查测试库了，只看生产库！"
+              title="随时触发 epoch++ 切换至生产库"
+            >
+              ⚡ 别查测试库了，只看生产库！
+            </button>
+            <button
+              class="capsule-btn"
+              type="button"
+              data-impulse="确认缺索引后严禁直接改库，只输出 Online DDL 与回滚预案！"
+              title="追加第二条写保护约束（触发多轮累积约束与写工具复核）"
+            >
+              🛡 严禁执行写库 DDL，只给方案
+            </button>
+            <button
+              class="capsule-btn"
+              type="button"
+              data-impulse="顺便把去年归档表也全扫描一遍"
+              title="测试高频追问与会话预算上限"
+            >
+              📦 顺便扫描归档表
+            </button>
+          </div>
+
+          <form id="chat-form" class="chat-form">
+            <textarea
+              id="chat-input"
+              class="chat-input"
+              rows="2"
+              placeholder="输入任务或随时敲回车中途插话（永不锁死）…"
+            >排查订单接口突然变慢</textarea>
+            <div class="chat-actions">
+              <button id="btn-restart" class="btn-secondary" type="button" title="以此输入作为全新 root_intent 重新启动">
+                ↺ 新一轮
+              </button>
+              <button id="btn-send" class="btn-primary" type="submit">
+                ▶ 启动意识流
+              </button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- Center Column: Live SVG DAG Topology + Node Inspector -->
+      <section class="panel panel-dag">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span class="title-dot emerald"></span>
+            <span>实时意识流拓扑图</span>
+            <span id="dag-stats-text" class="sub-meta">0 节点 · 0 连线</span>
+          </div>
+          <div class="dag-controls">
+            <label class="toggle-chip" title="显示被能量下限 E_min 或贪心重分配丢弃的断头分支">
+              <input id="toggle-energy-drops" type="checkbox" checked />
+              <span>丢弃枝</span>
+            </label>
+            <button id="btn-zoom-out" class="icon-btn" type="button" title="缩小">−</button>
+            <span id="zoom-level-text" class="mono-val zoom-readout">100%</span>
+            <button id="btn-zoom-in" class="icon-btn" type="button" title="放大">+</button>
+            <button id="btn-fit-view" class="icon-btn wide" type="button" title="自适应居中">⌖ 居中</button>
+          </div>
+        </div>
+
+        <div class="dag-legend">
+          <span class="legend-item"><i class="swatch running"></i>活跃念头</span>
+          <span class="legend-item"><i class="swatch dead"></i>已释放(父死)</span>
+          <span class="legend-item"><i class="swatch tool"></i>异步工具</span>
+          <span class="legend-item"><i class="swatch dedup"></i>单飞合并</span>
+          <span class="legend-item"><i class="swatch write-block"></i>写拦截</span>
+          <span class="legend-item"><i class="swatch resonance"></i>联想唤醒</span>
+          <span class="legend-item"><i class="swatch epoch"></i>Epoch冲击波</span>
+        </div>
+
+        <div id="dag-viewport" class="dag-viewport">
+          <svg id="dag-svg" class="dag-svg" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <filter id="glow-cyan" x="-30%" y="-30%" width="160%" height="160%">
+                <feGaussianBlur stdDeviation="3.5" result="blur" />
+                <feMerge>
+                  <feMergeNode in="blur" />
+                  <feMergeNode in="SourceGraphic" />
+                </feMerge>
+              </filter>
+              <filter id="glow-resonance" x="-30%" y="-30%" width="160%" height="160%">
+                <feGaussianBlur stdDeviation="4" result="blur" />
+                <feMerge>
+                  <feMergeNode in="blur" />
+                  <feMergeNode in="SourceGraphic" />
+                </feMerge>
+              </filter>
+              <filter id="glow-amber" x="-30%" y="-30%" width="160%" height="160%">
+                <feGaussianBlur stdDeviation="3" result="blur" />
+                <feMerge>
+                  <feMergeNode in="blur" />
+                  <feMergeNode in="SourceGraphic" />
+                </feMerge>
+              </filter>
+              <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+              </marker>
+              <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b" />
+              </marker>
+              <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#60a5fa" />
+              </marker>
+              <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#f43f5e" />
+              </marker>
+              <marker id="arrow-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc" />
+              </marker>
+              <marker id="arrow-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#facc15" />
+              </marker>
+            </defs>
+            <g id="dag-world">
+              <g id="dag-shocks"></g>
+              <g id="dag-edges"></g>
+              <g id="dag-nodes"></g>
+            </g>
+          </svg>
+          <div id="dag-empty" class="dag-empty">
+            等待意识流启动… 支持滚轮缩放、左键拖拽平移、点击任意节点检视详情
+          </div>
+        </div>
+
+        <!-- Collapsible Node Inspector Drawer -->
+        <aside id="node-inspector" class="node-inspector collapsed">
+          <div class="inspector-header">
+            <div class="inspector-title-wrap">
+              <span id="inspector-badge" class="inspector-badge">NODE</span>
+              <span id="inspector-title" class="inspector-title">点击画布中任意节点查看详情</span>
+            </div>
+            <button id="btn-close-inspector" class="icon-btn" type="button" title="折叠检视抽屉">✕</button>
+          </div>
+          <div id="inspector-body" class="inspector-body"></div>
+        </aside>
+      </section>
+
+      <!-- Right Column: Subconscious Blackboard & Live Trace Stream -->
+      <section class="panel panel-right">
+        <div class="panel-header tabs-header">
+          <div class="tab-bar" role="tablist">
+            <button id="tab-board" class="tab-btn active" type="button" role="tab" aria-selected="true">
+              黑板记忆
+              <span id="board-count-badge" class="mini-badge cyan">0</span>
+            </button>
+            <button id="tab-trace" class="tab-btn" type="button" role="tab" aria-selected="false">
+              实时 Trace
+              <span id="trace-count-badge" class="mini-badge slate">0</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Blackboard Tab Pane -->
+        <div id="pane-board" class="right-pane active">
+          <div class="sub-toolbar">
+            <label class="toggle-chip">
+              <input id="toggle-superseded" type="checkbox" checked />
+              <span>显示已废止条目</span>
+            </label>
+            <span id="board-stats-meta" class="sub-meta">活跃 0 · 废止 0</span>
+          </div>
+
+          <div id="board-scroll" class="board-scroll">
+            <div class="board-section">
+              <div class="section-label">📌 置顶锚点（root_intent &amp; 活跃指令）</div>
+              <div id="board-pinned" class="board-list">
+                <div class="mini-empty">暂无置顶意图</div>
+              </div>
+            </div>
+
+            <div class="board-section">
+              <div class="section-label">🧠 工作记忆池（实时半衰期显著性 · 支持人工手术废止）</div>
+              <div id="board-working" class="board-list">
+                <div class="mini-empty">黑板空闲中</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Trace Log Tab Pane -->
+        <div id="pane-trace" class="right-pane">
+          <div class="sub-toolbar">
+            <select id="trace-filter-select" class="hud-select compact">
+              <option value="ALL">全部事件 (ALL)</option>
+              <option value="THOUGHT">念头生命周期 (THOUGHT_*)</option>
+              <option value="TOOL">工具与安全护栏 (TOOL_*)</option>
+              <option value="BOARD">黑板与记忆手术 (BOARD_*)</option>
+              <option value="EPOCH_RESONANCE">Epoch &amp; 联想唤醒</option>
+              <option value="SURFACE">表层意识闸门 (SURFACE_*)</option>
+              <option value="ENERGY">能量丢弃与封顶</option>
+            </select>
+            <label class="toggle-chip">
+              <input id="toggle-trace-autoscroll" type="checkbox" checked />
+              <span>自动滚动</span>
+            </label>
+          </div>
+          <div id="trace-list" class="trace-list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

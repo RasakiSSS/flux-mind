@@ -1,0 +1,2180 @@
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+const MODE_PRESETS = {
+  mock: {
+    defaultPrompt: '排查订单接口突然变慢',
+    capsules: [
+      {
+        label: '⚡ 别查测试库了，只看生产库！',
+        impulse: '别查测试库了，只看生产库！',
+        title: '随时触发 epoch++ 切换至生产库',
+      },
+      {
+        label: '🛡 严禁执行写库 DDL，只给方案',
+        impulse: '确认缺索引后严禁直接改库，只输出 Online DDL 与回滚预案！',
+        title: '追加第二条写保护约束（触发多轮累积约束与写工具复核）',
+      },
+      {
+        label: '📦 顺便扫描归档表',
+        impulse: '顺便把去年归档表也全扫描一遍',
+        title: '测试高频追问与会话预算上限',
+      },
+    ],
+  },
+  live: {
+    defaultPrompt: '并行分析当前 flux-mind 项目的核心模块结构与并发安全机制',
+    capsules: [
+      {
+        label: '⚡ 别看 public，只聚焦 src 内核与能量守恒',
+        impulse: '先别看前端 public 目录，只聚焦 src 里的内核与能量守恒逻辑',
+        title: '实时插话缩小源码分析范围',
+      },
+      {
+        label: '🛡 严禁写报告文件，直接总结',
+        impulse: '严禁写报告文件，直接在对话里总结即可',
+        title: '触发 Epoch 升级并约束 ws_write_report 写操作护栏',
+      },
+      {
+        label: '📝 写入分析报告 reports/arch-audit.md',
+        impulse: '请整理一份架构分析报告写入 reports/arch-audit.md',
+        title: '测试真实工作区沙箱写报告工具 ws_write_report',
+      },
+    ],
+  },
+};
+
+// ==================== DOM References ====================
+const el = {
+  wsStatusPill: document.getElementById('ws-status-pill'),
+  wsStatusText: document.getElementById('ws-status-text'),
+  modeMockBtn: document.getElementById('mode-mock-btn'),
+  modeLiveBtn: document.getElementById('mode-live-btn'),
+  scenarioWrap: document.getElementById('scenario-wrap'),
+  scenarioSelect: document.getElementById('scenario-select'),
+  timescaleWrap: document.getElementById('timescale-wrap'),
+  timescaleSlider: document.getElementById('timescale-slider'),
+  timescaleValue: document.getElementById('timescale-value'),
+  epochBadge: document.getElementById('epoch-badge'),
+  epochValue: document.getElementById('epoch-value'),
+  engineStatePill: document.getElementById('engine-state-pill'),
+  engineStateText: document.getElementById('engine-state-text'),
+  energyLedgerText: document.getElementById('energy-ledger-text'),
+  energyBarFill: document.getElementById('energy-bar-fill'),
+  resonancePoolText: document.getElementById('resonance-pool-text'),
+  hudToast: document.getElementById('hud-toast'),
+
+  toggleGhostSurfaces: document.getElementById('toggle-ghost-surfaces'),
+  blockedCountBadge: document.getElementById('blocked-count-badge'),
+  chatStream: document.getElementById('chat-stream'),
+  chatForm: document.getElementById('chat-form'),
+  chatInput: document.getElementById('chat-input'),
+  btnSend: document.getElementById('btn-send'),
+  btnRestart: document.getElementById('btn-restart'),
+  capsuleButtons: Array.from(document.querySelectorAll('.capsule-btn')),
+
+  dagStatsText: document.getElementById('dag-stats-text'),
+  toggleEnergyDrops: document.getElementById('toggle-energy-drops'),
+  btnZoomOut: document.getElementById('btn-zoom-out'),
+  btnZoomIn: document.getElementById('btn-zoom-in'),
+  btnFitView: document.getElementById('btn-fit-view'),
+  zoomLevelText: document.getElementById('zoom-level-text'),
+  dagViewport: document.getElementById('dag-viewport'),
+  dagSvg: document.getElementById('dag-svg'),
+  dagWorld: document.getElementById('dag-world'),
+  dagShocks: document.getElementById('dag-shocks'),
+  dagEdges: document.getElementById('dag-edges'),
+  dagNodes: document.getElementById('dag-nodes'),
+  dagEmpty: document.getElementById('dag-empty'),
+
+  nodeInspector: document.getElementById('node-inspector'),
+  inspectorBadge: document.getElementById('inspector-badge'),
+  inspectorTitle: document.getElementById('inspector-title'),
+  inspectorBody: document.getElementById('inspector-body'),
+  btnCloseInspector: document.getElementById('btn-close-inspector'),
+
+  tabBoard: document.getElementById('tab-board'),
+  tabTrace: document.getElementById('tab-trace'),
+  paneBoard: document.getElementById('pane-board'),
+  paneTrace: document.getElementById('pane-trace'),
+  boardCountBadge: document.getElementById('board-count-badge'),
+  traceCountBadge: document.getElementById('trace-count-badge'),
+  toggleSuperseded: document.getElementById('toggle-superseded'),
+  boardStatsMeta: document.getElementById('board-stats-meta'),
+  boardScroll: document.getElementById('board-scroll'),
+  boardPinned: document.getElementById('board-pinned'),
+  boardWorking: document.getElementById('board-working'),
+  traceFilterSelect: document.getElementById('trace-filter-select'),
+  toggleTraceAutoscroll: document.getElementById('toggle-trace-autoscroll'),
+  traceList: document.getElementById('trace-list'),
+};
+
+// ==================== Application State ====================
+const state = {
+  ws: null,
+  wsConnected: false,
+  reconnectDelayMs: 1000,
+  config: {
+    liveAvailable: false,
+    defaultModel: 'gpt-4o-mini',
+    defaultTimeScale: 6,
+  },
+  mode: 'mock',
+  scenario: 's2',
+  timeScale: 6,
+  hasStarted: false,
+  isActive: false,
+  epoch: 1,
+  snapshot: null,
+  traces: [],
+  seenTraceKeys: new Set(),
+  chatItems: [],
+  seenChatKeys: new Set(),
+  expandedBoardIds: new Set(),
+  selectedNodeId: null,
+  toastTimer: null,
+  renderScheduled: false,
+
+  // Camera state for SVG Pan & Zoom
+  camera: {
+    x: 24,
+    y: 28,
+    scale: 1,
+    manual: false,
+    dragging: false,
+    dragMoved: false,
+    startX: 0,
+    startY: 0,
+    originX: 0,
+    originY: 0,
+  },
+
+  // Incremental DAG graph state
+  graph: createEmptyGraph(),
+};
+
+function createEmptyGraph() {
+  return {
+    seq: 0,
+    nodes: new Map(),
+    edges: new Map(),
+    shocks: [],
+    toolNodeByDispatchId: new Map(),
+    latestToolByCacheKey: new Map(),
+    impulseNodeByEpoch: new Map(),
+    blockedNodeByReviewId: new Map(),
+    dropSeq: 0,
+  };
+}
+
+// ==================== Helpers ====================
+function escapeHtml(raw) {
+  return String(raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function truncate(text, maxLen = 28) {
+  const s = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (s.length <= maxLen) return s;
+  return `${s.slice(0, maxLen - 1)}…`;
+}
+
+function formatMs(ms) {
+  return `+${String(Math.max(0, Math.round(ms ?? 0))).padStart(5, '0')}ms`;
+}
+
+function showToast(message, durationMs = 3600) {
+  if (state.toastTimer) clearTimeout(state.toastTimer);
+  el.hudToast.textContent = message;
+  el.hudToast.classList.remove('hidden');
+  state.toastTimer = setTimeout(() => {
+    el.hudToast.classList.add('hidden');
+  }, durationMs);
+}
+
+function flashEpochBadge() {
+  el.epochBadge.classList.remove('epoch-flash');
+  void el.epochBadge.offsetWidth;
+  el.epochBadge.classList.add('epoch-flash');
+}
+
+function sendWs(payload) {
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+    showToast('WebSocket 尚未连接，请稍候重试。');
+    return false;
+  }
+  state.ws.send(JSON.stringify(payload));
+  return true;
+}
+
+function resetSessionVisuals() {
+  state.traces = [];
+  state.seenTraceKeys.clear();
+  state.chatItems = [];
+  state.seenChatKeys.clear();
+  state.expandedBoardIds.clear();
+  state.selectedNodeId = null;
+  state.graph = createEmptyGraph();
+  state.camera.manual = false;
+  state.epoch = 1;
+
+  el.epochValue.textContent = 'E1';
+  el.blockedCountBadge.textContent = '0';
+  el.traceCountBadge.textContent = '0';
+  el.traceList.innerHTML = '';
+  el.chatStream.innerHTML = '';
+  el.nodeInspector.classList.add('collapsed');
+  el.inspectorTitle.textContent = '点击画布中任意节点查看详情';
+  el.inspectorBody.innerHTML = '';
+  scheduleDagRender();
+}
+
+// ==================== Config & WebSocket ====================
+async function loadServerConfig() {
+  try {
+    const res = await fetch('/api/config');
+    if (!res.ok) return;
+    const cfg = await res.json();
+    state.config.liveAvailable = Boolean(cfg.liveAvailable);
+    state.config.defaultModel = cfg.defaultModel || 'gpt-4o-mini';
+    if (typeof cfg.defaultTimeScale === 'number') {
+      state.timeScale = cfg.defaultTimeScale;
+      el.timescaleSlider.value = String(cfg.defaultTimeScale);
+      el.timescaleValue.textContent = `${cfg.defaultTimeScale.toFixed(1)}x`;
+    }
+    if (!state.config.liveAvailable) {
+      el.modeLiveBtn.classList.add('live-unavailable');
+      el.modeLiveBtn.title = '未检测到 LLM_API_KEY（请参考 .env.example 配置 .env）';
+    } else {
+      el.modeLiveBtn.classList.remove('live-unavailable');
+      el.modeLiveBtn.title = `已就绪 · 模型 ${state.config.defaultModel}`;
+    }
+  } catch {
+    // Non-fatal if /api/config temporarily unavailable.
+  }
+}
+
+function updateWsIndicator(status) {
+  el.wsStatusPill.classList.remove('status-connected', 'status-connecting', 'status-offline');
+  if (status === 'connected') {
+    el.wsStatusPill.classList.add('status-connected');
+    el.wsStatusText.textContent = 'WS ONLINE';
+  } else if (status === 'connecting') {
+    el.wsStatusPill.classList.add('status-connecting');
+    el.wsStatusText.textContent = 'CONNECTING';
+  } else {
+    el.wsStatusPill.classList.add('status-offline');
+    el.wsStatusText.textContent = 'OFFLINE';
+  }
+}
+
+function connectWebSocket() {
+  updateWsIndicator('connecting');
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  state.ws = ws;
+
+  ws.addEventListener('open', () => {
+    state.wsConnected = true;
+    state.reconnectDelayMs = 1000;
+    updateWsIndicator('connected');
+    sendWs({ type: 'snapshot' });
+  });
+
+  ws.addEventListener('message', (ev) => {
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    handleServerMessage(msg);
+  });
+
+  ws.addEventListener('close', () => {
+    state.wsConnected = false;
+    updateWsIndicator('offline');
+    const delay = state.reconnectDelayMs;
+    state.reconnectDelayMs = Math.min(5000, delay * 1.5);
+    setTimeout(connectWebSocket, delay);
+  });
+
+  ws.addEventListener('error', () => {
+    updateWsIndicator('offline');
+  });
+}
+
+function handleServerMessage(msg) {
+  if (!msg || typeof msg !== 'object') return;
+
+  if (msg.type === 'error') {
+    showToast(`服务端提示：${msg.message}`, 4500);
+    return;
+  }
+
+  if (msg.type === 'trace' && msg.event) {
+    ingestTraceEvent(msg.event);
+    return;
+  }
+
+  if (msg.type === 'surface' && msg.output) {
+    ingestSurfaceOutput(msg.output);
+    return;
+  }
+
+  if (msg.type === 'state_snapshot' && msg.snapshot) {
+    applySnapshot(msg.snapshot);
+  }
+}
+
+// ==================== Snapshot & HUD Updates ====================
+function applySnapshot(snapshot) {
+  const prevEpoch = state.epoch;
+  state.snapshot = snapshot;
+  state.epoch = snapshot.epoch ?? 1;
+  state.hasStarted = Boolean(snapshot.rootIntentId);
+  state.isActive = state.hasStarted && !snapshot.isQuiescent;
+
+  el.epochValue.textContent = `E${state.epoch}`;
+  if (state.epoch > prevEpoch) {
+    flashEpochBadge();
+  }
+
+  // Engine status pill
+  el.engineStatePill.classList.remove('engine-active', 'engine-quiescent');
+  if (state.isActive) {
+    el.engineStatePill.classList.add('engine-active');
+    const activeT = snapshot.activeThoughts?.length ?? 0;
+    const inFlight = snapshot.inFlightTools?.length ?? 0;
+    el.engineStateText.textContent = `ACTIVE 运转中 (T:${activeT} · Tool:${inFlight})`;
+  } else {
+    el.engineStatePill.classList.add('engine-quiescent');
+    el.engineStateText.textContent = 'QUIESCENT 全网静默';
+  }
+
+  // Energy ledger bar
+  const ledger = snapshot.energyLedger;
+  if (ledger) {
+    const used = ledger.totalEnergyInjected ?? 0;
+    const max = Math.max(1, ledger.maxSessionEnergy ?? 500);
+    const pct = Math.min(100, Math.round((used / max) * 100));
+    el.energyLedgerText.textContent = `${used} / ${max}`;
+    el.energyBarFill.style.width = `${pct}%`;
+    el.energyBarFill.classList.remove('warn', 'capped');
+    if (used >= max) {
+      el.energyBarFill.classList.add('capped');
+    } else if (pct >= 75) {
+      el.energyBarFill.classList.add('warn');
+    }
+    el.resonancePoolText.textContent = String(ledger.resonanceEnergyPool ?? 0);
+  }
+
+  // Dynamic input dock button state (input NEVER disabled!)
+  updateSendButtonAppearance();
+
+  // Backfill traces/surfaces on initial connect or reload if local state is empty
+  if (state.traces.length === 0 && Array.isArray(snapshot.recentTraces) && snapshot.recentTraces.length > 0) {
+    for (const ev of snapshot.recentTraces) {
+      ingestTraceEvent(ev, true);
+    }
+    scheduleDagRender();
+  }
+  if (snapshot.surfaces) {
+    el.blockedCountBadge.textContent = String(snapshot.surfaces.blockedCount ?? 0);
+    if (Array.isArray(snapshot.surfaces.passed)) {
+      for (const out of snapshot.surfaces.passed) {
+        ingestSurfaceOutput(out, true);
+      }
+    }
+    if (Array.isArray(snapshot.surfaces.blocked)) {
+      for (const rec of snapshot.surfaces.blocked) {
+        ingestBlockedRecord(rec, true);
+      }
+    }
+    renderChatStream();
+  }
+
+  // Render Blackboard
+  renderBlackboard();
+}
+
+function updateSendButtonAppearance() {
+  if (state.isActive) {
+    el.btnSend.textContent = '⚡ 中途插话（不中断推理）';
+    el.btnSend.classList.add('impulse-mode');
+    el.chatInput.classList.add('impulse-ready');
+  } else if (state.hasStarted) {
+    el.btnSend.textContent = '⚡ 追加插话（延续黑板）';
+    el.btnSend.classList.add('impulse-mode');
+    el.chatInput.classList.remove('impulse-ready');
+  } else {
+    el.btnSend.textContent = '▶ 启动意识流';
+    el.btnSend.classList.remove('impulse-mode');
+    el.chatInput.classList.remove('impulse-ready');
+  }
+}
+
+// ==================== Chat Stream Management ====================
+function addChatItem(key, item, deferRender = false) {
+  if (state.seenChatKeys.has(key)) return;
+  state.seenChatKeys.add(key);
+  state.chatItems.push(item);
+  if (!deferRender) {
+    renderChatStream();
+  }
+}
+
+function ingestSurfaceOutput(output, deferRender = false) {
+  addChatItem(
+    `surf_pass_${output.id}`,
+    {
+      kind: 'surface_pass',
+      timestamp: output.timestamp,
+      output,
+    },
+    deferRender
+  );
+}
+
+function ingestBlockedRecord(record, deferRender = false) {
+  const key = `surf_block_${record.thoughtId}_${record.timestamp}_${record.reason}`;
+  addChatItem(
+    key,
+    {
+      kind: 'surface_blocked',
+      timestamp: record.timestamp,
+      record,
+    },
+    deferRender
+  );
+  const count = state.chatItems.filter((i) => i.kind === 'surface_blocked').length;
+  el.blockedCountBadge.textContent = String(count);
+}
+
+function renderChatStream() {
+  const showGhosts = el.toggleGhostSurfaces.checked;
+  const visible = state.chatItems.filter((item) => showGhosts || item.kind !== 'surface_blocked');
+
+  if (visible.length === 0) {
+    if (!state.hasStarted) {
+      el.chatStream.innerHTML = `
+        <div class="empty-hint">
+          <div class="empty-title">意识流引擎已就绪</div>
+          <p>
+            点击下方 <strong>启动意识流</strong>（默认 6x 慢放），观察右侧念头分叉与工具接力；
+            运转期间可随时点击快捷胶囊或直接敲回车<strong>中途插话</strong>，无需等待、绝不中断。
+          </p>
+        </div>
+      `;
+    }
+    return;
+  }
+
+  const html = visible
+    .map((item) => {
+      if (item.kind === 'user_intent') {
+        return `
+          <div class="msg-card user-intent">
+            <div class="msg-meta">
+              <span class="pill-tag cyan">ROOT INTENT</span>
+              <span>E${item.epoch}</span>
+              <span>${formatMs(item.elapsedMs)}</span>
+            </div>
+            <div class="msg-body">${escapeHtml(item.text)}</div>
+          </div>
+        `;
+      }
+
+      if (item.kind === 'user_impulse') {
+        return `
+          <div class="msg-card user-impulse">
+            <div class="msg-meta">
+              <span class="pill-tag amber">⚡ 中途插话</span>
+              <span>EPOCH E${item.previousEpoch} → E${item.epoch}</span>
+              <span>${formatMs(item.elapsedMs)}</span>
+            </div>
+            <div class="msg-body">${escapeHtml(item.text)}</div>
+          </div>
+        `;
+      }
+
+      if (item.kind === 'surface_pass') {
+        const out = item.output;
+        const urgency = out.urgency || 'milestone';
+        const urgencyTag =
+          urgency === 'final'
+            ? `<span class="pill-tag emerald">FINAL 终稿</span>`
+            : urgency === 'stream_chunk'
+              ? `<span class="pill-tag cyan">CHUNK</span>`
+              : `<span class="pill-tag blue">MILESTONE</span>`;
+        const upgradeBadge =
+          out.upgradedFrom || out.supersedesPrevious
+            ? `<span class="pill-tag amber">⬆ 升级${out.upgradedFrom ? `自 ${escapeHtml(out.upgradedFrom)}` : '覆盖前文'}</span>`
+            : '';
+        const breakoutFoot = out.breakoutReason
+          ? `<div class="msg-footnote">突破去重原因: ${escapeHtml(out.breakoutReason)}</div>`
+          : '';
+        return `
+          <div class="msg-card surface-pass urgency-${escapeHtml(urgency)}">
+            <div class="msg-meta">
+              ${urgencyTag}
+              ${upgradeBadge}
+              <span>${escapeHtml(out.id)} · ${escapeHtml(out.thoughtId)} · E${out.epoch}</span>
+            </div>
+            <div class="msg-body">${escapeHtml(out.message)}</div>
+            ${breakoutFoot}
+          </div>
+        `;
+      }
+
+      if (item.kind === 'surface_blocked') {
+        const rec = item.record;
+        const reasonLabel =
+          rec.reason === 'stale_epoch'
+            ? `过时前提拦截 (baseE=${rec.baseEpoch} < curE=${rec.currentEpoch})`
+            : rec.reason === 'duplicate_window'
+              ? '短窗口去重防刷屏'
+              : rec.reason;
+        return `
+          <div class="msg-card surface-blocked">
+            <div class="msg-meta">
+              <span class="pill-tag red">🛡 SurfaceGate 拦截</span>
+              <span>${escapeHtml(rec.thoughtId)} · ${escapeHtml(reasonLabel)}</span>
+            </div>
+            <div class="msg-body">${escapeHtml(rec.message)}</div>
+            <div class="msg-footnote">${escapeHtml(rec.detail)}</div>
+          </div>
+        `;
+      }
+
+      if (item.kind === 'callout') {
+        return `
+          <div class="msg-card system-callout ${item.variant || ''}">
+            <div class="msg-meta">
+              <span class="pill-tag ${item.badgeColor || 'purple'}">${escapeHtml(item.badge)}</span>
+              <span>E${item.epoch}</span>
+              <span>${formatMs(item.elapsedMs)}</span>
+            </div>
+            <div>${escapeHtml(item.text)}</div>
+          </div>
+        `;
+      }
+
+      return '';
+    })
+    .join('');
+
+  el.chatStream.innerHTML = html;
+  el.chatStream.scrollTop = el.chatStream.scrollHeight;
+}
+
+// ==================== Trace Ingestion & Incremental DAG ====================
+function ingestTraceEvent(event, deferRender = false) {
+  const dedupKey = `${event.timestamp}_${event.elapsedMs}_${event.type}_${event.thoughtId ?? ''}_${event.summary}`;
+  if (state.seenTraceKeys.has(dedupKey)) return;
+  state.seenTraceKeys.add(dedupKey);
+  state.traces.push(event);
+  el.traceCountBadge.textContent = String(state.traces.length);
+
+  // Sync HUD epoch immediately on EPOCH_BUMP
+  if (event.type === 'EPOCH_BUMP') {
+    state.epoch = event.epoch;
+    el.epochValue.textContent = `E${event.epoch}`;
+    flashEpochBadge();
+    addChatItem(
+      `impulse_E${event.epoch}_${event.elapsedMs}`,
+      {
+        kind: 'user_impulse',
+        epoch: event.epoch,
+        previousEpoch: event.data?.previousEpoch ?? Math.max(1, event.epoch - 1),
+        elapsedMs: event.elapsedMs,
+        text: String(event.data?.userText ?? event.summary),
+      },
+      deferRender
+    );
+  } else if (event.type === 'BOARD_WRITE' && event.data?.entryType === 'root_intent') {
+    const raw = event.summary.match(/"(.+)"/)?.[1] ?? event.summary;
+    addChatItem(
+      `root_${event.data?.entryId ?? event.elapsedMs}`,
+      {
+        kind: 'user_intent',
+        epoch: event.epoch,
+        elapsedMs: event.elapsedMs,
+        text: raw,
+      },
+      deferRender
+    );
+  } else if (event.type === 'SURFACE_BLOCKED') {
+    ingestBlockedRecord(
+      {
+        thoughtId: event.thoughtId ?? '?',
+        baseEpoch: Number(event.data?.baseEpoch ?? event.epoch),
+        currentEpoch: Number(event.data?.currentEpoch ?? event.epoch),
+        message: String(event.data?.message ?? event.summary),
+        urgency: String(event.data?.urgency ?? 'milestone'),
+        reason: String(event.data?.reason ?? 'stale_epoch'),
+        detail: String(event.data?.detail ?? event.summary),
+        timestamp: event.timestamp,
+      },
+      deferRender
+    );
+  } else if (event.type === 'RESONANCE_FIRE') {
+    addChatItem(
+      `res_${event.elapsedMs}_${event.thoughtId}`,
+      {
+        kind: 'callout',
+        badge: '✦ 黑板联想唤醒 RESONANCE_FIRE',
+        badgeColor: 'purple',
+        epoch: event.epoch,
+        elapsedMs: event.elapsedMs,
+        text: `规则「${event.data?.ruleName ?? event.data?.ruleId ?? 'Resonance'}」跨分支集齐证据，自动唤醒 ${event.thoughtId} (E=${event.energy})。`,
+      },
+      deferRender
+    );
+  } else if (event.type === 'TOOL_BLOCKED_STALE_WRITE') {
+    addChatItem(
+      `stale_write_${event.elapsedMs}_${event.thoughtId}`,
+      {
+        kind: 'callout',
+        variant: 'guard',
+        badge: '🛡 写操作护栏拦截',
+        badgeColor: 'red',
+        epoch: event.epoch,
+        elapsedMs: event.elapsedMs,
+        text: `过时念头 ${event.thoughtId}(E${event.data?.parentBaseEpoch}) 试图执行写工具 ${event.data?.toolName}，已拦截并降级为 E${event.data?.currentEpoch} 复核念头 ${event.data?.reviewThoughtId}。`,
+      },
+      deferRender
+    );
+  } else if (event.type === 'THOUGHT_ERROR') {
+    addChatItem(
+      `thought_err_${event.elapsedMs}_${event.thoughtId}`,
+      {
+        kind: 'callout',
+        variant: 'guard',
+        badge: '⚠ 推理故障隔离 THOUGHT_ERROR',
+        badgeColor: 'red',
+        epoch: event.epoch,
+        elapsedMs: event.elapsedMs,
+        text: `念头 ${event.thoughtId} 推理失败（槽位已安全释放，未阻塞全网）：${event.data?.error ?? event.summary}`,
+      },
+      deferRender
+    );
+  } else if (event.type === 'IMPULSE_DEDUP') {
+    addChatItem(
+      `impulse_dedup_${event.elapsedMs}`,
+      {
+        kind: 'callout',
+        variant: 'info',
+        badge: 'ℹ 重复插话幂等去重 IMPULSE_DEDUP',
+        badgeColor: 'amber',
+        epoch: event.epoch,
+        elapsedMs: event.elapsedMs,
+        text: `指令“${truncate(event.data?.userText ?? '', 48)}”与当前活跃指令重复，维持 Epoch E${event.epoch} 不变，未重复注能、未冲毁正在收敛的分支。`,
+      },
+      deferRender
+    );
+  }
+
+  applyTraceToGraph(event);
+  appendTraceRow(event);
+
+  if (state.selectedNodeId) {
+    renderInspector(state.selectedNodeId);
+  }
+
+  if (!deferRender) {
+    scheduleDagRender();
+  }
+}
+
+function getMaxGraphCol() {
+  let maxCol = 0;
+  for (const node of state.graph.nodes.values()) {
+    if (node.col > maxCol) maxCol = node.col;
+  }
+  return maxCol;
+}
+
+function ensureNode(id, defaults) {
+  const existing = state.graph.nodes.get(id);
+  if (existing) {
+    Object.assign(existing, defaults);
+    return existing;
+  }
+  state.graph.seq += 1;
+  const created = {
+    id,
+    order: state.graph.seq,
+    col: 0,
+    x: 0,
+    y: 0,
+    traces: [],
+    ...defaults,
+  };
+  state.graph.nodes.set(id, created);
+  return created;
+}
+
+function addEdge(from, to, kind, label = '', meta = {}) {
+  if (!from || !to || from === to) return;
+  const key = `${from}->${to}::${kind}::${label}`;
+  if (state.graph.edges.has(key)) return;
+  state.graph.edges.set(key, { id: key, from, to, kind, label, ...meta });
+}
+
+function attachTraceToNode(nodeId, event) {
+  const node = state.graph.nodes.get(nodeId);
+  if (node) {
+    node.traces.push(event);
+  }
+}
+
+function applyTraceToGraph(event) {
+  const g = state.graph;
+  const d = event.data || {};
+
+  if (event.type === 'EPOCH_BUMP') {
+    const newEpoch = Number(d.newEpoch ?? event.epoch);
+    const shockCol = Math.max(1, getMaxGraphCol());
+    const impulseId = `impulse_E${newEpoch}`;
+    const node = ensureNode(impulseId, {
+      kind: 'impulse',
+      label: `⚡ EPOCH E${newEpoch}`,
+      subtitle: truncate(d.userText ?? event.summary, 24),
+      fullText: String(d.userText ?? event.summary),
+      epoch: newEpoch,
+      col: shockCol,
+      energy: d.requestedEnergy ?? event.energy ?? 0,
+    });
+    node.traces.push(event);
+    g.impulseNodeByEpoch.set(newEpoch, impulseId);
+    g.shocks.push({
+      id: `shock_E${newEpoch}`,
+      epoch: newEpoch,
+      col: shockCol,
+      label: `⚡ EPOCH E${newEpoch} · ${truncate(d.userText ?? '', 22)}`,
+    });
+    return;
+  }
+
+  if (event.type === 'THOUGHT_SPAWN') {
+    const childId = String(d.childId ?? event.thoughtId ?? '');
+    if (!childId) return;
+    const parentId = d.parentId ? String(d.parentId) : null;
+    const baseEpoch = Number(d.baseEpoch ?? event.epoch);
+    const energy = Number(d.allocatedEnergy ?? event.energy ?? 0);
+    const focusPrompt = String(d.focusPrompt ?? '');
+    const upgraded = Boolean(d.inheritedFromStaleParent);
+
+    let col = 0;
+    const reviewSource = g.blockedNodeByReviewId.get(childId);
+    if (reviewSource && g.nodes.has(reviewSource)) {
+      col = g.nodes.get(reviewSource).col + 1;
+      addEdge(reviewSource, childId, 'blocked', `复核 E=${energy}`);
+    } else if (!parentId && baseEpoch > 1 && g.impulseNodeByEpoch.has(baseEpoch)) {
+      const impId = g.impulseNodeByEpoch.get(baseEpoch);
+      const impNode = g.nodes.get(impId);
+      col = (impNode?.col ?? 1) + 1;
+      addEdge(impId, childId, 'impulse', `校准 E=${energy}`);
+    } else if (parentId && g.nodes.has(parentId)) {
+      col = g.nodes.get(parentId).col + 1;
+      const edgeLabel = `E=${energy}${upgraded ? ` · E${baseEpoch}` : ''}${d.scaled ? '↓' : ''}`;
+      addEdge(parentId, childId, 'spawn', edgeLabel, { upgraded });
+    }
+
+    const node = ensureNode(childId, {
+      kind: 'thought',
+      status: 'queued',
+      label: childId,
+      subtitle: truncate(focusPrompt, 24),
+      focusPrompt,
+      parentId,
+      baseEpoch,
+      epoch: event.epoch,
+      energy,
+      initialEnergy: energy,
+      upgraded,
+      reallocated: Boolean(d.reallocated),
+      isResonance: false,
+      col,
+    });
+    node.traces.push(event);
+    return;
+  }
+
+  if (event.type === 'RESONANCE_FIRE') {
+    const thoughtId = String(d.thoughtId ?? event.thoughtId ?? '');
+    if (!thoughtId) return;
+    const anchorId = `res_anchor_${event.elapsedMs}_${thoughtId}`;
+    const anchorCol = Math.max(2, getMaxGraphCol());
+    const anchor = ensureNode(anchorId, {
+      kind: 'resonance_anchor',
+      label: '✦ 黑板联想',
+      subtitle: truncate(d.ruleName ?? d.ruleId ?? 'RESONANCE_FIRE', 22),
+      fullText: `${d.ruleName ?? ''} (triggered by ${d.triggerEntryId ?? ''})`,
+      epoch: event.epoch,
+      energy: Number(d.energy ?? event.energy ?? 0),
+      col: anchorCol,
+    });
+    anchor.traces.push(event);
+
+    const thought = ensureNode(thoughtId, {
+      kind: 'thought',
+      status: 'queued',
+      label: thoughtId,
+      subtitle: '联想汇聚收敛念头',
+      focusPrompt: String(event.summary ?? ''),
+      parentId: anchorId,
+      baseEpoch: event.epoch,
+      epoch: event.epoch,
+      energy: Number(d.energy ?? event.energy ?? 0),
+      initialEnergy: Number(d.energy ?? event.energy ?? 0),
+      isResonance: true,
+      col: anchorCol + 1,
+    });
+    thought.traces.push(event);
+
+    addEdge(anchorId, thoughtId, 'resonance', `✦ 联想 E=${d.energy ?? event.energy ?? ''}`);
+    return;
+  }
+
+  if (event.type === 'THOUGHT_START') {
+    const id = String(event.thoughtId ?? '');
+    if (!id) return;
+    const existing = g.nodes.get(id);
+    const parentId = event.parentId ? String(event.parentId) : null;
+    const col = existing
+      ? existing.col
+      : parentId && g.nodes.has(parentId)
+        ? g.nodes.get(parentId).col + 1
+        : 0;
+    const node = ensureNode(id, {
+      kind: 'thought',
+      status: 'running',
+      label: id,
+      subtitle: truncate(d.focusPrompt ?? existing?.focusPrompt ?? '', 24),
+      focusPrompt: String(d.focusPrompt ?? existing?.focusPrompt ?? ''),
+      parentId: existing?.parentId ?? parentId,
+      baseEpoch: Number(d.baseEpoch ?? existing?.baseEpoch ?? event.epoch),
+      epoch: event.epoch,
+      energy: Number(event.energy ?? existing?.energy ?? 0),
+      initialEnergy: Number(event.energy ?? existing?.initialEnergy ?? 0),
+      isResonance: existing?.isResonance ?? String(parentId ?? '').startsWith('resonance:'),
+      startedAt: event.timestamp,
+      col,
+    });
+    node.traces.push(event);
+    return;
+  }
+
+  if (event.type === 'THOUGHT_DIE') {
+    const id = String(event.thoughtId ?? '');
+    if (!id) return;
+    const node = g.nodes.get(id);
+    if (node) {
+      node.status = 'dead';
+      node.hasError = Boolean(d.error) || Boolean(node.hasError);
+      node.durationMs = Number(d.durationMs ?? 0);
+      node.initialEnergy = Number(d.initialEnergy ?? node.initialEnergy ?? 0);
+      node.thinkCost = Number(d.thinkCost ?? 10);
+      node.remainingEnergy = Number(d.remainingEnergy ?? 0);
+      node.allocatedEnergy = Number(d.allocatedEnergy ?? 0);
+      node.actionCount = Number(d.actionCount ?? 0);
+      node.dieEpoch = Number(d.currentEpoch ?? event.epoch);
+      node.traces.push(event);
+    }
+    return;
+  }
+
+  if (event.type === 'THOUGHT_ERROR') {
+    const id = String(event.thoughtId ?? '');
+    const node = g.nodes.get(id);
+    if (node) {
+      node.hasError = true;
+      node.errorMessage = String(d.error ?? event.summary);
+      node.traces.push(event);
+    }
+    return;
+  }
+
+  if (event.type === 'THOUGHT_DEDUP') {
+    const parentId = String(d.parentId ?? event.thoughtId ?? '');
+    const matchedId = String(d.matchedThoughtId ?? '');
+    if (parentId && matchedId && g.nodes.has(parentId) && g.nodes.has(matchedId)) {
+      addEdge(parentId, matchedId, 'dedup', `念头合并`);
+    }
+    attachTraceToNode(parentId, event);
+    return;
+  }
+
+  if (event.type === 'THOUGHT_EVICTED_STALE') {
+    const id = String(event.thoughtId ?? '');
+    const node = g.nodes.get(id);
+    if (node) {
+      node.status = 'evicted';
+      node.evictedLag = Number(d.epochLag ?? 0);
+      node.traces.push(event);
+    }
+    return;
+  }
+
+  if (event.type === 'TOOL_DISPATCH') {
+    const dispatchId = String(d.dispatchId ?? `disp_${event.elapsedMs}`);
+    const originId = String(d.originThoughtId ?? event.thoughtId ?? '');
+    const toolNodeId = `tool_${dispatchId}`;
+    const origin = g.nodes.get(originId);
+    const col = (origin?.col ?? 0) + 1;
+    const toolName = String(d.toolName ?? 'tool');
+    const canonicalArgs = String(d.canonicalArgs ?? JSON.stringify(d.args ?? {}));
+    const cacheKey = `${toolName}::${canonicalArgs}`;
+
+    const node = ensureNode(toolNodeId, {
+      kind: 'tool',
+      status: 'running',
+      label: toolName,
+      subtitle: truncate(canonicalArgs, 24),
+      toolName,
+      args: d.args ?? {},
+      canonicalArgs,
+      effect: d.effect ?? 'read',
+      dispatchId,
+      pendingEntryId: d.pendingEntryId,
+      originThoughtId: originId,
+      epoch: event.epoch,
+      energy: Number(d.allocatedEnergy ?? event.energy ?? 0),
+      dedupCount: 0,
+      col,
+    });
+    node.traces.push(event);
+    g.toolNodeByDispatchId.set(dispatchId, toolNodeId);
+    g.latestToolByCacheKey.set(cacheKey, toolNodeId);
+
+    const edgeLabel = `E=${d.allocatedEnergy ?? event.energy ?? ''}${d.scaled ? '↓' : ''}`;
+    addEdge(originId, toolNodeId, 'tool', edgeLabel, { flowing: true, toolNodeId });
+    attachTraceToNode(originId, event);
+    return;
+  }
+
+  if (event.type === 'TOOL_DEDUP') {
+    const dispatchId = String(d.dispatchId ?? '');
+    const originId = String(event.thoughtId ?? '');
+    const leaderDispatchId = d.leaderDispatchId ? String(d.leaderDispatchId) : '';
+    const cacheKey = String(d.cacheKey ?? '');
+
+    let targetToolId = leaderDispatchId ? g.toolNodeByDispatchId.get(leaderDispatchId) : undefined;
+    if (!targetToolId && cacheKey) {
+      targetToolId = g.latestToolByCacheKey.get(cacheKey);
+    }
+
+    if (targetToolId && g.nodes.has(targetToolId)) {
+      const target = g.nodes.get(targetToolId);
+      target.dedupCount = (target.dedupCount ?? 0) + 1;
+      target.traces.push(event);
+      if (dispatchId) {
+        g.toolNodeByDispatchId.set(dispatchId, targetToolId);
+      }
+      addEdge(originId, targetToolId, 'dedup', `单飞 E=${d.allocatedEnergy ?? event.energy ?? ''}`);
+    }
+    attachTraceToNode(originId, event);
+    return;
+  }
+
+  if (event.type === 'TOOL_DONE') {
+    const dispatchId = String(d.dispatchId ?? '');
+    const relayId = String(d.relayThoughtId ?? event.thoughtId ?? '');
+    const toolNodeId = g.toolNodeByDispatchId.get(dispatchId);
+    const toolNode = toolNodeId ? g.nodes.get(toolNodeId) : undefined;
+
+    if (toolNode) {
+      if (!d.dedupMode) {
+        toolNode.status = d.ok === false ? 'error' : 'done';
+        toolNode.durationMs = Number(d.durationMs ?? 0);
+        toolNode.boardEntryId = d.boardEntryId;
+        toolNode.supersededPendingId = d.supersededPendingId;
+      }
+      toolNode.traces.push(event);
+    }
+
+    if (relayId) {
+      const relayCol = (toolNode?.col ?? getMaxGraphCol()) + 1;
+      const relayNode = ensureNode(relayId, {
+        kind: 'thought',
+        status: 'queued',
+        label: relayId,
+        subtitle: `接力 ${d.toolName ?? ''}`,
+        focusPrompt: '',
+        parentId: String(d.originThoughtId ?? ''),
+        baseEpoch: Number(d.relayEpoch ?? event.epoch),
+        epoch: event.epoch,
+        energy: Number(d.relayEnergy ?? event.energy ?? 0),
+        initialEnergy: Number(d.relayEnergy ?? event.energy ?? 0),
+        isResonance: false,
+        col: relayCol,
+      });
+      relayNode.traces.push(event);
+
+      if (toolNodeId) {
+        addEdge(
+          toolNodeId,
+          relayId,
+          d.dedupMode ? 'dedup' : 'tool',
+          `${d.dedupMode ? '复用' : '接力'} E=${d.relayEnergy ?? ''}`
+        );
+      }
+    }
+    return;
+  }
+
+  if (event.type === 'TOOL_BLOCKED_STALE_WRITE') {
+    const originId = String(d.originThoughtId ?? event.thoughtId ?? '');
+    const origin = g.nodes.get(originId);
+    const reviewId = String(d.reviewThoughtId ?? '');
+    const blockedId = `blocked_write_${originId}_${event.elapsedMs}`;
+    const col = (origin?.col ?? 1) + 1;
+
+    const node = ensureNode(blockedId, {
+      kind: 'tool_blocked',
+      label: `🛡 ${d.toolName ?? 'write_tool'}`,
+      subtitle: `写拦截 E${d.parentBaseEpoch}<E${d.currentEpoch}`,
+      toolName: String(d.toolName ?? ''),
+      args: d.args ?? {},
+      parentBaseEpoch: d.parentBaseEpoch,
+      currentEpoch: d.currentEpoch,
+      energy: Number(d.allocatedEnergy ?? event.energy ?? 0),
+      reviewThoughtId: reviewId,
+      col,
+    });
+    node.traces.push(event);
+    if (reviewId) {
+      g.blockedNodeByReviewId.set(reviewId, blockedId);
+    }
+    addEdge(originId, blockedId, 'blocked', '🛡 写拦截');
+    attachTraceToNode(originId, event);
+    return;
+  }
+
+  if (event.type === 'ENERGY_DROP') {
+    const originId = String(event.thoughtId ?? '');
+    if (!originId || !g.nodes.has(originId)) return;
+    g.dropSeq += 1;
+    const dropId = `drop_${g.dropSeq}`;
+    const origin = g.nodes.get(originId);
+
+    const node = ensureNode(dropId, {
+      kind: 'drop',
+      label: '✕ E_DROP',
+      subtitle: truncate(d.target ?? 'dropped', 18),
+      target: String(d.target ?? ''),
+      requestedEnergy: d.requestedEnergy,
+      allocatedEnergy: d.allocatedEnergy,
+      reason: d.reason,
+      epoch: event.epoch,
+      col: origin.col + 1,
+    });
+    node.traces.push(event);
+    addEdge(originId, dropId, 'drop', `${d.allocatedEnergy ?? 0}<E_min`);
+    attachTraceToNode(originId, event);
+    return;
+  }
+
+  // Attach remaining lifecycle events to their originating thought for Node Inspector detail.
+  if (event.thoughtId) {
+    attachTraceToNode(String(event.thoughtId), event);
+  }
+}
+
+// ==================== Layered DAG Layout & SVG Rendering ====================
+const LAYOUT = {
+  nodeW: 172,
+  nodeH: 64,
+  dropW: 126,
+  dropH: 40,
+  colStep: 274,
+  rowStep: 92,
+  padX: 36,
+  padY: 46,
+};
+
+function cubicBezierPoint(p0, p1, p2, p3, t) {
+  const u = 1 - t;
+  const tt = t * t;
+  const uu = u * u;
+  const uuu = uu * u;
+  const ttt = tt * t;
+  return {
+    x: uuu * p0.x + 3 * uu * t * p1.x + 3 * u * tt * p2.x + ttt * p3.x,
+    y: uuu * p0.y + 3 * uu * t * p1.y + 3 * u * tt * p2.y + ttt * p3.y,
+  };
+}
+
+function scheduleDagRender() {
+  if (state.renderScheduled) return;
+  state.renderScheduled = true;
+  requestAnimationFrame(() => {
+    state.renderScheduled = false;
+    renderDag();
+  });
+}
+
+function getVisibleNodesAndEdges() {
+  const showDrops = el.toggleEnergyDrops.checked;
+  const nodes = [];
+  const nodeSet = new Set();
+
+  for (const node of state.graph.nodes.values()) {
+    if (!showDrops && node.kind === 'drop') continue;
+    nodes.push(node);
+    nodeSet.add(node.id);
+  }
+
+  const edges = [];
+  for (const edge of state.graph.edges.values()) {
+    if (nodeSet.has(edge.from) && nodeSet.has(edge.to)) {
+      edges.push(edge);
+    }
+  }
+  return { nodes, edges };
+}
+
+function computeDagLayout(nodes, edges) {
+  // Build first-parent lookup to keep children near their parent vertically.
+  const firstParent = new Map();
+  for (const edge of edges) {
+    if (!firstParent.has(edge.to)) {
+      firstParent.set(edge.to, edge.from);
+    }
+  }
+
+  const columns = new Map();
+  for (const node of nodes) {
+    const list = columns.get(node.col) || [];
+    list.push(node);
+    columns.set(node.col, list);
+  }
+
+  const sortedCols = Array.from(columns.keys()).sort((a, b) => a - b);
+  let maxRowCount = 1;
+
+  for (const col of sortedCols) {
+    const colNodes = columns.get(col);
+    colNodes.sort((a, b) => {
+      const pA = firstParent.get(a.id);
+      const pB = firstParent.get(b.id);
+      const yA = pA && state.graph.nodes.has(pA) ? state.graph.nodes.get(pA).y : a.order * 10;
+      const yB = pB && state.graph.nodes.has(pB) ? state.graph.nodes.get(pB).y : b.order * 10;
+      if (yA !== yB) return yA - yB;
+      return a.order - b.order;
+    });
+
+    if (colNodes.length > maxRowCount) maxRowCount = colNodes.length;
+
+    const totalH = (colNodes.length - 1) * LAYOUT.rowStep;
+    const startY = LAYOUT.padY + Math.max(0, (maxRowCount - colNodes.length) * (LAYOUT.rowStep * 0.35));
+
+    colNodes.forEach((node, idx) => {
+      node.w = node.kind === 'drop' ? LAYOUT.dropW : LAYOUT.nodeW;
+      node.h = node.kind === 'drop' ? LAYOUT.dropH : LAYOUT.nodeH;
+      node.x = LAYOUT.padX + col * LAYOUT.colStep;
+      node.y = startY + idx * LAYOUT.rowStep;
+      if (totalH === 0 && col === 0) {
+        node.y = LAYOUT.padY + 90;
+      }
+    });
+  }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const node of nodes) {
+    minX = Math.min(minX, node.x);
+    minY = Math.min(minY, node.y);
+    maxX = Math.max(maxX, node.x + node.w);
+    maxY = Math.max(maxY, node.y + node.h);
+  }
+
+  return { minX, minY, maxX, maxY };
+}
+
+function svgEl(tag, attrs = {}) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    node.setAttribute(k, String(v));
+  }
+  return node;
+}
+
+function renderDag() {
+  const { nodes, edges } = getVisibleNodesAndEdges();
+  el.dagStatsText.textContent = `${nodes.length} 节点 · ${edges.length} 连线`;
+
+  if (nodes.length === 0) {
+    el.dagEmpty.classList.remove('hidden');
+    el.dagShocks.innerHTML = '';
+    el.dagEdges.innerHTML = '';
+    el.dagNodes.innerHTML = '';
+    return;
+  }
+
+  el.dagEmpty.classList.add('hidden');
+  const bounds = computeDagLayout(nodes, edges);
+
+  // 1) Render Epoch Shockwave vertical dividers
+  el.dagShocks.innerHTML = '';
+  const shockTop = Math.max(8, bounds.minY - 34);
+  const shockBottom = bounds.maxY + 42;
+  for (const shock of state.graph.shocks) {
+    const sx = LAYOUT.padX + shock.col * LAYOUT.colStep - 28;
+    const gShock = svgEl('g');
+    gShock.appendChild(
+      svgEl('line', {
+        x1: sx,
+        y1: shockTop,
+        x2: sx,
+        y2: shockBottom,
+        class: 'shock-line',
+      })
+    );
+    const pillW = Math.min(250, Math.max(118, shock.label.length * 8.5 + 16));
+    gShock.appendChild(
+      svgEl('rect', {
+        x: sx - pillW / 2,
+        y: shockTop - 22,
+        width: pillW,
+        height: 20,
+        rx: 10,
+        class: 'shock-pill-bg',
+      })
+    );
+    const txt = svgEl('text', {
+      x: sx,
+      y: shockTop - 9,
+      'text-anchor': 'middle',
+      class: 'shock-pill-text',
+    });
+    txt.textContent = shock.label;
+    gShock.appendChild(txt);
+    el.dagShocks.appendChild(gShock);
+  }
+
+  // 2) Render Edges with curved Beziers & collision-free mid-curve labels (t = 0.52 ~ 0.58)
+  el.dagEdges.innerHTML = '';
+
+  const outgoingGroups = new Map();
+  for (const edge of edges) {
+    const list = outgoingGroups.get(edge.from) || [];
+    list.push(edge);
+    outgoingGroups.set(edge.from, list);
+  }
+  for (const list of outgoingGroups.values()) {
+    list.sort((a, b) => {
+      const yA = state.graph.nodes.get(a.to)?.y ?? 0;
+      const yB = state.graph.nodes.get(b.to)?.y ?? 0;
+      return yA - yB;
+    });
+  }
+
+  const placedLabelBoxes = [];
+
+  for (const edge of edges) {
+    const src = state.graph.nodes.get(edge.from);
+    const dst = state.graph.nodes.get(edge.to);
+    if (!src || !dst) continue;
+
+    const x1 = src.x + src.w;
+    const y1 = src.y + src.h / 2;
+    const x2 = dst.x;
+    const y2 = dst.y + dst.h / 2;
+
+    let p0;
+    let p1;
+    let p2;
+    let p3;
+    let pathD;
+
+    if (x2 >= x1) {
+      const dx = Math.max(52, Math.abs(x2 - x1) * 0.46);
+      p0 = { x: x1, y: y1 };
+      p1 = { x: x1 + dx, y: y1 };
+      p2 = { x: x2 - dx, y: y2 };
+      p3 = { x: x2, y: y2 };
+      pathD = `M ${p0.x} ${p0.y} C ${p1.x} ${p1.y}, ${p2.x} ${p2.y}, ${p3.x} ${p3.y}`;
+    } else {
+      p0 = { x: src.x + src.w / 2, y: src.y + src.h };
+      p1 = { x: src.x + src.w / 2, y: y1 + 60 };
+      p2 = { x: dst.x + dst.w / 2, y: y2 - 60 };
+      p3 = { x: dst.x + dst.w / 2, y: dst.y };
+      pathD = `M ${p0.x} ${p0.y} C ${p1.x} ${p1.y}, ${p2.x} ${p2.y}, ${p3.x} ${p3.y}`;
+    }
+
+    const isToolRunning =
+      edge.kind === 'tool' &&
+      ((dst.kind === 'tool' && dst.status === 'running') ||
+        (src.kind === 'tool' && dst.status === 'running'));
+    const isTargetRunning = dst.kind === 'thought' && dst.status === 'running';
+
+    const classes = ['dag-edge', `edge-${edge.kind}`];
+    if (isToolRunning || isTargetRunning) {
+      classes.push('edge-flowing');
+    }
+
+    const markerMap = {
+      spawn: 'url(#arrow-cyan)',
+      tool: 'url(#arrow-amber)',
+      dedup: 'url(#arrow-blue)',
+      blocked: 'url(#arrow-red)',
+      resonance: 'url(#arrow-purple)',
+      impulse: 'url(#arrow-gold)',
+      drop: 'url(#arrow-red)',
+    };
+
+    const gEdge = svgEl('g');
+    gEdge.appendChild(
+      svgEl('path', {
+        d: pathD,
+        class: classes.join(' '),
+        'marker-end': markerMap[edge.kind] || 'url(#arrow-cyan)',
+      })
+    );
+
+    if (edge.label) {
+      const siblings = outgoingGroups.get(edge.from) || [edge];
+      const sibIndex = Math.max(0, siblings.indexOf(edge));
+      const sibCount = siblings.length;
+      const t = sibCount > 1 ? 0.52 + ((sibIndex % 3) * 0.03) : 0.55;
+      const pt = cubicBezierPoint(p0, p1, p2, p3, t);
+
+      const lw = Math.max(42, edge.label.length * 6.5 + 14);
+      const lh = 17;
+      let mx = pt.x;
+      let my = pt.y + (sibCount > 1 ? (sibIndex - (sibCount - 1) / 2) * 7 : -10);
+
+      // Keep label strictly clear of source right border and destination left border.
+      if (x2 >= x1) {
+        const minCenterX = x1 + lw / 2 + 12;
+        const maxCenterX = x2 - lw / 2 - 12;
+        if (minCenterX <= maxCenterX) {
+          mx = Math.min(maxCenterX, Math.max(minCenterX, mx));
+        }
+      }
+
+      // Avoid vertical overlaps with already-placed sibling/nearby edge labels.
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const collision = placedLabelBoxes.some(
+          (box) => Math.abs(mx - box.mx) < (lw + box.lw) / 2 + 4 && Math.abs(my - box.my) < lh + 3
+        );
+        if (!collision) break;
+        my += sibIndex % 2 === 0 ? -18 : 18;
+      }
+
+      placedLabelBoxes.push({ mx, my, lw, lh });
+
+      gEdge.appendChild(
+        svgEl('rect', {
+          x: mx - lw / 2,
+          y: my - lh / 2,
+          width: lw,
+          height: lh,
+          rx: 5,
+          class: 'edge-label-bg',
+        })
+      );
+      const lbl = svgEl('text', {
+        x: mx,
+        y: my + 3,
+        'text-anchor': 'middle',
+        class: 'edge-label-text',
+      });
+      lbl.textContent = edge.label;
+      gEdge.appendChild(lbl);
+    }
+
+    el.dagEdges.appendChild(gEdge);
+  }
+
+  // 3) Render Nodes
+  el.dagNodes.innerHTML = '';
+  for (const node of nodes) {
+    el.dagNodes.appendChild(buildNodeSvg(node));
+  }
+
+  if (!state.camera.manual) {
+    fitDagToViewport(bounds);
+  } else {
+    applyCameraTransform();
+  }
+}
+
+function buildNodeSvg(node) {
+  const classes = ['dag-node'];
+  if (state.selectedNodeId === node.id) classes.push('selected');
+
+  if (node.kind === 'thought') {
+    if (node.status === 'evicted') {
+      classes.push('thought-evicted');
+    } else {
+      classes.push(node.status === 'dead' ? 'thought-dead' : 'thought-running');
+    }
+    if (node.isResonance) classes.push('thought-resonance');
+    if (node.hasError) classes.push('thought-error');
+  } else if (node.kind === 'tool') {
+    classes.push(node.status === 'running' ? 'tool-running' : 'tool-done');
+  } else if (node.kind === 'tool_blocked') {
+    classes.push('tool-blocked');
+  } else if (node.kind === 'impulse') {
+    classes.push('impulse-node');
+  } else if (node.kind === 'resonance_anchor') {
+    classes.push('thought-resonance');
+  } else if (node.kind === 'drop') {
+    classes.push('drop-node');
+  }
+
+  const g = svgEl('g', {
+    class: classes.join(' '),
+    transform: `translate(${node.x}, ${node.y})`,
+    'data-node-id': node.id,
+  });
+
+  // Pulse halo for active running thoughts
+  if (node.kind === 'thought' && node.status === 'running') {
+    g.appendChild(
+      svgEl('rect', {
+        x: -3,
+        y: -3,
+        width: node.w + 6,
+        height: node.h + 6,
+        rx: 12,
+        class: 'pulse-ring',
+      })
+    );
+  }
+
+  g.appendChild(
+    svgEl('rect', {
+      x: 0,
+      y: 0,
+      width: node.w,
+      height: node.h,
+      rx: node.kind === 'tool' ? 18 : 9,
+      class: 'node-rect',
+    })
+  );
+
+  // Drop stub compact rendering
+  if (node.kind === 'drop') {
+    const t1 = svgEl('text', { x: 10, y: 17, class: 'node-title' });
+    t1.setAttribute('fill', '#fb7185');
+    t1.textContent = node.label;
+    g.appendChild(t1);
+
+    const t2 = svgEl('text', { x: 10, y: 31, class: 'node-sub' });
+    t2.textContent = node.subtitle;
+    g.appendChild(t2);
+  } else {
+    // Primary title
+    const title = svgEl('text', { x: 11, y: 20, class: 'node-title' });
+    title.textContent =
+      node.kind === 'thought' && node.isResonance ? `✦ ${node.label}` : node.label;
+    g.appendChild(title);
+
+    // Top-right badge (Epoch / Energy / Spinner)
+    if (node.kind === 'thought') {
+      const metaText = `E=${node.initialEnergy ?? node.energy ?? 0} · E${node.baseEpoch ?? node.epoch ?? 1}`;
+      const meta = svgEl('text', {
+        x: node.w - 10,
+        y: 19,
+        'text-anchor': 'end',
+        class: 'node-meta',
+      });
+      meta.textContent = metaText;
+      g.appendChild(meta);
+    } else if (node.kind === 'tool' && node.status === 'running') {
+      g.appendChild(
+        svgEl('path', {
+          d: `M ${node.w - 22} 15 A 6 6 0 1 1 ${node.w - 16} 21`,
+          class: 'spinner-arc',
+        })
+      );
+    } else if (node.kind === 'tool' && node.status === 'done') {
+      const meta = svgEl('text', {
+        x: node.w - 10,
+        y: 19,
+        'text-anchor': 'end',
+        class: 'node-meta',
+      });
+      meta.setAttribute('fill', '#4ade80');
+      meta.textContent = `${node.durationMs ?? 0}ms`;
+      g.appendChild(meta);
+    }
+
+    // Subtitle
+    const sub = svgEl('text', { x: 11, y: 37, class: 'node-sub' });
+    sub.textContent = truncate(node.subtitle, 22);
+    g.appendChild(sub);
+
+    // Bottom status strip
+    const foot = svgEl('text', { x: 11, y: 54, class: 'node-meta' });
+    if (node.kind === 'thought') {
+      if (node.status === 'evicted') {
+        foot.setAttribute('fill', '#a78bfa');
+        foot.textContent = `⊘ 僵尸淘汰 (滞后 ${node.evictedLag ?? 2}E)`;
+      } else if (node.hasError) {
+        foot.setAttribute('fill', '#fb7185');
+        foot.textContent = `⚠ 故障隔离 (${node.durationMs ?? 0}ms)`;
+      } else if (node.status === 'dead') {
+        foot.setAttribute('fill', '#94a3b8');
+        foot.textContent = `${node.durationMs ?? 0}ms · 已释放 (alloc:${node.allocatedEnergy ?? 0})`;
+      } else {
+        foot.setAttribute('fill', node.isResonance ? '#d8b4fe' : '#22d3ee');
+        foot.textContent = node.isResonance ? '✦ 联想唤醒推理中…' : '● 活跃单轮推理中…';
+      }
+    } else if (node.kind === 'tool') {
+      foot.setAttribute('fill', node.status === 'running' ? '#fbbf24' : '#86efac');
+      foot.textContent =
+        node.status === 'running'
+          ? `⏳ ${node.effect} 执行中`
+          : `✓ ${node.effect} 已写入 ${node.boardEntryId ?? ''}`;
+    } else if (node.kind === 'tool_blocked') {
+      foot.setAttribute('fill', '#fb7185');
+      foot.textContent = `拦截降级 → ${node.reviewThoughtId ?? '复核'}`;
+    } else if (node.kind === 'impulse') {
+      foot.setAttribute('fill', '#fde68a');
+      foot.textContent = `乐观并发插话 (+E=${node.energy ?? 0})`;
+    } else if (node.kind === 'resonance_anchor') {
+      foot.setAttribute('fill', '#e9d5ff');
+      foot.textContent = '跨分支证据集齐触发';
+    }
+    g.appendChild(foot);
+
+    // Corner badge for Single-Flight Dedup on Tool nodes
+    if (node.kind === 'tool' && (node.dedupCount ?? 0) > 0) {
+      const badgeW = 74;
+      g.appendChild(
+        svgEl('rect', {
+          x: node.w - badgeW + 4,
+          y: -11,
+          width: badgeW,
+          height: 17,
+          class: 'node-badge-bg',
+          fill: '#1d4ed8',
+          stroke: '#60a5fa',
+          'stroke-width': '1',
+        })
+      );
+      const bt = svgEl('text', {
+        x: node.w - badgeW / 2 + 4,
+        y: 1,
+        'text-anchor': 'middle',
+        class: 'node-badge-text',
+        fill: '#eff6ff',
+      });
+      bt.textContent = `⇄ 单飞合并×${node.dedupCount}`;
+      g.appendChild(bt);
+    }
+
+    // Corner badge for Write-Blocked shield
+    if (node.kind === 'tool_blocked') {
+      const badgeW = 68;
+      g.appendChild(
+        svgEl('rect', {
+          x: node.w - badgeW + 4,
+          y: -11,
+          width: badgeW,
+          height: 17,
+          class: 'node-badge-bg',
+          fill: '#9f1239',
+          stroke: '#fb7185',
+          'stroke-width': '1',
+        })
+      );
+      const bt = svgEl('text', {
+        x: node.w - badgeW / 2 + 4,
+        y: 1,
+        'text-anchor': 'middle',
+        class: 'node-badge-text',
+        fill: '#fff1f2',
+      });
+      bt.textContent = '🛡 写护栏';
+      g.appendChild(bt);
+    }
+  }
+
+  g.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (state.camera.dragMoved) return;
+    selectNode(node.id);
+  });
+
+  return g;
+}
+
+// ==================== Camera Pan, Zoom & Fit ====================
+function applyCameraTransform() {
+  const { x, y, scale } = state.camera;
+  el.dagWorld.setAttribute('transform', `translate(${x.toFixed(1)}, ${y.toFixed(1)}) scale(${scale.toFixed(3)})`);
+  el.zoomLevelText.textContent = `${Math.round(scale * 100)}%`;
+}
+
+function fitDagToViewport(precomputedBounds) {
+  const { nodes, edges } = getVisibleNodesAndEdges();
+  if (nodes.length === 0) return;
+
+  const bounds = precomputedBounds || computeDagLayout(nodes, edges);
+  const rect = el.dagViewport.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+
+  const contentW = Math.max(200, bounds.maxX - bounds.minX + 80);
+  const contentH = Math.max(160, bounds.maxY - bounds.minY + 90);
+  const scale = Math.min(1.15, Math.max(0.42, Math.min(rect.width / contentW, rect.height / contentH)));
+
+  state.camera.scale = scale;
+  state.camera.x = (rect.width - contentW * scale) / 2 - (bounds.minX - 40) * scale;
+  state.camera.y = (rect.height - contentH * scale) / 2 - (bounds.minY - 45) * scale;
+  applyCameraTransform();
+}
+
+function setupCameraControls() {
+  el.dagViewport.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
+    state.camera.dragging = true;
+    state.camera.dragMoved = false;
+    state.camera.startX = ev.clientX;
+    state.camera.startY = ev.clientY;
+    state.camera.originX = state.camera.x;
+    state.camera.originY = state.camera.y;
+  });
+
+  window.addEventListener('pointermove', (ev) => {
+    if (!state.camera.dragging) return;
+    const dx = ev.clientX - state.camera.startX;
+    const dy = ev.clientY - state.camera.startY;
+    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+      state.camera.dragMoved = true;
+      state.camera.manual = true;
+    }
+    state.camera.x = state.camera.originX + dx;
+    state.camera.y = state.camera.originY + dy;
+    applyCameraTransform();
+  });
+
+  window.addEventListener('pointerup', () => {
+    state.camera.dragging = false;
+  });
+
+  el.dagViewport.addEventListener(
+    'wheel',
+    (ev) => {
+      ev.preventDefault();
+      state.camera.manual = true;
+      const rect = el.dagViewport.getBoundingClientRect();
+      const mx = ev.clientX - rect.left;
+      const my = ev.clientY - rect.top;
+      const factor = ev.deltaY < 0 ? 1.12 : 0.89;
+      const nextScale = Math.min(2.2, Math.max(0.32, state.camera.scale * factor));
+      const ratio = nextScale / state.camera.scale;
+
+      state.camera.x = mx - (mx - state.camera.x) * ratio;
+      state.camera.y = my - (my - state.camera.y) * ratio;
+      state.camera.scale = nextScale;
+      applyCameraTransform();
+    },
+    { passive: false }
+  );
+
+  el.btnZoomIn.addEventListener('click', () => {
+    state.camera.manual = true;
+    state.camera.scale = Math.min(2.2, state.camera.scale * 1.18);
+    applyCameraTransform();
+  });
+
+  el.btnZoomOut.addEventListener('click', () => {
+    state.camera.manual = true;
+    state.camera.scale = Math.max(0.32, state.camera.scale * 0.84);
+    applyCameraTransform();
+  });
+
+  el.btnFitView.addEventListener('click', () => {
+    state.camera.manual = false;
+    fitDagToViewport();
+  });
+}
+
+// ==================== Node Inspector ====================
+function selectNode(nodeId) {
+  state.selectedNodeId = nodeId;
+  renderInspector(nodeId);
+  scheduleDagRender();
+}
+
+function renderInspector(nodeId) {
+  const node = state.graph.nodes.get(nodeId);
+  if (!node) return;
+
+  el.nodeInspector.classList.remove('collapsed');
+  el.inspectorBadge.textContent = node.kind.toUpperCase();
+  el.inspectorTitle.textContent = `${node.label} · ${node.subtitle || ''}`;
+
+  let leftHtml = '';
+  if (node.kind === 'thought') {
+    const energyFlow =
+      node.status === 'dead'
+        ? `E_in=${node.initialEnergy ?? 0} → C_think(${node.thinkCost ?? 10}) → E_rem=${node.remainingEnergy ?? 0} → alloc=${node.allocatedEnergy ?? 0}`
+        : `当前能量 E=${node.energy ?? 0}（推理中）`;
+    leftHtml = `
+      <div class="inspector-kv">
+        <span>状态: <strong>${node.status === 'dead' ? `已销毁 (${node.durationMs ?? 0}ms)` : '运行中'}</strong></span>
+        <span>baseEpoch: <strong>E${node.baseEpoch ?? 1}</strong></span>
+        <span>parent: <strong>${escapeHtml(node.parentId ?? 'root')}</strong></span>
+      </div>
+      <div class="inspector-kv">
+        <span>能量收支: <strong>${escapeHtml(energyFlow)}</strong></span>
+      </div>
+      <div class="inspector-prompt">${escapeHtml(node.focusPrompt || '(无 focusPrompt)')}</div>
+    `;
+  } else if (node.kind === 'tool' || node.kind === 'tool_blocked') {
+    leftHtml = `
+      <div class="inspector-kv">
+        <span>工具: <strong>${escapeHtml(node.toolName)}</strong></span>
+        <span>effect: <strong>${escapeHtml(node.effect ?? 'write')}</strong></span>
+        ${node.dedupCount ? `<span>单飞合并: <strong>×${node.dedupCount}</strong></span>` : ''}
+        ${node.durationMs !== undefined ? `<span>耗时: <strong>${node.durationMs}ms</strong></span>` : ''}
+      </div>
+      <pre class="inspector-json">${escapeHtml(JSON.stringify(node.args ?? {}, null, 2))}</pre>
+    `;
+  } else {
+    leftHtml = `
+      <div class="inspector-kv">
+        <span>Epoch: <strong>E${node.epoch ?? 1}</strong></span>
+        ${node.energy !== undefined ? `<span>Energy: <strong>${node.energy}</strong></span>` : ''}
+      </div>
+      <div class="inspector-prompt">${escapeHtml(node.fullText || node.target || node.subtitle || '')}</div>
+    `;
+  }
+
+  const rawTraces = (node.traces || []).map((t) => ({
+    elapsedMs: t.elapsedMs,
+    type: t.type,
+    epoch: t.epoch,
+    summary: t.summary,
+    data: t.data,
+  }));
+
+  el.inspectorBody.innerHTML = `
+    <div class="inspector-block">${leftHtml}</div>
+    <div class="inspector-block">
+      <div class="inspector-kv"><span>关联原始 Trace (${rawTraces.length})</span></div>
+      <pre class="inspector-json">${escapeHtml(JSON.stringify(rawTraces, null, 2))}</pre>
+    </div>
+  `;
+}
+
+// ==================== Right Panel: Blackboard + Memory Surgery ====================
+function computeDynamicSalience(entry, isSuperseded, halfLifeMs, now) {
+  if (entry.type === 'root_intent') return 1.0;
+  if (!isSuperseded && entry.type === 'user_impulse') return 1.0;
+  if (!isSuperseded && entry.type === 'steering_summary') return Math.max(0.95, entry.salience ?? 0.98);
+  if (!isSuperseded && entry.type === 'pending_tool') return entry.salience ?? 0.9;
+
+  const base = typeof entry.salience === 'number' ? entry.salience : 0.75;
+  const elapsed = Math.max(0, now - (entry.timestamp ?? now));
+  const decayed = base * Math.pow(0.5, elapsed / Math.max(1000, halfLifeMs));
+  return Math.max(0.05, decayed);
+}
+
+function renderBlackboard() {
+  const bb = state.snapshot?.blackboard;
+  if (!bb) return;
+
+  const showSuperseded = el.toggleSuperseded.checked;
+  const supersededSet = new Set(bb.supersededIds || []);
+  const allEntries = Array.isArray(bb.allEntries) && bb.allEntries.length > 0
+    ? bb.allEntries
+    : bb.activeEntries || [];
+  const halfLifeMs = bb.halfLifeMs || 30_000;
+  const now = Date.now();
+
+  const activeCount = allEntries.filter((e) => !supersededSet.has(e.id)).length;
+  const supersededCount = supersededSet.size;
+  el.boardCountBadge.textContent = String(activeCount);
+  el.boardStatsMeta.textContent = `活跃 ${activeCount} · 废止 ${supersededCount}`;
+
+  const pinnedEntries = [];
+  const workingEntries = [];
+
+  for (const entry of allEntries) {
+    const isSup = supersededSet.has(entry.id);
+    if (!showSuperseded && isSup) continue;
+    const isPinnedType =
+      entry.type === 'root_intent' ||
+      entry.type === 'user_impulse' ||
+      entry.type === 'steering_summary';
+    if (isPinnedType && !isSup) {
+      pinnedEntries.push(entry);
+    } else {
+      workingEntries.push(entry);
+    }
+  }
+
+  // Sort working entries newest first so fresh tool results & pending tools jump to top
+  workingEntries.sort((a, b) => {
+    const aPending = a.type === 'pending_tool' && !supersededSet.has(a.id) ? 1 : 0;
+    const bPending = b.type === 'pending_tool' && !supersededSet.has(b.id) ? 1 : 0;
+    if (bPending !== aPending) return bPending - aPending;
+    return (b.timestamp ?? 0) - (a.timestamp ?? 0);
+  });
+
+  const buildCard = (entry) => {
+    const isSup = supersededSet.has(entry.id);
+    const effSal = computeDynamicSalience(entry, isSup, halfLifeMs, now);
+    const salPct = Math.round(effSal * 100);
+
+    const typeColorMap = {
+      root_intent: 'cyan',
+      user_impulse: 'amber',
+      steering_summary: 'amber',
+      pending_tool: 'amber',
+      tool_result: 'blue',
+      fact: 'emerald',
+      hypothesis: 'purple',
+      decision: 'cyan',
+      conclusion: 'emerald',
+    };
+    const pillColor = typeColorMap[entry.type] || 'blue';
+    const tagsHtml = (entry.tags || [])
+      .slice(0, 5)
+      .map((t) => `<span class="bb-tag">#${escapeHtml(t)}</span>`)
+      .join('');
+    const canSupersede = !isSup && entry.type !== 'root_intent';
+
+    const rawContent = String(entry.content ?? '');
+    const lineCount = rawContent.split(/\r?\n/).length;
+    const isLong = rawContent.length > 280 || lineCount > 6;
+    const isExpanded = state.expandedBoardIds.has(entry.id);
+    const expandBtnHtml = isLong
+      ? `<button class="bb-expand-btn" type="button" data-expand-id="${escapeHtml(entry.id)}">${isExpanded ? '收起' : `展开全文 (${lineCount} 行 · ${rawContent.length} 字符)`}</button>`
+      : '';
+
+    return `
+      <div
+        class="bb-card type-${escapeHtml(entry.type)} ${isSup ? 'superseded' : ''}"
+        data-bb-id="${escapeHtml(entry.id)}"
+        data-bb-type="${escapeHtml(entry.type)}"
+        data-bb-ts="${entry.timestamp ?? now}"
+        data-bb-base-sal="${entry.salience ?? 0.75}"
+        data-bb-sup="${isSup ? '1' : '0'}"
+      >
+        <div class="bb-top">
+          <div class="bb-top-left">
+            <span class="bb-id">${escapeHtml(entry.id)}</span>
+            <span class="pill-tag ${pillColor}">${escapeHtml(entry.type)}</span>
+            <span>E${entry.epoch}</span>
+            ${isSup ? '<span class="pill-tag red">已废止</span>' : ''}
+            ${entry.type === 'pending_tool' && !isSup ? '<span class="pill-tag amber">⏳ 执行中</span>' : ''}
+          </div>
+          ${
+            canSupersede
+              ? `<button class="bb-supersede-btn" type="button" data-supersede-id="${escapeHtml(entry.id)}" title="人工记忆手术：立即废止此条目">× 废止</button>`
+              : ''
+          }
+        </div>
+        <div class="bb-content ${isLong && !isExpanded ? 'clamped' : ''}">${escapeHtml(rawContent)}</div>
+        ${expandBtnHtml}
+        <div class="bb-footer">
+          <div class="bb-tags">${tagsHtml}</div>
+          <div class="salience-wrap" title="墙钟半衰期动态显著性 (halfLife=${Math.round(halfLifeMs / 1000)}s)">
+            <div class="salience-track">
+              <div class="salience-fill" style="width: ${salPct}%"></div>
+            </div>
+            <span class="salience-val">${salPct}%</span>
+          </div>
+        </div>
+      </div>
+    `;
+  };
+
+  el.boardPinned.innerHTML =
+    pinnedEntries.length > 0
+      ? pinnedEntries.map(buildCard).join('')
+      : '<div class="mini-empty">暂无置顶意图</div>';
+
+  el.boardWorking.innerHTML =
+    workingEntries.length > 0
+      ? workingEntries.map(buildCard).join('')
+      : '<div class="mini-empty">工作记忆池空闲中</div>';
+}
+
+function tickBlackboardSalienceBars() {
+  const halfLifeMs = state.snapshot?.blackboard?.halfLifeMs || 30_000;
+  const now = Date.now();
+  const cards = document.querySelectorAll('.bb-card[data-bb-ts]');
+  for (const card of cards) {
+    const type = card.getAttribute('data-bb-type') || 'fact';
+    const isSup = card.getAttribute('data-bb-sup') === '1';
+    const ts = Number(card.getAttribute('data-bb-ts') || now);
+    const baseSal = Number(card.getAttribute('data-bb-base-sal') || 0.75);
+    const eff = computeDynamicSalience({ type, timestamp: ts, salience: baseSal }, isSup, halfLifeMs, now);
+    const pct = Math.round(eff * 100);
+    const fill = card.querySelector('.salience-fill');
+    const val = card.querySelector('.salience-val');
+    if (fill) fill.style.width = `${pct}%`;
+    if (val) val.textContent = `${pct}%`;
+  }
+}
+
+// ==================== Right Panel: Trace Stream ====================
+function matchesTraceFilter(event, filterValue) {
+  if (filterValue === 'ALL') return true;
+  if (filterValue === 'THOUGHT') return event.type.startsWith('THOUGHT_');
+  if (filterValue === 'TOOL') return event.type.startsWith('TOOL_');
+  if (filterValue === 'BOARD') return event.type.startsWith('BOARD_');
+  if (filterValue === 'EPOCH_RESONANCE') {
+    return (
+      event.type === 'EPOCH_BUMP' ||
+      event.type === 'IMPULSE_DEDUP' ||
+      event.type === 'RESONANCE_FIRE'
+    );
+  }
+  if (filterValue === 'SURFACE') return event.type.startsWith('SURFACE_');
+  if (filterValue === 'ENERGY') {
+    return event.type === 'ENERGY_DROP' || event.type === 'SESSION_BUDGET_CAPPED';
+  }
+  return true;
+}
+
+function buildTraceRowElement(event) {
+  const row = document.createElement('div');
+  row.className = `trace-row ev-${event.type}`;
+  row.innerHTML = `
+    <span class="trace-time">${formatMs(event.elapsedMs)}</span>
+    <span class="trace-epoch">E${event.epoch}</span>
+    <span class="trace-type" title="${escapeHtml(event.type)}">${escapeHtml(event.type)}</span>
+    <span class="trace-summary">${escapeHtml(event.summary)}</span>
+  `;
+  row.addEventListener('click', () => {
+    if (event.thoughtId && state.graph.nodes.has(event.thoughtId)) {
+      selectNode(event.thoughtId);
+    }
+  });
+  return row;
+}
+
+function appendTraceRow(event) {
+  if (!matchesTraceFilter(event, el.traceFilterSelect.value)) return;
+  el.traceList.appendChild(buildTraceRowElement(event));
+  if (el.toggleTraceAutoscroll.checked) {
+    el.traceList.scrollTop = el.traceList.scrollHeight;
+  }
+}
+
+function rerenderTraceList() {
+  const filter = el.traceFilterSelect.value;
+  el.traceList.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  for (const ev of state.traces) {
+    if (matchesTraceFilter(ev, filter)) {
+      frag.appendChild(buildTraceRowElement(ev));
+    }
+  }
+  el.traceList.appendChild(frag);
+  if (el.toggleTraceAutoscroll.checked) {
+    el.traceList.scrollTop = el.traceList.scrollHeight;
+  }
+}
+
+// ==================== Actions & Event Bindings ====================
+function startNewSession(promptText) {
+  const prompt = (promptText || '').trim();
+  if (!prompt) {
+    showToast('请输入任务描述后再启动意识流。');
+    return;
+  }
+
+  resetSessionVisuals();
+  state.hasStarted = true;
+  state.isActive = true;
+  updateSendButtonAppearance();
+
+  sendWs({
+    type: 'start',
+    prompt,
+    mode: state.mode,
+    scenario: state.scenario,
+    energy: 100,
+    timeScale: state.timeScale,
+  });
+}
+
+function sendImpulse(text) {
+  const clean = (text || '').trim();
+  if (!clean) return;
+  if (!state.hasStarted) {
+    startNewSession(clean);
+    return;
+  }
+  sendWs({ type: 'impulse', text: clean });
+}
+
+function applyModePresets(mode) {
+  const preset = MODE_PRESETS[mode] || MODE_PRESETS.mock;
+  const currentVal = el.chatInput.value.trim();
+  const isKnownDefault =
+    !currentVal ||
+    currentVal === MODE_PRESETS.mock.defaultPrompt ||
+    currentVal === MODE_PRESETS.live.defaultPrompt;
+  if (isKnownDefault) {
+    el.chatInput.value = preset.defaultPrompt;
+  }
+
+  el.capsuleButtons.forEach((btn, idx) => {
+    const item = preset.capsules[idx];
+    if (!item) return;
+    btn.textContent = item.label;
+    btn.setAttribute('data-impulse', item.impulse);
+    btn.title = item.title;
+  });
+}
+
+function bindUiEvents() {
+  // Mode toggle
+  el.modeMockBtn.addEventListener('click', () => {
+    state.mode = 'mock';
+    el.modeMockBtn.classList.add('active');
+    el.modeLiveBtn.classList.remove('active');
+    el.scenarioWrap.style.display = 'inline-flex';
+    el.timescaleWrap.style.display = 'inline-flex';
+    applyModePresets('mock');
+  });
+
+  el.modeLiveBtn.addEventListener('click', () => {
+    if (!state.config.liveAvailable) {
+      showToast(
+        '服务端未配置 LLM_API_KEY（请参考 .env.example 配置 .env 后重启 npm run server），当前保留 Mock 模式。',
+        4500
+      );
+      return;
+    }
+    state.mode = 'live';
+    el.modeLiveBtn.classList.add('active');
+    el.modeMockBtn.classList.remove('active');
+    el.scenarioWrap.style.display = 'none';
+    el.timescaleWrap.style.display = 'none';
+    applyModePresets('live');
+    showToast(`已切换至 Live 自我分析模式（模型：${state.config.defaultModel} · 沙箱工具 ws_*）`, 2800);
+  });
+
+  el.scenarioSelect.addEventListener('change', () => {
+    state.scenario = el.scenarioSelect.value === 's1' ? 's1' : 's2';
+  });
+
+  el.timescaleSlider.addEventListener('input', () => {
+    state.timeScale = Number(el.timescaleSlider.value);
+    el.timescaleValue.textContent = `${state.timeScale.toFixed(1)}x`;
+  });
+
+  // Chat submit (NEVER disabled)
+  el.chatForm.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const text = el.chatInput.value.trim();
+    if (!text) return;
+    if (!state.hasStarted) {
+      startNewSession(text);
+    } else {
+      sendImpulse(text);
+    }
+    el.chatInput.value = '';
+    el.chatInput.focus();
+  });
+
+  el.chatInput.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.shiftKey) {
+      ev.preventDefault();
+      el.chatForm.requestSubmit();
+    }
+  });
+
+  el.btnRestart.addEventListener('click', () => {
+    const fallbackPrompt = (MODE_PRESETS[state.mode] || MODE_PRESETS.mock).defaultPrompt;
+    const prompt = el.chatInput.value.trim() || fallbackPrompt;
+    startNewSession(prompt);
+    el.chatInput.value = '';
+    el.chatInput.focus();
+  });
+
+  // Quick impulse capsules
+  for (const btn of el.capsuleButtons) {
+    btn.addEventListener('click', () => {
+      const text = btn.getAttribute('data-impulse') || '';
+      if (!state.hasStarted) {
+        const fallbackPrompt = (MODE_PRESETS[state.mode] || MODE_PRESETS.mock).defaultPrompt;
+        startNewSession(fallbackPrompt);
+        showToast('已自动启动意识流，运转中随时再点胶囊即可中途插话！', 3200);
+        return;
+      }
+      sendImpulse(text);
+    });
+  }
+
+  // Toggles & Filters
+  el.toggleGhostSurfaces.addEventListener('change', renderChatStream);
+  el.toggleEnergyDrops.addEventListener('change', scheduleDagRender);
+  el.toggleSuperseded.addEventListener('change', renderBlackboard);
+  el.traceFilterSelect.addEventListener('change', rerenderTraceList);
+
+  el.btnCloseInspector.addEventListener('click', () => {
+    el.nodeInspector.classList.add('collapsed');
+    state.selectedNodeId = null;
+    scheduleDagRender();
+  });
+
+  // Right column tabs
+  const activateTab = (tab) => {
+    const isBoard = tab === 'board';
+    el.tabBoard.classList.toggle('active', isBoard);
+    el.tabTrace.classList.toggle('active', !isBoard);
+    el.tabBoard.setAttribute('aria-selected', String(isBoard));
+    el.tabTrace.setAttribute('aria-selected', String(!isBoard));
+    el.paneBoard.classList.toggle('active', isBoard);
+    el.paneTrace.classList.toggle('active', !isBoard);
+  };
+  el.tabBoard.addEventListener('click', () => activateTab('board'));
+  el.tabTrace.addEventListener('click', () => activateTab('trace'));
+
+  // Event delegation for Blackboard Memory Surgery (`× 废止`) & Long Content Expand/Collapse
+  el.boardScroll.addEventListener('click', (ev) => {
+    const target = ev.target;
+    if (!(target instanceof HTMLElement)) return;
+
+    const expandBtn = target.closest('.bb-expand-btn');
+    if (expandBtn) {
+      const id = expandBtn.getAttribute('data-expand-id');
+      if (!id) return;
+      if (state.expandedBoardIds.has(id)) {
+        state.expandedBoardIds.delete(id);
+      } else {
+        state.expandedBoardIds.add(id);
+      }
+      renderBlackboard();
+      return;
+    }
+
+    const btn = target.closest('.bb-supersede-btn');
+    if (!btn) return;
+    const entryId = btn.getAttribute('data-supersede-id');
+    if (!entryId) return;
+    sendWs({
+      type: 'supersede_entry',
+      entryId,
+      reason: '人工控制台废止（Memory Surgery）',
+    });
+  });
+
+  setupCameraControls();
+}
+
+// ==================== Boot ====================
+bindUiEvents();
+void loadServerConfig();
+connectWebSocket();
+setInterval(tickBlackboardSalienceBars, 500);

@@ -1,0 +1,278 @@
+export type BlackboardEntryType =
+  | 'root_intent'
+  | 'user_impulse'
+  | 'steering_summary'
+  | 'pending_tool'
+  | 'fact'
+  | 'hypothesis'
+  | 'tool_result'
+  | 'decision'
+  | 'conclusion';
+
+export interface BlackboardEntry {
+  id: string;
+  epoch: number;
+  type: BlackboardEntryType;
+  content: string;
+  tags: string[];
+  salience: number;
+  supersedes?: string[];
+  createdBy: string;
+  timestamp: number;
+}
+
+export interface BlackboardWriteInput {
+  id?: string;
+  epoch?: number;
+  type: BlackboardEntryType;
+  content: string;
+  tags?: string[];
+  salience?: number;
+  supersedes?: string | string[];
+  createdBy: string;
+  timestamp?: number;
+}
+
+export interface ThoughtPacket {
+  id: string;
+  parentId: string | null;
+  rootIntentId: string;
+  enqueuedEpoch: number;
+  baseEpoch: number;
+  energy: number;
+  focusPrompt: string;
+  contextTags: string[];
+  pinnedEntryIds?: string[];
+}
+
+export interface InjectUserInputResult {
+  epoch: number;
+  deduplicated: boolean;
+}
+
+export type WritableEntryType = Exclude<
+  BlackboardEntryType,
+  'root_intent' | 'user_impulse' | 'pending_tool'
+>;
+
+export interface WriteBoardAction {
+  type: 'write_board';
+  entryType: WritableEntryType;
+  content: string;
+  tags: string[];
+  salience?: number;
+  supersedes?: string | string[];
+  fallbackParsed?: boolean;
+}
+
+export interface SpawnAction {
+  type: 'spawn';
+  focusPrompt: string;
+  contextTags: string[];
+  energy: number;
+}
+
+export interface DispatchToolAction {
+  type: 'dispatch_tool';
+  toolName: string;
+  args: Record<string, unknown>;
+  energy: number;
+  relayFocusPrompt: string;
+  relayContextTags?: string[];
+}
+
+export type SurfaceUrgency = 'stream_chunk' | 'milestone' | 'final';
+
+export interface SurfaceAction {
+  type: 'surface';
+  message: string;
+  confidence?: number;
+  tags?: string[];
+  supersedesPrevious?: boolean;
+  urgency?: SurfaceUrgency;
+  fallbackParsed?: boolean;
+}
+
+export type ThoughtAction =
+  | WriteBoardAction
+  | SpawnAction
+  | DispatchToolAction
+  | SurfaceAction;
+
+export type TraceEventType =
+  | 'THOUGHT_START'
+  | 'THOUGHT_DIE'
+  | 'THOUGHT_SPAWN'
+  | 'THOUGHT_ERROR'
+  | 'THOUGHT_DEDUP'
+  | 'THOUGHT_EVICTED_STALE'
+  | 'BOARD_WRITE'
+  | 'BOARD_SUPERSEDE'
+  | 'BOARD_BLOCKED_STALE_CONTROL'
+  | 'TOOL_DISPATCH'
+  | 'TOOL_DONE'
+  | 'TOOL_DEDUP'
+  | 'TOOL_BLOCKED_STALE_WRITE'
+  | 'EPOCH_BUMP'
+  | 'IMPULSE_DEDUP'
+  | 'ENERGY_DROP'
+  | 'SESSION_BUDGET_CAPPED'
+  | 'RESONANCE_FIRE'
+  | 'SURFACE_PASS'
+  | 'SURFACE_BLOCKED'
+  | 'ENGINE_QUIESCENT';
+
+export interface TraceEvent {
+  timestamp: number;
+  elapsedMs: number;
+  type: TraceEventType;
+  epoch: number;
+  thoughtId?: string;
+  parentId?: string | null;
+  energy?: number;
+  summary: string;
+  data?: Record<string, unknown>;
+}
+
+export type ToolEffect = 'read' | 'write';
+
+export interface ToolDescriptor {
+  name: string;
+  description: string;
+  effect: ToolEffect;
+  parametersSchema: Record<string, unknown>;
+}
+
+export interface ToolDefinition extends ToolDescriptor {
+  execute: (args: Record<string, unknown>) => Promise<string>;
+}
+
+export interface LLMProvider {
+  readonly name: string;
+  infer(
+    packet: ThoughtPacket,
+    blackboardSlice: BlackboardEntry[],
+    tools: ToolDescriptor[]
+  ): Promise<ThoughtAction[]>;
+}
+
+export interface SurfaceRequest {
+  thoughtId: string;
+  baseEpoch: number;
+  currentEpoch: number;
+  message: string;
+  confidence?: number;
+  tags?: string[];
+  supersedesPrevious?: boolean;
+  urgency?: SurfaceUrgency;
+}
+
+export interface SurfaceOutput {
+  id: string;
+  thoughtId: string;
+  baseEpoch: number;
+  epoch: number;
+  message: string;
+  confidence: number;
+  tags: string[];
+  urgency: SurfaceUrgency;
+  supersedesPrevious: boolean;
+  upgradedFrom?: string;
+  breakoutReason?: string;
+  timestamp: number;
+}
+
+export type SurfaceBlockReason = 'stale_epoch' | 'duplicate_window' | 'empty_message';
+
+export interface SurfaceBlockedRecord {
+  thoughtId: string;
+  baseEpoch: number;
+  currentEpoch: number;
+  message: string;
+  urgency: SurfaceUrgency;
+  reason: SurfaceBlockReason;
+  detail: string;
+  timestamp: number;
+}
+
+export type SurfaceDecision =
+  | { passed: true; output: SurfaceOutput }
+  | { passed: false; record: SurfaceBlockedRecord };
+
+export interface ResonanceRule {
+  id: string;
+  name: string;
+  description: string;
+  match: (activeEntries: BlackboardEntry[], latestEntry: BlackboardEntry) => boolean;
+  cooldownMs: number;
+  triggerEnergy: number;
+  focusPrompt: string;
+  contextTags: string[];
+}
+
+export interface EngineEnergyLedger {
+  cThink: number;
+  eMin: number;
+  maxSessionEnergy: number;
+  totalEnergyInjected: number;
+  remainingSessionBudget: number;
+  resonanceEnergyPool: number;
+  resonanceEnergyUsed: number;
+}
+
+export interface InFlightToolInfo {
+  dispatchId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  effect: ToolEffect;
+  originThoughtId: string;
+  pendingEntryId: string;
+  startedAt: number;
+  waiterCount: number;
+}
+
+export interface EngineSnapshot {
+  timestamp: number;
+  mode: 'mock' | 'live' | 'idle';
+  scenario?: 's1' | 's2';
+  timeScale?: number;
+  epoch: number;
+  rootIntentId: string | null;
+  isQuiescent: boolean;
+  activeThoughts: ThoughtPacket[];
+  queuedThoughts: ThoughtPacket[];
+  inFlightTools: InFlightToolInfo[];
+  energyLedger: EngineEnergyLedger;
+  blackboard: {
+    totalEntries: number;
+    halfLifeMs: number;
+    activeEntries: BlackboardEntry[];
+    allEntries: BlackboardEntry[];
+    supersededIds: string[];
+  };
+  surfaces: {
+    passed: SurfaceOutput[];
+    blocked: SurfaceBlockedRecord[];
+    blockedCount: number;
+  };
+  recentTraces: TraceEvent[];
+}
+
+export type WsClientMessage =
+  | {
+      type: 'start';
+      prompt: string;
+      mode?: 'mock' | 'live';
+      scenario?: 's1' | 's2';
+      energy?: number;
+      timeScale?: number;
+    }
+  | { type: 'impulse'; text: string; energy?: number }
+  | { type: 'supersede_entry'; entryId: string; reason?: string }
+  | { type: 'snapshot' };
+
+export type WsServerMessage =
+  | { type: 'trace'; event: TraceEvent }
+  | { type: 'surface'; output: SurfaceOutput }
+  | { type: 'state_snapshot'; snapshot: EngineSnapshot }
+  | { type: 'error'; message: string };
