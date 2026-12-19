@@ -19,6 +19,7 @@ import type {
 const IMMEDIATE_SNAPSHOT_EVENTS = new Set<TraceEventType>([
   'EPOCH_BUMP',
   'BOARD_SUPERSEDE',
+  'ENGINE_STOPPED',
   'ENGINE_QUIESCENT',
 ]);
 
@@ -98,10 +99,12 @@ function createIdleSnapshot(): EngineSnapshot {
     epoch: 1,
     rootIntentId: null,
     isQuiescent: true,
+    isStopped: false,
     activeThoughts: [],
     queuedThoughts: [],
     inFlightTools: [],
     energyLedger: {
+      unlimitedEnergy: false,
       cThink: 10,
       eMin: 10,
       maxSessionEnergy: 500,
@@ -238,6 +241,7 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
           timeoutMs: Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : 90000,
           toolDedupTtlMs: 60_000,
           enableQuiescenceGuard: true,
+          unlimitedEnergy: true,
         },
         scenarios: [
           { id: 's2', label: 'Sprint 2 完整剧本（单飞 + 写拦截 + 联想唤醒）' },
@@ -362,6 +366,10 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
       const mode: 'mock' | 'live' = msg.mode === 'live' ? 'live' : 'mock';
       const scenario: 's1' | 's2' = msg.scenario === 's2' ? 's2' : 's1';
       const timeScale = mode === 'mock' ? clampTimeScale(msg.timeScale) : 1;
+      const unlimitedEnergy =
+        typeof msg.unlimitedEnergy === 'boolean'
+          ? msg.unlimitedEnergy
+          : mode === 'live' && msg.energy === undefined;
 
       let provider: LLMProvider;
       try {
@@ -399,6 +407,7 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
         provider,
         tools,
         maxSessionEnergy: options.maxSessionEnergy ?? 500,
+        unlimitedEnergy,
         autoReplenishOnIdle: mode === 'live',
         preserveSerialRelayEnergy: mode === 'live',
         resonanceEnergyPool: options.resonanceEnergyPool ?? 120,
@@ -429,6 +438,20 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
           : 100;
 
       currentEngine.startIntent(prompt, initialEnergy);
+      scheduleSnapshotBroadcast(true);
+      return;
+    }
+
+    if (msg.type === 'stop') {
+      if (!currentEngine) {
+        sendTo(ws, { type: 'error', message: 'No active engine session to stop.' });
+        return;
+      }
+      currentEngine.stop(
+        typeof msg.reason === 'string' && msg.reason.trim()
+          ? msg.reason.trim()
+          : 'studio_manual_stop'
+      );
       scheduleSnapshotBroadcast(true);
       return;
     }

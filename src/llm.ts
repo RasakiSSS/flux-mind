@@ -301,7 +301,7 @@ function tryParseJsonCandidates(cleaned: string): { ok: true; value: unknown } |
   return { ok: false };
 }
 
-function normalizeActionItem(raw: unknown): ThoughtAction | null {
+function normalizeActionItem(raw: unknown, unlimitedEnergy = false): ThoughtAction | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   const rawKind =
@@ -345,7 +345,7 @@ function normalizeActionItem(raw: unknown): ThoughtAction | null {
 
   if (kind === 'spawn') {
     const focusPrompt = typeof obj.focusPrompt === 'string' ? obj.focusPrompt.trim() : '';
-    const energy = asFiniteNumber(obj.energy);
+    const energy = asFiniteNumber(obj.energy) ?? (unlimitedEnergy ? 100 : undefined);
     if (!focusPrompt || energy === undefined) return null;
 
     return {
@@ -363,7 +363,7 @@ function normalizeActionItem(raw: unknown): ThoughtAction | null {
         : typeof obj.tool === 'string'
           ? obj.tool.trim()
           : '';
-    const energy = asFiniteNumber(obj.energy);
+    const energy = asFiniteNumber(obj.energy) ?? (unlimitedEnergy ? 100 : undefined);
     if (!toolName || energy === undefined) return null;
 
     const relayFocusPrompt =
@@ -414,9 +414,10 @@ function normalizeActionItem(raw: unknown): ThoughtAction | null {
 }
 
 export interface ParseFallbackContext {
-  remainingEnergy: number;
-  eMin: number;
+  remainingEnergy?: number;
+  eMin?: number;
   contextTags?: string[];
+  unlimitedEnergy?: boolean;
 }
 
 function buildNaturalLanguageFallback(
@@ -489,7 +490,7 @@ export function parseThoughtActions(
 
   const actions: ThoughtAction[] = [];
   for (const item of items) {
-    const normalized = normalizeActionItem(item);
+    const normalized = normalizeActionItem(item, fallbackContext?.unlimitedEnergy === true);
     if (normalized) actions.push(normalized);
   }
 
@@ -579,8 +580,8 @@ export class OpenAICompatProvider implements LLMProvider {
     return this.timeoutRetries;
   }
 
-  previewSystemPrompt(tools: ToolDescriptor[] = []): string {
-    return this.buildSystemPrompt(tools);
+  previewSystemPrompt(tools: ToolDescriptor[] = [], unlimitedEnergy = false): string {
+    return this.buildSystemPrompt(tools, unlimitedEnergy);
   }
 
   private resolveEndpoint(): string {
@@ -591,7 +592,7 @@ export class OpenAICompatProvider implements LLMProvider {
     return `${trimmed}/chat/completions`;
   }
 
-  private buildSystemPrompt(tools: ToolDescriptor[]): string {
+  private buildSystemPrompt(tools: ToolDescriptor[], unlimitedEnergy = false): string {
     const toolList =
       tools.length > 0
         ? tools
@@ -613,7 +614,7 @@ export class OpenAICompatProvider implements LLMProvider {
         ]
       : [];
 
-    return [
+    const promptLines = [
       '你是 flux-mind 无主从意识流引擎中的一个「阅后即焚（One-Shot）」念头节点（Thought）。',
       '核心执行铁律：',
       '1. 你只做单轮推理，返回一个 JSON 数组 ThoughtAction[] 后立即销毁；你绝不能等待子节点或工具返回。',
@@ -650,10 +651,33 @@ export class OpenAICompatProvider implements LLMProvider {
       toolList,
       '',
       '严格要求：只输出合法 JSON 数组（例如 [...]），不要包含 Markdown 代码块外多余文本。',
-    ].join('\n');
+    ].join('\n').split('\n');
+
+    if (!unlimitedEnergy) return promptLines.join('\n');
+
+    const energyStart = promptLines.findIndex((line) => line.startsWith('2.'));
+    const memoryStart = promptLines.findIndex((line) => line.startsWith('3.'));
+    if (energyStart >= 0 && memoryStart > energyStart) {
+      promptLines.splice(
+        energyStart,
+        memoryStart - energyStart,
+        '2. Unlimited Energy Mode (无限能量模式): the engine has zero energy deduction and no budget ceiling. No remaining-energy arithmetic is needed. For spawn and dispatch_tool, energy may be set to 100 or omitted.',
+        '   Focus purely on completing the user goal accurately. Once the goal is complete, output urgency="final" and stop spawning naturally. Avoid duplicate parallel tasks because THOUGHT_DEDUP remains active.'
+      );
+    }
+
+    for (const marker of ['2) spawn:', '3) dispatch_tool:']) {
+      const index = promptLines.findIndex((line) => line.startsWith(marker));
+      if (index >= 0) promptLines[index] += ' [energy is optional in unlimited mode]';
+    }
+    return promptLines.join('\n');
   }
 
-  private buildUserPrompt(packet: ThoughtPacket, slice: BlackboardEntry[]): string {
+  private buildUserPrompt(
+    packet: ThoughtPacket,
+    slice: BlackboardEntry[],
+    unlimitedEnergy = false
+  ): string {
     const remaining = Math.max(0, packet.energy - this.cThink);
     const pendingEntries = slice.filter((e) => e.type === 'pending_tool');
     const impulseEntries = slice.filter(
@@ -688,7 +712,9 @@ export class OpenAICompatProvider implements LLMProvider {
       `- thoughtId: ${packet.id}`,
       `- parentId: ${packet.parentId ?? 'null'}`,
       `- baseEpoch: ${packet.baseEpoch}`,
-      `- currentEnergy: ${packet.energy} (扣除 C_think=${this.cThink} 后可分配剩余能量 E_rem=${remaining})`,
+      unlimitedEnergy
+        ? '- energyMode: UNLIMITED (无限能量模式，无思考扣费与预算上限，任务全部完成后输出 final 自然停机)'
+        : `- currentEnergy: ${packet.energy} (扣除 C_think=${this.cThink} 后可分配剩余能量 E_rem=${remaining})`,
       `- contextTags: ${packet.contextTags.join(', ') || 'none'}`,
       `- focusPrompt: ${packet.focusPrompt}`,
       `- 活跃用户指令数: ${impulseEntries.length} | 在途兄弟工具(pending_tool): ${pendingEntries.length} | 并行运行中兄弟念头(activeSiblings): ${siblings.length}`,
@@ -755,6 +781,7 @@ export class OpenAICompatProvider implements LLMProvider {
     tools: ToolDescriptor[],
     signal?: AbortSignal
   ): Promise<ThoughtAction[]> {
+    const isUnlimited = packet.unlimitedEnergy === true;
     if (!this.apiKey) {
       throw new Error('LLM_API_KEY is missing. Please configure .env or environment variables.');
     }
@@ -767,8 +794,8 @@ export class OpenAICompatProvider implements LLMProvider {
       model: this.model,
       temperature: this.temperature,
       messages: [
-        { role: 'system', content: this.buildSystemPrompt(tools) },
-        { role: 'user', content: this.buildUserPrompt(packet, blackboardSlice) },
+        { role: 'system', content: this.buildSystemPrompt(tools, isUnlimited) },
+        { role: 'user', content: this.buildUserPrompt(packet, blackboardSlice, isUnlimited) },
       ],
     });
 
@@ -805,6 +832,7 @@ export class OpenAICompatProvider implements LLMProvider {
           remainingEnergy: Math.max(0, packet.energy - this.cThink),
           eMin: this.eMin,
           contextTags: packet.contextTags,
+          unlimitedEnergy: isUnlimited,
         });
       } catch (err) {
         lastError = err;

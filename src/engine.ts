@@ -18,6 +18,7 @@ import type {
   SurfaceAction,
   SurfaceOutput,
   SurfaceUrgency,
+  StopEngineResult,
   ThoughtAction,
   ThoughtPacket,
   ToolEffect,
@@ -66,6 +67,7 @@ const EVENT_COLORS: Record<TraceEventType, string> = {
   RESONANCE_FIRE: `${ANSI.bold}${ANSI.brightMagenta}`,
   SURFACE_PASS: `${ANSI.bold}${ANSI.brightGreen}`,
   SURFACE_BLOCKED: `${ANSI.bold}${ANSI.brightRed}`,
+  ENGINE_STOPPED: `${ANSI.bold}${ANSI.brightRed}`,
   ENGINE_QUIESCENT: `${ANSI.bold}${ANSI.brightCyan}`,
 };
 
@@ -169,6 +171,15 @@ export class ToolRunner {
     return out;
   }
 
+  cancelAll(): number {
+    let cancelledWaiters = 0;
+    for (const slot of this.inFlightMap.values()) {
+      cancelledWaiters += slot.waiters.length;
+    }
+    this.inFlightMap.clear();
+    return cancelledWaiters;
+  }
+
   submit(job: ToolDispatchJob, hooks: ToolSubmitHooks): ToolSubmitStatus {
     const now = Date.now();
 
@@ -226,7 +237,9 @@ export class ToolRunner {
       pendingEntryId = hooks.onWritePending(job);
       slot.pendingEntryId = pendingEntryId;
     } catch (err) {
-      this.inFlightMap.delete(job.cacheKey);
+      if (this.inFlightMap.get(job.cacheKey) === slot) {
+        this.inFlightMap.delete(job.cacheKey);
+      }
       throw err;
     }
 
@@ -250,7 +263,9 @@ export class ToolRunner {
       }
 
       const durationMs = Date.now() - slot.startedAt;
-      this.inFlightMap.delete(job.cacheKey);
+      if (this.inFlightMap.get(job.cacheKey) === slot) {
+        this.inFlightMap.delete(job.cacheKey);
+      }
 
       // Write single canonical tool_result that supersedes pending_tool before waking relays.
       try {
@@ -306,6 +321,7 @@ export interface FluxEngineOptions {
   maxPinnedImpulses?: number;
   defaultImpulseEnergy?: number;
   maxSessionEnergy?: number;
+  unlimitedEnergy?: boolean;
   autoReplenishOnIdle?: boolean;
   maxReplenishedSessionEnergy?: number;
   preserveSerialRelayEnergy?: boolean;
@@ -345,6 +361,7 @@ export class FluxEngine {
   private readonly maxConcurrency: number;
   private readonly maxSliceEntries: number;
   private readonly defaultImpulseEnergy: number;
+  private readonly unlimitedEnergy: boolean;
   private maxSessionEnergy: number;
   private readonly autoReplenishOnIdle: boolean;
   private readonly maxReplenishedSessionEnergy: number;
@@ -362,7 +379,10 @@ export class FluxEngine {
   private readonly onLogLine?: (formattedLine: string, event: TraceEvent) => void;
 
   private readonly startedAt = Date.now();
-  private readonly abortController = new AbortController();
+  private runAbortController = new AbortController();
+  private runGeneration = 0;
+  private stopped = false;
+  private readonly stoppedEpochs = new Set<number>();
   private readonly queue: QueuedThought[] = [];
   private readonly activeThoughtMap = new Map<string, ThoughtPacket>();
   private readonly activeThoughtStartedAt = new Map<string, number>();
@@ -420,6 +440,7 @@ export class FluxEngine {
     this.maxConcurrency = Math.max(1, options.maxConcurrency ?? 4);
     this.maxSliceEntries = options.maxSliceEntries ?? 12;
     this.defaultImpulseEnergy = options.defaultImpulseEnergy ?? 60;
+    this.unlimitedEnergy = options.unlimitedEnergy === true;
     this.maxSessionEnergy = Math.max(this.eMin, options.maxSessionEnergy ?? 500);
     this.autoReplenishOnIdle = options.autoReplenishOnIdle === true;
     this.maxReplenishedSessionEnergy = Math.max(
@@ -481,7 +502,7 @@ export class FluxEngine {
     if (this.disposed) return;
     this.disposed = true;
     this.queue.length = 0;
-    this.abortController.abort(new Error('FluxEngine disposed'));
+    this.runAbortController.abort(new Error('FluxEngine disposed'));
     const waiters = this.quiescenceWaiters.splice(0, this.quiescenceWaiters.length);
     for (const resolve of waiters) {
       resolve();
@@ -492,8 +513,57 @@ export class FluxEngine {
     return this.disposed;
   }
 
+  stop(reason = 'manual_stop'): StopEngineResult {
+    const epoch = this.blackboard.getEpoch();
+    if (this.disposed) {
+      return { stopped: false, epoch, abortedThoughts: 0, droppedQueued: 0, cancelledTools: 0 };
+    }
+
+    const abortedThoughts = this.activeThoughts;
+    const droppedQueued = this.queue.length;
+    const cancelledTools = this.activeTools;
+    if (abortedThoughts === 0 && droppedQueued === 0 && cancelledTools === 0) {
+      return { stopped: false, epoch, abortedThoughts: 0, droppedQueued: 0, cancelledTools: 0 };
+    }
+
+    this.runGeneration += 1;
+    this.stopped = true;
+    this.stoppedEpochs.add(epoch);
+    this.queue.length = 0;
+
+    this.toolRunner.cancelAll();
+    this.activeTools = 0;
+    for (const entry of this.blackboard.getActiveEntries()) {
+      if (entry.type !== 'pending_tool') continue;
+      const marked = this.blackboard.markSuperseded(entry.id);
+      if (marked) {
+        this.recordTrace({
+          type: 'BOARD_SUPERSEDE',
+          epoch,
+          summary: `manual cutoff superseded pending_tool ${entry.id}`,
+          data: { entryId: entry.id, entryType: entry.type, reason, actor: 'engine.stop' },
+        });
+      }
+    }
+
+    const prevController = this.runAbortController;
+    this.runAbortController = new AbortController();
+    prevController.abort(new Error(`FluxEngine stopped: ${reason}`));
+
+    this.recordTrace({
+      type: 'ENGINE_STOPPED',
+      epoch,
+      summary: `manual cutoff (${reason}): abortedThoughts=${abortedThoughts}, droppedQueued=${droppedQueued}, cancelledTools=${cancelledTools}`,
+      data: { reason, abortedThoughts, droppedQueued, cancelledTools },
+    });
+
+    if (abortedThoughts === 0) this.checkQuiescence();
+    return { stopped: true, epoch, abortedThoughts, droppedQueued, cancelledTools };
+  }
+
   getEnergyLedger(): EngineEnergyLedger {
     return {
+      unlimitedEnergy: this.unlimitedEnergy,
       cThink: this.cThink,
       eMin: this.eMin,
       maxSessionEnergy: this.maxSessionEnergy,
@@ -511,6 +581,8 @@ export class FluxEngine {
       activeThoughts: this.activeThoughts,
       activeTools: this.activeTools,
       isQuiescent: this.isQuiescent(),
+      unlimitedEnergy: this.unlimitedEnergy,
+      isStopped: this.stopped,
       totalThoughtsExecuted: this.totalThoughtsExecuted,
       totalThoughtsDeduped: this.totalThoughtsDeduped,
       totalThoughtsEvicted: this.totalThoughtsEvicted,
@@ -548,6 +620,7 @@ export class FluxEngine {
       epoch: this.blackboard.getEpoch(),
       rootIntentId: this.currentRootIntentId,
       isQuiescent: this.isQuiescent(),
+      isStopped: this.stopped,
       activeThoughts: Array.from(this.activeThoughtMap.values()),
       queuedThoughts: this.queue.map((q) => q.packet),
       inFlightTools: this.toolRunner.getInFlightTools(),
@@ -618,6 +691,10 @@ export class FluxEngine {
   startIntent(prompt: string, initialEnergy = 100): string {
     if (this.disposed) return '';
     const cleanPrompt = prompt.trim();
+    const requestedEnergyForTrace =
+      this.unlimitedEnergy && !Number.isFinite(initialEnergy) ? 100 : initialEnergy;
+    this.stopped = false;
+    this.stoppedEpochs.delete(this.blackboard.getEpoch());
     const rootIntentId = `intent_${Date.now().toString(36)}`;
     this.currentRootIntentId = rootIntentId;
     this.hasBeenActive = true;
@@ -648,7 +725,7 @@ export class FluxEngine {
       },
     });
 
-    if (initialEnergy < this.eMin) {
+    if (!this.unlimitedEnergy && initialEnergy < this.eMin) {
       this.recordTrace({
         type: 'ENERGY_DROP',
         epoch,
@@ -668,10 +745,10 @@ export class FluxEngine {
       return rootIntentId;
     }
 
-    const grantedEnergy = this.allocateSessionEnergy(initialEnergy, 'root_intent', {
-      rootIntentId,
-    });
-    if (grantedEnergy < this.eMin) {
+    const grantedEnergy = this.unlimitedEnergy
+      ? 100
+      : this.allocateSessionEnergy(initialEnergy, 'root_intent', { rootIntentId });
+    if (!this.unlimitedEnergy && grantedEnergy < this.eMin) {
       return rootIntentId;
     }
 
@@ -699,7 +776,7 @@ export class FluxEngine {
         parentId: null,
         baseEpoch: packet.baseEpoch,
         inheritedFromStaleParent: false,
-        requestedEnergy: initialEnergy,
+        requestedEnergy: requestedEnergyForTrace,
         allocatedEnergy: packet.energy,
         scaled: false,
         focusPrompt: packet.focusPrompt,
@@ -715,6 +792,7 @@ export class FluxEngine {
       return { epoch: this.blackboard.getEpoch(), deduplicated: false };
     }
     const cleanText = text.trim();
+    const requestedEnergyForTrace = this.unlimitedEnergy && !Number.isFinite(energy) ? 100 : energy;
     if (!cleanText) {
       return { epoch: this.blackboard.getEpoch(), deduplicated: false };
     }
@@ -768,7 +846,9 @@ export class FluxEngine {
       return { epoch: currentEpoch, deduplicated: true };
     }
 
-    if (isIdleFollowUp && energy >= this.eMin) {
+    this.stopped = false;
+
+    if (!this.unlimitedEnergy && isIdleFollowUp && energy >= this.eMin) {
       const remaining = Math.max(0, this.maxSessionEnergy - this.totalEnergyInjected);
       if (remaining < energy && this.maxSessionEnergy < this.maxReplenishedSessionEnergy) {
         this.maxSessionEnergy = Math.min(
@@ -808,13 +888,13 @@ export class FluxEngine {
         this.recordTrace({
           type: 'EPOCH_BUMP',
           epoch: newEpoch,
-          energy,
+          energy: requestedEnergyForTrace,
           summary: `epoch ${previousEpoch} -> ${newEpoch} | user_impulse="${truncate(cleanText, 64)}"`,
           data: {
             previousEpoch,
             newEpoch,
             userText: cleanText,
-            requestedEnergy: energy,
+            requestedEnergy: requestedEnergyForTrace,
             impulseEntryId: stored.id,
           },
         });
@@ -835,8 +915,9 @@ export class FluxEngine {
       }
     );
 
-    const grantedEnergy =
-      energy >= this.eMin
+    const grantedEnergy = this.unlimitedEnergy
+      ? 100
+      : energy >= this.eMin
         ? this.allocateSessionEnergy(energy, 'user_impulse', {
             newEpoch,
             userText: cleanText,
@@ -844,7 +925,7 @@ export class FluxEngine {
           })
         : 0;
 
-    if (energy < this.eMin) {
+    if (!this.unlimitedEnergy && energy < this.eMin) {
       this.recordTrace({
         type: 'ENERGY_DROP',
         epoch: newEpoch,
@@ -864,7 +945,7 @@ export class FluxEngine {
       return { epoch: newEpoch, deduplicated: false };
     }
 
-    if (grantedEnergy < this.eMin) {
+    if (!this.unlimitedEnergy && grantedEnergy < this.eMin) {
       // Session budget capped: blackboard already updated, refuse extra steering thought spawn.
       return { epoch: newEpoch, deduplicated: false };
     }
@@ -936,6 +1017,7 @@ export class FluxEngine {
     source: 'root_intent' | 'user_impulse' | 'resonance',
     meta: Record<string, unknown> = {}
   ): number {
+    if (this.unlimitedEnergy) return 100;
     const cleanRequested = Math.floor(requested);
     if (!Number.isFinite(cleanRequested) || cleanRequested <= 0) return 0;
 
@@ -993,7 +1075,7 @@ export class FluxEngine {
     const epoch = this.blackboard.getEpoch();
     const desired = Math.floor(rule.triggerEnergy);
 
-    if (desired < this.eMin || this.resonanceEnergyPool < this.eMin) {
+    if (!this.unlimitedEnergy && (desired < this.eMin || this.resonanceEnergyPool < this.eMin)) {
       this.recordTrace({
         type: 'ENERGY_DROP',
         epoch,
@@ -1011,17 +1093,18 @@ export class FluxEngine {
       return;
     }
 
-    const poolGrant = Math.min(desired, this.resonanceEnergyPool);
-    const sessionGrant = this.allocateSessionEnergy(poolGrant, 'resonance', {
-      ruleId: rule.id,
-      triggerEntryId: triggerEntry.id,
-    });
-    if (sessionGrant < this.eMin) {
-      return;
-    }
+    const sessionGrant = this.unlimitedEnergy
+      ? 100
+      : this.allocateSessionEnergy(Math.min(desired, this.resonanceEnergyPool), 'resonance', {
+          ruleId: rule.id,
+          triggerEntryId: triggerEntry.id,
+        });
+    if (!this.unlimitedEnergy && sessionGrant < this.eMin) return;
 
-    this.resonanceEnergyPool -= sessionGrant;
-    this.resonanceEnergyUsed += sessionGrant;
+    if (!this.unlimitedEnergy) {
+      this.resonanceEnergyPool -= sessionGrant;
+      this.resonanceEnergyUsed += sessionGrant;
+    }
 
     const resonancePacket = this.createThoughtPacket({
       parentId: `resonance:${rule.id}`,
@@ -1098,6 +1181,7 @@ export class FluxEngine {
     return {
       id: `T${this.thoughtSeq}`,
       ...input,
+      ...(this.unlimitedEnergy ? { energy: 100, unlimitedEnergy: true } : {}),
     };
   }
 
@@ -1159,11 +1243,14 @@ export class FluxEngine {
 
   private async runThought(packet: ThoughtPacket): Promise<void> {
     // Strictly zero throwable operations between activeThoughts increment and try/finally guard.
+    const myRunGen = this.runGeneration;
+    const mySignal = this.runAbortController.signal;
     this.activeThoughts += 1;
     let thoughtStartedAt = Date.now();
     let actions: ThoughtAction[] = [];
     let inferError: string | null = null;
-    let remainingEnergy = Math.max(0, packet.energy - this.cThink);
+    const thinkCost = this.unlimitedEnergy ? 0 : this.cThink;
+    let remainingEnergy = Math.max(0, packet.energy - thinkCost);
     let allocatedTotal = 0;
     let usedFallbackParse = false;
 
@@ -1222,13 +1309,20 @@ export class FluxEngine {
           inferPacket,
           slice,
           toolDescriptors,
-          this.abortController.signal
+          mySignal
         );
       } catch (err) {
         inferError = err instanceof Error ? err.message : String(err);
       }
 
       if (this.disposed) {
+        return;
+      }
+      if (myRunGen !== this.runGeneration) {
+        inferError = null;
+        actions = [];
+        remainingEnergy = 0;
+        allocatedTotal = 0;
         return;
       }
 
@@ -1430,6 +1524,13 @@ export class FluxEngine {
       }
     } catch (unexpectedErr) {
       if (this.disposed) return;
+      if (myRunGen !== this.runGeneration) {
+        inferError = null;
+        actions = [];
+        remainingEnergy = 0;
+        allocatedTotal = 0;
+        return;
+      }
       inferError = unexpectedErr instanceof Error ? unexpectedErr.message : String(unexpectedErr);
       remainingEnergy = 0;
       allocatedTotal = 0;
@@ -1459,6 +1560,13 @@ export class FluxEngine {
     } finally {
       // One-shot termination: ALWAYS release core concurrency slots BEFORE side-effectful tracing.
       const durationMs = Date.now() - thoughtStartedAt;
+      const wasStopped = myRunGen !== this.runGeneration;
+      if (wasStopped) {
+        inferError = null;
+        actions = [];
+        remainingEnergy = 0;
+        allocatedTotal = 0;
+      }
       this.activeThoughtMap.delete(packet.id);
       this.activeThoughtStartedAt.delete(packet.id);
       this.activeThoughts = Math.max(0, this.activeThoughts - 1);
@@ -1479,11 +1587,12 @@ export class FluxEngine {
               baseEpoch: packet.baseEpoch,
               currentEpoch: this.blackboard.getEpoch(),
               initialEnergy: packet.energy,
-              thinkCost: inferError ? packet.energy : this.cThink,
+              thinkCost: wasStopped ? 0 : inferError ? packet.energy : thinkCost,
               remainingEnergy,
               allocatedEnergy: allocatedTotal,
               actionCount: actions.length,
               durationMs,
+              ...(wasStopped ? { stopped: true } : {}),
               ...(usedFallbackParse ? { fallback_parsed: true } : {}),
               ...(inferError ? { error: inferError } : {}),
             },
@@ -1517,7 +1626,7 @@ export class FluxEngine {
     for (let i = 0; i < allocActions.length; i += 1) {
       const req = allocActions[i];
       if (!req) continue;
-      if (!Number.isFinite(req.energy) || req.energy <= 0) {
+      if (!this.unlimitedEnergy && (!Number.isFinite(req.energy) || req.energy <= 0)) {
         const target = req.type === 'spawn' ? req.focusPrompt : req.toolName;
         this.recordTrace({
           type: 'ENERGY_DROP',
@@ -1538,7 +1647,9 @@ export class FluxEngine {
         });
         continue;
       }
-      candidates.push({ req, originalIndex: i });
+      const normalizedReq =
+        this.unlimitedEnergy && !Number.isFinite(req.energy) ? { ...req, energy: 100 } : req;
+      candidates.push({ req: normalizedReq, originalIndex: i });
     }
 
     if (candidates.length === 0) return 0;
@@ -1560,7 +1671,18 @@ export class FluxEngine {
 
     let reallocated = false;
 
-    while (survivors.length > 0) {
+    if (this.unlimitedEnergy) {
+      for (const item of survivors) {
+        accepted.push({
+          req: item.req,
+          originalIndex: item.originalIndex,
+          allocated: 100,
+          scaled: false,
+          reallocated: false,
+          passedThrough: false,
+        });
+      }
+    } else while (survivors.length > 0) {
       if (remainingEnergy < this.eMin) {
         for (const item of survivors) {
           const target = item.req.type === 'spawn' ? item.req.focusPrompt : item.req.toolName;
@@ -1856,6 +1978,7 @@ export class FluxEngine {
     };
 
     // Increment activeTools synchronously BEFORE parent dies so quiescence cannot trigger prematurely.
+    const dispatchRunGen = this.runGeneration;
     this.activeTools += 1;
 
     const submitStatus = this.toolRunner.submit(job, {
@@ -1901,7 +2024,7 @@ export class FluxEngine {
         return pendingEntry.id;
       },
       onWriteResult: (leaderJob, ok, output, pendingEntryId) => {
-        if (this.disposed) return '';
+        if (this.disposed || dispatchRunGen !== this.runGeneration) return '';
         const latestEpoch = this.blackboard.getEpoch();
         const resultTags = Array.from(
           new Set([
@@ -1946,7 +2069,8 @@ export class FluxEngine {
         return boardEntry.id;
       },
       onComplete: (outcome) => {
-        this.handleToolCompletion(outcome);
+        if (this.disposed || dispatchRunGen !== this.runGeneration) return;
+        this.handleToolCompletion(outcome, dispatchRunGen);
       },
     });
 
@@ -2015,12 +2139,13 @@ export class FluxEngine {
     }
   }
 
-  private handleToolCompletion(outcome: ToolCompletionOutcome): void {
+  private handleToolCompletion(outcome: ToolCompletionOutcome, dispatchRunGen: number): void {
+    if (this.disposed || dispatchRunGen !== this.runGeneration) return;
     const { job, ok, durationMs, boardEntryId, supersededPendingId, dedupMode } = outcome;
     const latestEpoch = this.blackboard.getEpoch();
 
     try {
-      if (this.disposed) return;
+      if (this.disposed || dispatchRunGen !== this.runGeneration) return;
       const tags = Array.from(
         new Set([
           'tool_result',
@@ -2067,7 +2192,7 @@ export class FluxEngine {
     } finally {
       // Decrement activeTools AFTER enqueuing relay thought so quiescence cannot trigger prematurely.
       this.activeTools = Math.max(0, this.activeTools - 1);
-      if (!this.disposed) {
+      if (!this.disposed && dispatchRunGen === this.runGeneration) {
         this.pump();
         this.checkQuiescence();
       }
@@ -2232,7 +2357,7 @@ export class FluxEngine {
   }
 
   private tryEmitEnergyExhaustedNotice(): boolean {
-    if (!this.enableQuiescenceGuard || this.disposed) return false;
+    if (this.unlimitedEnergy || !this.enableQuiescenceGuard || this.disposed) return false;
     const epoch = this.blackboard.getEpoch();
     if (this.lastSurfaceUrgencyByEpoch.get(epoch) === 'final') return false;
 
@@ -2312,19 +2437,23 @@ export class FluxEngine {
     });
 
     if (unsurfacedEvidence.length === 0) return false;
-    if (this.resonanceEnergyPool < this.cThink) return false;
+    if (!this.unlimitedEnergy && this.resonanceEnergyPool < this.cThink) return false;
 
-    const desired = Math.min(this.quiescenceGuardEnergy, this.resonanceEnergyPool);
-    const sessionGrant = this.allocateSessionEnergy(desired, 'resonance', {
-      ruleId: 'quiescence_synthesis',
-      epoch,
-      unsurfacedCount: unsurfacedEvidence.length,
-    });
-    if (sessionGrant < this.cThink) return false;
+    const desired = this.unlimitedEnergy ? 100 : Math.min(this.quiescenceGuardEnergy, this.resonanceEnergyPool);
+    const sessionGrant = this.unlimitedEnergy
+      ? 100
+      : this.allocateSessionEnergy(desired, 'resonance', {
+          ruleId: 'quiescence_synthesis',
+          epoch,
+          unsurfacedCount: unsurfacedEvidence.length,
+        });
+    if (!this.unlimitedEnergy && sessionGrant < this.cThink) return false;
 
     this.quiescenceGuardFiredEpochs.add(epoch);
-    this.resonanceEnergyPool -= sessionGrant;
-    this.resonanceEnergyUsed += sessionGrant;
+    if (!this.unlimitedEnergy) {
+      this.resonanceEnergyPool -= sessionGrant;
+      this.resonanceEnergyUsed += sessionGrant;
+    }
 
     const latestEvidence = unsurfacedEvidence[unsurfacedEvidence.length - 1];
     const synthesisPacket = this.createThoughtPacket({
@@ -2364,15 +2493,18 @@ export class FluxEngine {
   private checkQuiescence(): void {
     if (this.disposed || !this.hasBeenActive || !this.isQuiescent()) return;
 
-    // Universal Quiescence-Guard: prevent high-value conclusions from dying silently on the blackboard.
-    if (this.tryFireQuiescenceGuard()) {
-      return;
-    }
+    const epoch = this.blackboard.getEpoch();
+    if (!this.stoppedEpochs.has(epoch)) {
+      // Universal Quiescence-Guard: prevent high-value conclusions from dying silently on the blackboard.
+      if (this.tryFireQuiescenceGuard()) {
+        return;
+      }
 
-    // Error-Transparency Guard: notify user if any THOUGHT_ERROR occurred after the latest surface.
-    if (!this.tryEmitErrorQuiescenceNotice()) {
-      // Energy-Checkpoint Guard: notify user cleanly if a multi-step task paused due to energy depletion.
-      this.tryEmitEnergyExhaustedNotice();
+      // Error-Transparency Guard: notify user if any THOUGHT_ERROR occurred after the latest surface.
+      if (!this.tryEmitErrorQuiescenceNotice()) {
+        // Energy-Checkpoint Guard: notify user cleanly if a multi-step task paused due to energy depletion.
+        this.tryEmitEnergyExhaustedNotice();
+      }
     }
 
     try {
@@ -2390,6 +2522,7 @@ export class FluxEngine {
           totalEnergyInjected: this.totalEnergyInjected,
           maxSessionEnergy: this.maxSessionEnergy,
           activeEntries: this.blackboard.getActiveEntries().length,
+          stopped: this.stopped,
         },
       });
     } catch {

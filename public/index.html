@@ -41,10 +41,11 @@
           <span id="timescale-value" class="mono-val">6.0x</span>
         </div>
 
-        <div id="budget-wrap" class="control-select-wrap" style="display: none;" title="Live 单轮任务能量预算（每跳推理消耗 10 能量；单链接力自动保额透传）">
+        <div id="budget-wrap" class="control-select-wrap" style="display: none;" title="Live 能量模式（默认 ∞ 无限能量直跑到底；也可选有限预算档位做能量守恒压测）">
           <label class="ctrl-label" for="budget-select">预算</label>
           <select id="budget-select" class="hud-select">
-            <option value="100" selected>标准 100 (≤10步)</option>
+            <option value="unlimited" selected>∞ 无限能量 (默认)</option>
+            <option value="100">标准 100 (≤10步)</option>
             <option value="200">长任务 200 (≤20步)</option>
             <option value="300">深度 300 (≤30步)</option>
           </select>
@@ -145,8 +146,11 @@
               placeholder="输入任务或随时敲回车中途插话（永不锁死）…"
             >排查订单接口突然变慢</textarea>
             <div class="chat-actions">
-              <button id="btn-restart" class="btn-secondary" type="button" title="以此输入作为全新 root_intent 重新启动">
+              <button id="btn-restart" class="btn-secondary" type="button" title="以此输入作为全新 root_intent 重新启动（清空当前会话）">
                 ↺ 新一轮
+              </button>
+              <button id="btn-stop" class="btn-stop" type="button" disabled title="立即掐断所有在途推理、在途工具与排队念头（完整保留已输出内容与黑板记忆，随时可继续）">
+                ⏹ 掐断
               </button>
               <button id="btn-send" class="btn-primary" type="submit">
                 ▶ 启动意识流
@@ -303,7 +307,7 @@
               <option value="THOUGHT">念头生命周期 (THOUGHT_*)</option>
               <option value="TOOL">工具与安全护栏 (TOOL_*)</option>
               <option value="BOARD">黑板与记忆手术 (BOARD_*)</option>
-              <option value="EPOCH_RESONANCE">Epoch &amp; 联想唤醒</option>
+              <option value="EPOCH_RESONANCE">Epoch · 联想 · 手动掐断</option>
               <option value="SURFACE">表层意识闸门 (SURFACE_*)</option>
               <option value="ENERGY">能量丢弃与封顶</option>
             </select>

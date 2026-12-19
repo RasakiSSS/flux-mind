@@ -45,7 +45,12 @@ async function main(): Promise<void> {
   const loadedEnv = loadDotEnv();
   const useMockFlag = process.argv.includes('--mock');
 
-  const initialEnergy = parsePositiveInt(process.env.FLUX_INITIAL_ENERGY, 100);
+  const initialEnergySetting = process.env.INITIAL_ENERGY ?? process.env.FLUX_INITIAL_ENERGY;
+  const initialEnergy = parsePositiveInt(initialEnergySetting, 100);
+  const unlimitedEnergy =
+    process.env.UNLIMITED_ENERGY === undefined
+      ? initialEnergySetting === undefined
+      : process.env.UNLIMITED_ENERGY.trim().toLowerCase() === 'true';
   const impulseEnergy = parsePositiveInt(process.env.FLUX_IMPULSE_ENERGY, 60);
   const maxConcurrency = parsePositiveInt(process.env.FLUX_MAX_CONCURRENCY, 4);
 
@@ -86,6 +91,7 @@ async function main(): Promise<void> {
     eMin: 10,
     maxConcurrency,
     defaultImpulseEnergy: impulseEnergy,
+    unlimitedEnergy,
     autoReplenishOnIdle: !useMockFlag,
     preserveSerialRelayEnergy: !useMockFlag,
     enableQuiescenceGuard: !useMockFlag,
@@ -116,6 +122,7 @@ async function main(): Promise<void> {
   console.log('  • 后台念头并发运转的【任意时刻】直接敲回车输入新指令，实时触发 epoch++ 非破坏性插话');
   console.log('  • 命令：/status 查看状态 | /board 查看活跃黑板 | /new <任务> 新建意图 | /exit 退出\n');
 
+  console.log('  /stop aborts current thoughts and tools while preserving memory for continuation.');
   let hasStarted = false;
 
   rl.prompt();
@@ -147,6 +154,14 @@ async function main(): Promise<void> {
       const s = engine.getStatus();
       printLine(
         `\x1b[33m[STATUS]\x1b[0m epoch=${s.epoch} | activeThoughts=${s.activeThoughts} | activeTools=${s.activeTools} | queue=${s.queueLength} | totalThoughts=${s.totalThoughtsExecuted} | totalTools=${s.totalToolsExecuted} | quiescent=${s.isQuiescent}`
+      );
+      return;
+    }
+
+    if (input === '/stop') {
+      const result = engine.stop('cli_manual_stop');
+      printLine(
+        `\x1b[33m[STOP]\x1b[0m stopped=${result.stopped} | abortedThoughts=${result.abortedThoughts} | droppedQueued=${result.droppedQueued} | cancelledTools=${result.cancelledTools}`
       );
       return;
     }

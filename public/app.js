@@ -71,6 +71,7 @@ const el = {
   chatForm: document.getElementById('chat-form'),
   chatInput: document.getElementById('chat-input'),
   btnSend: document.getElementById('btn-send'),
+  btnStop: document.getElementById('btn-stop'),
   btnRestart: document.getElementById('btn-restart'),
   capsuleButtons: Array.from(document.querySelectorAll('.capsule-btn')),
 
@@ -123,9 +124,11 @@ const state = {
   mode: 'mock',
   scenario: 's2',
   timeScale: 6,
-  liveBudget: 100,
+  liveBudget: 'unlimited',
   hasStarted: false,
   isActive: false,
+  isStopped: false,
+  isUnlimitedEnergy: false,
   epoch: 1,
   snapshot: null,
   traces: [],
@@ -222,6 +225,8 @@ function resetSessionVisuals() {
   state.graph = createEmptyGraph();
   state.camera.manual = false;
   state.epoch = 1;
+  state.isStopped = false;
+  state.isUnlimitedEnergy = state.mode === 'live' && state.liveBudget === 'unlimited';
 
   el.epochValue.textContent = 'E1';
   el.blockedCountBadge.textContent = '0';
@@ -339,6 +344,7 @@ function applySnapshot(snapshot) {
   state.epoch = snapshot.epoch ?? 1;
   state.hasStarted = Boolean(snapshot.rootIntentId);
   state.isActive = state.hasStarted && !snapshot.isQuiescent;
+  state.isStopped = Boolean(snapshot.isStopped) && !state.isActive;
 
   el.epochValue.textContent = `E${state.epoch}`;
   if (state.epoch > prevEpoch) {
@@ -346,12 +352,15 @@ function applySnapshot(snapshot) {
   }
 
   // Engine status pill
-  el.engineStatePill.classList.remove('engine-active', 'engine-quiescent');
+  el.engineStatePill.classList.remove('engine-active', 'engine-quiescent', 'engine-stopped');
   if (state.isActive) {
     el.engineStatePill.classList.add('engine-active');
     const activeT = snapshot.activeThoughts?.length ?? 0;
     const inFlight = snapshot.inFlightTools?.length ?? 0;
     el.engineStateText.textContent = `ACTIVE 运转中 (T:${activeT} · Tool:${inFlight})`;
+  } else if (state.isStopped) {
+    el.engineStatePill.classList.add('engine-stopped');
+    el.engineStateText.textContent = 'STOPPED 已手动掐断';
   } else {
     el.engineStatePill.classList.add('engine-quiescent');
     el.engineStateText.textContent = 'QUIESCENT 全网静默';
@@ -360,18 +369,34 @@ function applySnapshot(snapshot) {
   // Energy ledger bar
   const ledger = snapshot.energyLedger;
   if (ledger) {
-    const used = ledger.totalEnergyInjected ?? 0;
-    const max = Math.max(1, ledger.maxSessionEnergy ?? 500);
-    const pct = Math.min(100, Math.round((used / max) * 100));
-    el.energyLedgerText.textContent = `${used} / ${max}`;
-    el.energyBarFill.style.width = `${pct}%`;
-    el.energyBarFill.classList.remove('warn', 'capped');
-    if (used >= max) {
-      el.energyBarFill.classList.add('capped');
-    } else if (pct >= 75) {
-      el.energyBarFill.classList.add('warn');
+    state.isUnlimitedEnergy = Boolean(ledger.unlimitedEnergy);
+    const energyHud = el.energyLedgerText.closest('.energy-hud');
+    if (ledger.unlimitedEnergy) {
+      el.energyLedgerText.textContent = '∞ 无限';
+      el.energyBarFill.style.width = '100%';
+      el.energyBarFill.classList.remove('warn', 'capped');
+      el.energyBarFill.classList.add('unlimited');
+      if (energyHud) {
+        energyHud.title = '无限能量模式：无思考扣费与会话预算上限（随时可点 ⏹ 掐断手动停机）';
+      }
+      el.resonancePoolText.textContent = '∞';
+    } else {
+      const used = ledger.totalEnergyInjected ?? 0;
+      const max = Math.max(1, ledger.maxSessionEnergy ?? 500);
+      const pct = Math.min(100, Math.round((used / max) * 100));
+      el.energyLedgerText.textContent = `${used} / ${max}`;
+      el.energyBarFill.style.width = `${pct}%`;
+      el.energyBarFill.classList.remove('warn', 'capped', 'unlimited');
+      if (used >= max) {
+        el.energyBarFill.classList.add('capped');
+      } else if (pct >= 75) {
+        el.energyBarFill.classList.add('warn');
+      }
+      if (energyHud) {
+        energyHud.title = '会话总能量账本 (totalEnergyInjected / maxSessionEnergy)';
+      }
+      el.resonancePoolText.textContent = String(ledger.resonanceEnergyPool ?? 0);
     }
-    el.resonancePoolText.textContent = String(ledger.resonanceEnergyPool ?? 0);
   }
 
   // Dynamic input dock button state (input NEVER disabled!)
@@ -404,10 +429,17 @@ function applySnapshot(snapshot) {
 }
 
 function updateSendButtonAppearance() {
+  if (el.btnStop) {
+    el.btnStop.disabled = !state.isActive;
+  }
   if (state.isActive) {
     el.btnSend.textContent = '⚡ 中途插话（不中断推理）';
     el.btnSend.classList.add('impulse-mode');
     el.chatInput.classList.add('impulse-ready');
+  } else if (state.isStopped) {
+    el.btnSend.textContent = '▶ 继续推进（延续记忆）';
+    el.btnSend.classList.remove('impulse-mode');
+    el.chatInput.classList.remove('impulse-ready');
   } else if (state.hasStarted) {
     el.btnSend.textContent = '💬 继续对话（延续记忆）';
     el.btnSend.classList.remove('impulse-mode');
@@ -632,7 +664,7 @@ function ingestTraceEvent(event, deferRender = false) {
         badgeColor: 'purple',
         epoch: event.epoch,
         elapsedMs: event.elapsedMs,
-        text: `规则「${event.data?.ruleName ?? event.data?.ruleId ?? 'Resonance'}」跨分支集齐证据，自动唤醒 ${event.thoughtId} (E=${event.energy})。`,
+        text: `规则「${event.data?.ruleName ?? event.data?.ruleId ?? 'Resonance'}」跨分支集齐证据，自动唤醒 ${event.thoughtId} (E=${state.isUnlimitedEnergy ? '∞' : event.energy})。`,
       },
       deferRender
     );
@@ -675,6 +707,23 @@ function ingestTraceEvent(event, deferRender = false) {
         epoch: event.epoch,
         elapsedMs: event.elapsedMs,
         text: `指令“${truncate(event.data?.userText ?? '', 48)}”与当前活跃指令重复，维持 Epoch E${event.epoch} 不变，未重复注能、未冲毁正在收敛的分支。`,
+      },
+      deferRender
+    );
+  } else if (event.type === 'ENGINE_STOPPED') {
+    state.isActive = false;
+    state.isStopped = true;
+    updateSendButtonAppearance();
+    addChatItem(
+      `engine_stop_${event.elapsedMs}_E${event.epoch}`,
+      {
+        kind: 'callout',
+        variant: 'guard',
+        badge: '⏹ 已手动掐断 ENGINE_STOPPED',
+        badgeColor: 'amber',
+        epoch: event.epoch,
+        elapsedMs: event.elapsedMs,
+        text: `已即时掐断在途推理 ${event.data?.abortedThoughts ?? 0} 个、清空排队念头 ${event.data?.droppedQueued ?? 0} 个、取消在途工具 ${event.data?.cancelledTools ?? 0} 个。已交付对话与黑板记忆完整保留，随时输入指令即可接着跑。`,
       },
       deferRender
     );
@@ -771,19 +820,20 @@ function applyTraceToGraph(event) {
     const focusPrompt = String(d.focusPrompt ?? '');
     const upgraded = Boolean(d.inheritedFromStaleParent);
 
+    const eStr = state.isUnlimitedEnergy ? '∞' : energy;
     let col = 0;
     const reviewSource = g.blockedNodeByReviewId.get(childId);
     if (reviewSource && g.nodes.has(reviewSource)) {
       col = g.nodes.get(reviewSource).col + 1;
-      addEdge(reviewSource, childId, 'blocked', `复核 E=${energy}`);
+      addEdge(reviewSource, childId, 'blocked', `复核 E=${eStr}`);
     } else if (!parentId && baseEpoch > 1 && g.impulseNodeByEpoch.has(baseEpoch)) {
       const impId = g.impulseNodeByEpoch.get(baseEpoch);
       const impNode = g.nodes.get(impId);
       col = (impNode?.col ?? 1) + 1;
-      addEdge(impId, childId, 'impulse', `校准 E=${energy}`);
+      addEdge(impId, childId, 'impulse', `校准 E=${eStr}`);
     } else if (parentId && g.nodes.has(parentId)) {
       col = g.nodes.get(parentId).col + 1;
-      const edgeLabel = `E=${energy}${upgraded ? ` · E${baseEpoch}` : ''}${d.scaled ? '↓' : ''}`;
+      const edgeLabel = `E=${eStr}${upgraded ? ` · E${baseEpoch}` : ''}${d.scaled ? '↓' : ''}`;
       addEdge(parentId, childId, 'spawn', edgeLabel, { upgraded });
     }
 
@@ -839,7 +889,8 @@ function applyTraceToGraph(event) {
     });
     thought.traces.push(event);
 
-    addEdge(anchorId, thoughtId, 'resonance', `✦ 联想 E=${d.energy ?? event.energy ?? ''}`);
+    const resEnergyStr = state.isUnlimitedEnergy ? '∞' : (d.energy ?? event.energy ?? '');
+    addEdge(anchorId, thoughtId, 'resonance', `✦ 联想 E=${resEnergyStr}`);
     return;
   }
 
@@ -878,6 +929,7 @@ function applyTraceToGraph(event) {
     const node = g.nodes.get(id);
     if (node) {
       node.status = 'dead';
+      node.wasStopped = Boolean(d.stopped);
       node.hasError = Boolean(d.error) || Boolean(node.hasError);
       node.durationMs = Number(d.durationMs ?? 0);
       node.initialEnergy = Number(d.initialEnergy ?? node.initialEnergy ?? 0);
@@ -919,6 +971,20 @@ function applyTraceToGraph(event) {
       node.status = 'evicted';
       node.evictedLag = Number(d.epochLag ?? 0);
       node.traces.push(event);
+    }
+    return;
+  }
+
+  if (event.type === 'ENGINE_STOPPED') {
+    for (const node of g.nodes.values()) {
+      if (node.kind === 'tool' && node.status === 'running') {
+        node.status = 'stopped';
+        node.traces.push(event);
+      } else if (node.kind === 'thought' && node.status === 'queued') {
+        node.status = 'stopped';
+        node.wasStopped = true;
+        node.traces.push(event);
+      }
     }
     return;
   }
@@ -1417,13 +1483,21 @@ function buildNodeSvg(node) {
   if (node.kind === 'thought') {
     if (node.status === 'evicted') {
       classes.push('thought-evicted');
+    } else if (node.status === 'stopped' || node.wasStopped) {
+      classes.push('thought-dead', 'thought-stopped');
     } else {
       classes.push(node.status === 'dead' ? 'thought-dead' : 'thought-running');
     }
     if (node.isResonance) classes.push('thought-resonance');
     if (node.hasError) classes.push('thought-error');
   } else if (node.kind === 'tool') {
-    classes.push(node.status === 'running' ? 'tool-running' : 'tool-done');
+    classes.push(
+      node.status === 'running'
+        ? 'tool-running'
+        : node.status === 'stopped'
+          ? 'tool-stopped'
+          : 'tool-done'
+    );
   } else if (node.kind === 'tool_blocked') {
     classes.push('tool-blocked');
   } else if (node.kind === 'impulse') {
@@ -1484,7 +1558,8 @@ function buildNodeSvg(node) {
 
     // Top-right badge (Epoch / Energy / Spinner)
     if (node.kind === 'thought') {
-      const metaText = `E=${node.initialEnergy ?? node.energy ?? 0} · E${node.baseEpoch ?? node.epoch ?? 1}`;
+      const eBadge = state.isUnlimitedEnergy ? '∞' : (node.initialEnergy ?? node.energy ?? 0);
+      const metaText = `E=${eBadge} · E${node.baseEpoch ?? node.epoch ?? 1}`;
       const meta = svgEl('text', {
         x: node.w - 10,
         y: 19,
@@ -1523,28 +1598,43 @@ function buildNodeSvg(node) {
       if (node.status === 'evicted') {
         foot.setAttribute('fill', '#a78bfa');
         foot.textContent = `⊘ 僵尸淘汰 (滞后 ${node.evictedLag ?? 2}E)`;
+      } else if (node.status === 'stopped') {
+        foot.setAttribute('fill', '#fbbf24');
+        foot.textContent = '⏹ 排队已取消（手动掐断）';
+      } else if (node.wasStopped) {
+        foot.setAttribute('fill', '#fbbf24');
+        foot.textContent = `⏹ 已手动掐断 (${node.durationMs ?? 0}ms)`;
       } else if (node.hasError) {
         foot.setAttribute('fill', '#fb7185');
         foot.textContent = `⚠ 故障隔离 (${node.durationMs ?? 0}ms)`;
       } else if (node.status === 'dead') {
         foot.setAttribute('fill', '#94a3b8');
-        foot.textContent = `${node.durationMs ?? 0}ms · 已释放 (alloc:${node.allocatedEnergy ?? 0})`;
+        foot.textContent = state.isUnlimitedEnergy
+          ? `${node.durationMs ?? 0}ms · 已释放`
+          : `${node.durationMs ?? 0}ms · 已释放 (alloc:${node.allocatedEnergy ?? 0})`;
       } else {
         foot.setAttribute('fill', node.isResonance ? '#d8b4fe' : '#22d3ee');
         foot.textContent = node.isResonance ? '✦ 联想唤醒推理中…' : '● 活跃单轮推理中…';
       }
     } else if (node.kind === 'tool') {
-      foot.setAttribute('fill', node.status === 'running' ? '#fbbf24' : '#86efac');
-      foot.textContent =
-        node.status === 'running'
-          ? `⏳ ${node.effect} 执行中`
-          : `✓ ${node.effect} 已写入 ${node.boardEntryId ?? ''}`;
+      if (node.status === 'stopped') {
+        foot.setAttribute('fill', '#fbbf24');
+        foot.textContent = `⏹ ${node.effect} 已手动掐断`;
+      } else {
+        foot.setAttribute('fill', node.status === 'running' ? '#fbbf24' : '#86efac');
+        foot.textContent =
+          node.status === 'running'
+            ? `⏳ ${node.effect} 执行中`
+            : `✓ ${node.effect} 已写入 ${node.boardEntryId ?? ''}`;
+      }
     } else if (node.kind === 'tool_blocked') {
       foot.setAttribute('fill', '#fb7185');
       foot.textContent = `拦截降级 → ${node.reviewThoughtId ?? '复核'}`;
     } else if (node.kind === 'impulse') {
       foot.setAttribute('fill', '#fde68a');
-      foot.textContent = `乐观并发插话 (+E=${node.energy ?? 0})`;
+      foot.textContent = state.isUnlimitedEnergy
+        ? '乐观并发插话 (E=∞)'
+        : `乐观并发插话 (+E=${node.energy ?? 0})`;
     } else if (node.kind === 'resonance_anchor') {
       foot.setAttribute('fill', '#e9d5ff');
       foot.textContent = '跨分支证据集齐触发';
@@ -1721,13 +1811,22 @@ function renderInspector(nodeId) {
 
   let leftHtml = '';
   if (node.kind === 'thought') {
-    const energyFlow =
-      node.status === 'dead'
+    const statusLabel =
+      node.status === 'stopped'
+        ? '排队已取消（手动掐断）'
+        : node.wasStopped
+          ? `已手动掐断 (${node.durationMs ?? 0}ms)`
+          : node.status === 'dead'
+            ? `已销毁 (${node.durationMs ?? 0}ms)`
+            : '运行中';
+    const energyFlow = state.isUnlimitedEnergy
+      ? '∞ 无限能量模式（无思考扣费与预算上限）'
+      : node.status === 'dead'
         ? `E_in=${node.initialEnergy ?? 0} → C_think(${node.thinkCost ?? 10}) → E_rem=${node.remainingEnergy ?? 0} → alloc=${node.allocatedEnergy ?? 0}`
         : `当前能量 E=${node.energy ?? 0}（推理中）`;
     leftHtml = `
       <div class="inspector-kv">
-        <span>状态: <strong>${node.status === 'dead' ? `已销毁 (${node.durationMs ?? 0}ms)` : '运行中'}</strong></span>
+        <span>状态: <strong>${statusLabel}</strong></span>
         <span>baseEpoch: <strong>E${node.baseEpoch ?? 1}</strong></span>
         <span>parent: <strong>${escapeHtml(node.parentId ?? 'root')}</strong></span>
       </div>
@@ -1944,7 +2043,8 @@ function matchesTraceFilter(event, filterValue) {
     return (
       event.type === 'EPOCH_BUMP' ||
       event.type === 'IMPULSE_DEDUP' ||
-      event.type === 'RESONANCE_FIRE'
+      event.type === 'RESONANCE_FIRE' ||
+      event.type === 'ENGINE_STOPPED'
     );
   }
   if (filterValue === 'SURFACE') return event.type.startsWith('SURFACE_');
@@ -2007,14 +2107,26 @@ function startNewSession(promptText) {
   state.isActive = true;
   updateSendButtonAppearance();
 
+  const isUnlimited = state.mode === 'live' && state.liveBudget === 'unlimited';
   sendWs({
     type: 'start',
     prompt,
     mode: state.mode,
     scenario: state.scenario,
-    energy: state.mode === 'live' ? state.liveBudget : 100,
+    unlimitedEnergy: isUnlimited,
+    ...(isUnlimited
+      ? {}
+      : { energy: state.mode === 'live' && typeof state.liveBudget === 'number' ? state.liveBudget : 100 }),
     timeScale: state.timeScale,
   });
+}
+
+function stopCurrentSession() {
+  if (!state.hasStarted || !state.isActive) return;
+  if (sendWs({ type: 'stop', reason: 'studio_manual_stop' })) {
+    if (el.btnStop) el.btnStop.disabled = true;
+    showToast('⏹ 已发送手动掐断指令：即时终止在途推理与工具，黑板记忆已完整保留。', 2800);
+  }
 }
 
 function sendImpulse(text) {
@@ -2025,8 +2137,8 @@ function sendImpulse(text) {
     return;
   }
   const payload = { type: 'impulse', text: clean };
-  // In Live post-quiescence continuation, scale follow-up turn energy with selected budget tier.
-  if (state.mode === 'live' && !state.isActive && state.liveBudget > 100) {
+  // In finite-budget Live post-quiescence continuation, scale follow-up turn energy with selected budget tier.
+  if (state.mode === 'live' && !state.isActive && typeof state.liveBudget === 'number' && state.liveBudget > 100) {
     payload.energy = Math.min(state.liveBudget, 200);
   }
   sendWs(payload);
@@ -2079,11 +2191,18 @@ function bindUiEvents() {
     el.timescaleWrap.style.display = 'none';
     if (el.budgetWrap) el.budgetWrap.style.display = 'inline-flex';
     applyModePresets('live');
-    showToast(`已切换至 Live 模式（模型：${state.config.defaultModel} · 预算 ${state.liveBudget} · 沙箱工具 ws_*）`, 2800);
+    const budgetLabel = state.liveBudget === 'unlimited' ? '∞ 无限能量' : `预算 ${state.liveBudget}`;
+    showToast(`已切换至 Live 模式（模型：${state.config.defaultModel} · ${budgetLabel} · 随时可点 ⏹ 掐断）`, 2800);
   });
 
   el.budgetSelect?.addEventListener('change', () => {
-    const val = Number(el.budgetSelect.value);
+    const raw = el.budgetSelect.value;
+    if (raw === 'unlimited') {
+      state.liveBudget = 'unlimited';
+      showToast('Live 已设为 ∞ 无限能量模式（零心智负担直跑到底，运转中随时可点 ⏹ 掐断）', 2400);
+      return;
+    }
+    const val = Number(raw);
     state.liveBudget = Number.isFinite(val) && val >= 50 ? val : 100;
     showToast(`Live 单轮任务预算已设为 ${state.liveBudget}（约 ${Math.floor(state.liveBudget / 10)} 步串行接力）`, 2200);
   });
@@ -2125,6 +2244,8 @@ function bindUiEvents() {
     el.chatInput.value = '';
     el.chatInput.focus();
   });
+
+  el.btnStop?.addEventListener('click', stopCurrentSession);
 
   // Quick impulse capsules
   for (const btn of el.capsuleButtons) {

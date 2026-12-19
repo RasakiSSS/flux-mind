@@ -203,6 +203,15 @@ body {
   background: var(--emerald);
 }
 
+.engine-stopped {
+  color: #fda4af;
+  border-color: rgba(244, 63, 94, 0.45);
+  background: rgba(244, 63, 94, 0.12);
+}
+.engine-stopped .dot {
+  background: var(--red);
+}
+
 .control-group {
   display: inline-flex;
   background: var(--bg-void);
@@ -345,6 +354,10 @@ body {
 
 .energy-bar-fill.capped {
   background: linear-gradient(90deg, var(--red), #fb7185);
+}
+
+.energy-bar-fill.unlimited {
+  background: linear-gradient(90deg, var(--emerald), var(--cyan));
 }
 
 .resonance-hud {
@@ -697,7 +710,8 @@ body {
 }
 
 .btn-primary,
-.btn-secondary {
+.btn-secondary,
+.btn-stop {
   border-radius: var(--radius-sm);
   font-weight: 700;
   font-size: 12px;
@@ -733,6 +747,27 @@ body {
 .btn-secondary:hover {
   color: var(--text-primary);
   border-color: var(--border-strong);
+}
+
+.btn-stop {
+  background: rgba(244, 63, 94, 0.16);
+  color: #fda4af;
+  border-color: rgba(244, 63, 94, 0.55);
+  box-shadow: 0 0 12px rgba(244, 63, 94, 0.18);
+  white-space: nowrap;
+}
+.btn-stop:hover:not(:disabled) {
+  background: rgba(244, 63, 94, 0.28);
+  color: #fff1f2;
+  border-color: #fb7185;
+}
+.btn-stop:disabled {
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  border-color: var(--border-subtle);
+  box-shadow: none;
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 /* ==================== Center Column: SVG DAG ==================== */
@@ -926,6 +961,16 @@ body {
   stroke-dasharray: 3 3;
 }
 
+.dag-node.thought-stopped {
+  opacity: 0.76;
+}
+.dag-node.thought-stopped .node-rect {
+  fill: #211810;
+  stroke: var(--amber);
+  stroke-width: 1.5px;
+  stroke-dasharray: 4 3;
+}
+
 .dag-node.thought-resonance .node-rect {
   fill: #1f1436;
   stroke: var(--purple);
@@ -955,6 +1000,15 @@ body {
   fill: #2a0f18;
   stroke: var(--red);
   stroke-width: 2px;
+}
+.dag-node.tool-stopped {
+  opacity: 0.76;
+}
+.dag-node.tool-stopped .node-rect {
+  fill: #211810;
+  stroke: var(--amber);
+  stroke-width: 1.5px;
+  stroke-dasharray: 4 3;
 }
 
 .dag-node.impulse-node .node-rect {
@@ -1554,6 +1608,8 @@ body {
 .ev-SURFACE_PASS .trace-type { color: #34d399; }
 .ev-SURFACE_BLOCKED { border-left-color: var(--red); background: rgba(244, 63, 94, 0.08); }
 .ev-SURFACE_BLOCKED .trace-type { color: #fb7185; }
+.ev-ENGINE_STOPPED { border-left-color: var(--red); background: rgba(244, 63, 94, 0.12); }
+.ev-ENGINE_STOPPED .trace-type { color: #fda4af; }
 .ev-ENGINE_QUIESCENT { border-left-color: var(--cyan); }
 .ev-ENGINE_QUIESCENT .trace-type { color: var(--cyan); }
 

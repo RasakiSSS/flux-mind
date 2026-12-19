@@ -51,6 +51,7 @@ export interface ThoughtPacket {
   enqueuedEpoch: number;
   baseEpoch: number;
   energy: number;
+  unlimitedEnergy?: boolean;
   focusPrompt: string;
   contextTags: string[];
   pinnedEntryIds?: string[];
@@ -132,6 +133,7 @@ export type TraceEventType =
   | 'RESONANCE_FIRE'
   | 'SURFACE_PASS'
   | 'SURFACE_BLOCKED'
+  | 'ENGINE_STOPPED'
   | 'ENGINE_QUIESCENT';
 
 export interface TraceEvent {
@@ -224,6 +226,7 @@ export interface ResonanceRule {
 }
 
 export interface EngineEnergyLedger {
+  unlimitedEnergy: boolean;
   cThink: number;
   eMin: number;
   maxSessionEnergy: number;
@@ -252,6 +255,7 @@ export interface EngineSnapshot {
   epoch: number;
   rootIntentId: string | null;
   isQuiescent: boolean;
+  isStopped: boolean;
   activeThoughts: ThoughtPacket[];
   queuedThoughts: ThoughtPacket[];
   inFlightTools: InFlightToolInfo[];
@@ -278,11 +282,21 @@ export type WsClientMessage =
       mode?: 'mock' | 'live';
       scenario?: 's1' | 's2';
       energy?: number;
+      unlimitedEnergy?: boolean;
       timeScale?: number;
     }
   | { type: 'impulse'; text: string; energy?: number }
+  | { type: 'stop'; reason?: string }
   | { type: 'supersede_entry'; entryId: string; reason?: string }
   | { type: 'snapshot' };
+
+export interface StopEngineResult {
+  stopped: boolean;
+  epoch: number;
+  abortedThoughts: number;
+  droppedQueued: number;
+  cancelledTools: number;
+}
 
 export type WsServerMessage =
   | { type: 'trace'; event: TraceEvent }
