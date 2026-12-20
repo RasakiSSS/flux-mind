@@ -73,7 +73,18 @@ function loadDotEnv(filePath = path.resolve(process.cwd(), '.env')): void {
   }
 }
 
+export interface CreateEngineParams {
+  prompt: string;
+  mode: 'mock' | 'live';
+  scenario: 's1' | 's2';
+  timeScale: number;
+  unlimitedEnergy: boolean;
+  initialEnergy: number;
+}
+
 export interface FluxServerOptions {
+  engine?: FluxEngine;
+  createEngine?: (params: CreateEngineParams) => FluxEngine;
   port?: number;
   host?: string;
   publicDir?: string;
@@ -86,6 +97,7 @@ export interface FluxServerOptions {
 }
 
 export interface FluxServerHandle {
+  attachEngine: (engine: FluxEngine, meta?: { mode?: 'mock' | 'live' }) => () => void;
   start: () => Promise<number>;
   close: () => Promise<void>;
   getPort: () => number;
@@ -130,8 +142,6 @@ function createIdleSnapshot(): EngineSnapshot {
 }
 
 export function createFluxServer(options: FluxServerOptions = {}): FluxServerHandle {
-  loadDotEnv();
-
   const requestedPort = options.port ?? Number(process.env.PORT ?? 3210);
   const host = options.host ?? '127.0.0.1';
   const defaultPublicDir = path.resolve(
@@ -148,6 +158,8 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
   let boundPort = requestedPort;
   let sessionGeneration = 0;
   let currentEngine: FluxEngine | null = null;
+  let currentEngineOwned = false;
+  let detachCurrentListeners: (() => void) | null = null;
   let currentMode: 'mock' | 'live' | 'idle' = 'idle';
   let currentScenario: 's1' | 's2' = 's2';
   let currentTimeScale = 1;
@@ -337,6 +349,77 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
     return new MockScenarioProvider({ timeScale });
   };
 
+  const createDefaultEngine = ({
+    mode, scenario, timeScale, unlimitedEnergy,
+  }: CreateEngineParams): FluxEngine => {
+    const provider = createProvider(mode, scenario, timeScale);
+    const toolDedupTtlMs =
+      mode === 'live' ? 60_000 : Math.max(5000, Math.round(5000 * timeScale));
+    const scaledSurfaceDedupWindow = Math.max(8000, Math.round(8000 * timeScale));
+    const tools =
+      mode === 'live'
+        ? createWorkspaceTools({ rootDir: workspaceRoot })
+        : createDefaultTools({ timeScale });
+    const resonanceRules =
+      mode === 'mock' ? [createProdSlowQueryResonanceRule({ triggerEnergy: 30 })] : [];
+
+    return new FluxEngine({
+      provider,
+      tools,
+      maxSessionEnergy: options.maxSessionEnergy ?? 500,
+      unlimitedEnergy,
+      autoReplenishOnIdle: mode === 'live',
+      preserveSerialRelayEnergy: mode === 'live',
+      resonanceEnergyPool: options.resonanceEnergyPool ?? 120,
+      resonanceRules,
+      enableQuiescenceGuard: mode === 'live',
+      toolDedupTtlMs,
+      dedupWindowMs: scaledSurfaceDedupWindow,
+      traceFilePath,
+      quiet,
+    });
+  };
+
+  const releaseEngine = (): void => {
+    clearPendingSnapshot();
+    detachCurrentListeners?.();
+    detachCurrentListeners = null;
+    if (currentEngine && currentEngineOwned) currentEngine.dispose();
+    currentEngine = null;
+    currentEngineOwned = false;
+    currentMode = 'idle';
+  };
+
+  const bindEngine = (engine: FluxEngine, owned: boolean, mode: 'mock' | 'live'): void => {
+    sessionGeneration += 1;
+    const myGen = sessionGeneration;
+    releaseEngine();
+    currentEngine = engine;
+    currentEngineOwned = owned;
+    currentMode = mode;
+    lastSnapshotSentAt = 0;
+
+    const unsubTrace = engine.onTrace((event) => {
+      if (myGen !== sessionGeneration) return;
+      broadcast({ type: 'trace', event });
+      if (IMMEDIATE_SNAPSHOT_EVENTS.has(event.type)) {
+        scheduleSnapshotBroadcast(true);
+      } else if (THROTTLED_SNAPSHOT_EVENTS.has(event.type)) {
+        scheduleSnapshotBroadcast(false);
+      }
+    });
+    const unsubSurface = engine.onSurface((output) => {
+      if (myGen === sessionGeneration) broadcast({ type: 'surface', output });
+    });
+    detachCurrentListeners = () => {
+      unsubTrace();
+      unsubSurface();
+    };
+    if (wss.clients.size > 0) scheduleSnapshotBroadcast(true);
+  };
+
+  if (options.engine) bindEngine(options.engine, false, 'live');
+
   const handleClientMessage = (ws: WebSocket, rawData: string): void => {
     let msg: WsClientMessage;
     try {
@@ -371,74 +454,22 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
           ? msg.unlimitedEnergy
           : mode === 'live' && msg.energy === undefined;
 
-      let provider: LLMProvider;
-      try {
-        provider = createProvider(mode, scenario, timeScale);
-      } catch (err) {
-        sendTo(ws, {
-          type: 'error',
-          message: err instanceof Error ? err.message : String(err),
-        });
-        return;
-      }
-
-      clearPendingSnapshot();
-      sessionGeneration += 1;
-      const mySessionGen = sessionGeneration;
-      if (currentEngine) {
-        currentEngine.dispose();
-      }
-      lastSnapshotSentAt = 0;
-      currentMode = mode;
-      currentScenario = scenario;
-      currentTimeScale = timeScale;
-
-      const toolDedupTtlMs =
-        mode === 'live' ? 60_000 : Math.max(5000, Math.round(5000 * timeScale));
-      const scaledSurfaceDedupWindow = Math.max(8000, Math.round(8000 * timeScale));
-      const tools =
-        mode === 'live'
-          ? createWorkspaceTools({ rootDir: workspaceRoot })
-          : createDefaultTools({ timeScale });
-      const resonanceRules =
-        mode === 'mock' ? [createProdSlowQueryResonanceRule({ triggerEnergy: 30 })] : [];
-
-      currentEngine = new FluxEngine({
-        provider,
-        tools,
-        maxSessionEnergy: options.maxSessionEnergy ?? 500,
-        unlimitedEnergy,
-        autoReplenishOnIdle: mode === 'live',
-        preserveSerialRelayEnergy: mode === 'live',
-        resonanceEnergyPool: options.resonanceEnergyPool ?? 120,
-        resonanceRules,
-        enableQuiescenceGuard: mode === 'live',
-        toolDedupTtlMs,
-        dedupWindowMs: scaledSurfaceDedupWindow,
-        traceFilePath,
-        quiet,
-        onTrace(event) {
-          if (mySessionGen !== sessionGeneration) return;
-          broadcast({ type: 'trace', event });
-          if (IMMEDIATE_SNAPSHOT_EVENTS.has(event.type)) {
-            scheduleSnapshotBroadcast(true);
-          } else if (THROTTLED_SNAPSHOT_EVENTS.has(event.type)) {
-            scheduleSnapshotBroadcast(false);
-          }
-        },
-        onSurface(output) {
-          if (mySessionGen !== sessionGeneration) return;
-          broadcast({ type: 'surface', output });
-        },
-      });
-
       const initialEnergy =
         typeof msg.energy === 'number' && Number.isFinite(msg.energy) && msg.energy > 0
           ? msg.energy
           : 100;
 
-      currentEngine.startIntent(prompt, initialEnergy);
-      scheduleSnapshotBroadcast(true);
+      const params: CreateEngineParams = { prompt, mode, scenario, timeScale, unlimitedEnergy, initialEnergy };
+      try {
+        const engine = (options.createEngine ?? createDefaultEngine)(params);
+        currentScenario = scenario;
+        currentTimeScale = timeScale;
+        bindEngine(engine, true, mode);
+        if (!engine.getStatus().rootIntentId) engine.startIntent(prompt, initialEnergy);
+        scheduleSnapshotBroadcast(true);
+      } catch (err) {
+        sendTo(ws, { type: 'error', message: err instanceof Error ? err.message : String(err) });
+      }
       return;
     }
 
@@ -530,12 +561,19 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
         });
       });
     },
+    attachEngine(engine, meta) {
+      bindEngine(engine, false, meta?.mode ?? 'live');
+      const generation = sessionGeneration;
+      return () => {
+        if (currentEngine !== engine || generation !== sessionGeneration) return;
+        sessionGeneration += 1;
+        releaseEngine();
+        scheduleSnapshotBroadcast(true);
+      };
+    },
     close() {
-      clearPendingSnapshot();
       sessionGeneration += 1;
-      if (currentEngine) {
-        currentEngine.dispose();
-      }
+      releaseEngine();
       return new Promise<void>((resolve) => {
         for (const client of wss.clients) {
           client.terminate();
@@ -560,6 +598,7 @@ const isDirectRun =
     path.resolve(fileURLToPath(import.meta.url)).toLowerCase();
 
 if (isDirectRun) {
+  loadDotEnv();
   const port = Number(process.env.PORT ?? 3210);
   const server = createFluxServer({ port, host: '0.0.0.0' });
 

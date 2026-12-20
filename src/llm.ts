@@ -502,6 +502,8 @@ export function parseThoughtActions(
 }
 
 export interface OpenAICompatOptions {
+  instructions?: string;
+  includeWorkspaceGuide?: boolean;
   baseUrl?: string;
   apiKey?: string;
   model?: string;
@@ -539,6 +541,8 @@ class SessionDisposedError extends Error {
 
 export class OpenAICompatProvider implements LLMProvider {
   readonly name = 'OpenAICompatProvider';
+  private readonly instructions: string;
+  private readonly includeWorkspaceGuide?: boolean;
   private readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly model: string;
@@ -551,6 +555,8 @@ export class OpenAICompatProvider implements LLMProvider {
   private readonly eMin: number;
 
   constructor(options: OpenAICompatOptions = {}) {
+    this.instructions = options.instructions?.trim() ?? '';
+    this.includeWorkspaceGuide = options.includeWorkspaceGuide;
     this.baseUrl = (options.baseUrl ?? process.env.LLM_BASE_URL ?? 'https://api.openai.com/v1').trim();
     this.apiKey = (options.apiKey ?? process.env.LLM_API_KEY ?? '').trim();
     this.model = (options.model ?? process.env.LLM_MODEL ?? 'gpt-4o-mini').trim();
@@ -603,7 +609,7 @@ export class OpenAICompatProvider implements LLMProvider {
             .join('\n')
         : '(无可用工具)';
 
-    const hasWorkspaceTools = tools.some((t) => t.name.startsWith('ws_'));
+    const hasWorkspaceTools = this.includeWorkspaceGuide ?? tools.some((t) => t.name.startsWith('ws_'));
     const workspaceGuide = hasWorkspaceTools
       ? [
           '7. 工作区代码分析工具使用准则（ws_*）：',
@@ -640,6 +646,11 @@ export class OpenAICompatProvider implements LLMProvider {
       '   - 当你本轮同时 spawn 后续接力推进下一步时，surface 末尾禁止反问用户“要不要继续”，直接自然收尾让下一跳无缝承接；仅当全部完成（urgency="final"）或确实需要用户决策时再收口询问；',
       '   - 若你基于更完整的跨分支证据给出最终结论，可设置 urgency="final" 且 supersedesPrevious=true 突破短窗口去重；输出长总结时保持精炼结构化，避免单次 JSON 过长超时。',
       ...workspaceGuide,
+      ...(this.instructions ? [
+        '',
+        '上层 Agent 专属指令与领域规范（必须在遵守上述核心执行铁律的前提下严格执行）：',
+        this.instructions,
+      ] : []),
       '',
       '可用动作 schema（只能输出纯 JSON 数组，不要夹杂任何解释文字）：',
       '1) write_board: {"type":"write_board","entryType":"plan_anchor|fact|hypothesis|decision|conclusion|steering_summary","content":"...","tags":["..."],"salience":0.8,"supersedes":["可选被废止的条目id"]}',

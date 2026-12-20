@@ -1,6 +1,6 @@
 # flux-mind
 
-> 无主从、阅后即焚、认知层全双工可打断的意识流 Agent 运行时内核（TypeScript / Node.js，v1.3.0）
+> 无主从、阅后即焚、认知层全双工可打断的意识流 Agent 运行时内核（TypeScript / Node.js，v1.4.0）
 
 `flux-mind` 不基于传统 `while (tool_calls)` 主循环或父等子调用栈，而是将推理拆解为并发流转的短命念头（One-Shot Thought）、带时间半衰期的共享黑板（Blackboard）以及全双工 Epoch 乐观并发控制，并附带零打包依赖的实时可视化控制台 **Flux-Mind Studio**。
 
@@ -100,13 +100,41 @@ npm run server
   ```
   重启 `npm run server`，在 Studio 顶部切换至 `Live` 模式即可调用内置工作区沙箱工具（`ws_list_files` / `ws_search_text` / `ws_read_file` / `ws_write_report`）并行审计本项目源码；或运行 `npm run demo:live` 使用终端全双工交互。
 
+### 外部 Agent 框架接入（ESM）
+
+在框架项目中执行 `npm install ../flux-mind`（本地仓库先运行一次 `npm install`），或执行 `npm install github:RasakiSSS/flux-mind`。安装时由 `prepare` 构建 SDK 和 TypeScript 类型声明。
+
+```ts
+import { FluxEngine, OpenAICompatProvider, ToolRegistry } from 'flux-mind';
+import { createFluxServer } from 'flux-mind/devtools';
+
+const provider = new OpenAICompatProvider({ instructions: '回答时标明证据来源。' });
+const tools = new ToolRegistry();
+const engine = new FluxEngine({ provider, tools });
+const studio = createFluxServer({ port: 3210 });
+await studio.start();
+const detach = studio.attachEngine(engine);
+
+engine.startIntent('整理已有证据');
+await engine.waitForQuiescence(90_000);
+const state = engine.exportBlackboard();
+detach();
+
+const resumed = new FluxEngine({ provider, tools });
+resumed.importBlackboard(state);
+studio.attachEngine(resumed);
+resumed.injectUserInput('继续');
+```
+
+SDK 从进程环境变量或构造参数获取模型配置。黑板快照可用 JSON 保存，仅包含记忆和写入序号，不恢复运行中的任务。调用 `await studio.close()` 后，外部引擎仍由框架负责释放。若要让 Studio 的「开始」按钮创建自定义引擎，可传入 `createFluxServer({ createEngine: params => new FluxEngine({ provider, tools, unlimitedEnergy: params.unlimitedEnergy }) })`，这类引擎由 Studio 管理。
+
 ### 一键运行全套验证（零外网消耗）
 
 ```bash
 npm test
 ```
 
-串行执行 TypeScript 类型检查、`public/app.js` 语法检查以及全部 9 套确定性验证套件（共 65 项断言）：`demo:mock`、`demo:s2`、`test:s3`、`test:s4`、`test:s5`、`test:hotfix`、`test:v1.1`、`test:v1.2`、`test:v1.3`。
+串行执行 SDK 构建、TypeScript 类型检查、`public/app.js` 语法检查以及全部 10 套确定性验证套件（共 70 项断言）：`demo:mock`、`demo:s2`、`test:s3`、`test:s4`、`test:s5`、`test:hotfix`、`test:v1.1`、`test:v1.2`、`test:v1.3`、`test:v1.4`。
 
 ---
 
@@ -123,7 +151,7 @@ npm test
 - `workspace-tools.ts`：限定在工作区沙箱内的真实只读代码探索与受护栏保护的 `reports/*.md` 报告写入工具集。
 - `server.ts`：静态资源托管、`/api/config` 配置接口与节流合并推送的全双工 WebSocket 服务层。
 - `demo-mock.ts` / `demo-sprint2.ts` / `demo-live.ts`：Phase 1 基础剧本、Sprint 2 全特性剧本与终端全双工交互入口。
-- `test-sprint3.ts` / `test-sprint4.ts` / `test-sprint5.ts` / `test-hotfix.ts` / `test-v1.1.ts` / `test-v1.2.ts` / `test-v1.3.ts`：覆盖 Studio WS、本地仿真 OpenAI 容错、内核自愈、热修、记忆闭环/会话隔离、长任务原语以及无限能量模式与非破坏性手动掐断的零外网自动化测试套件。
+- `test-sprint3.ts` / `test-sprint4.ts` / `test-sprint5.ts` / `test-hotfix.ts` / `test-v1.1.ts` / `test-v1.2.ts` / `test-v1.3.ts` / `test-v1.4.ts`：覆盖 Studio WS、本地仿真 OpenAI 容错、内核自愈、热修、记忆闭环/会话隔离、长任务原语以及无限能量模式与非破坏性手动掐断、SDK 与 DevTools 接入的零外网自动化测试套件。
 
 ### `public/`
 - `index.html`：Flux-Mind Studio 三栏响应式控制台结构（全双工对话流 / SVG 实时意识流拓扑图 / 黑板与 Trace 面板）。

@@ -1,4 +1,4 @@
-import type { BlackboardEntry, BlackboardWriteInput } from './types.js';
+import type { BlackboardEntry, BlackboardSerializedState, BlackboardWriteInput } from './types.js';
 
 export interface BlackboardOptions {
   halfLifeMs?: number;
@@ -71,6 +71,52 @@ export class Blackboard {
     this.salienceFloor = clamp(options.salienceFloor ?? 0.05, 0.01, 0.5);
     this.maxPinnedImpulses = Math.max(1, options.maxPinnedImpulses ?? 5);
     this.maxPinnedSurfaceLogs = Math.max(0, options.maxPinnedSurfaceLogs ?? 2);
+  }
+
+  exportState(): BlackboardSerializedState {
+    return {
+      version: 1,
+      epoch: this.epoch,
+      seq: this.seq,
+      entries: this.getAllEntries(),
+      supersededIds: this.getSupersededIds(),
+    };
+  }
+
+  importState(state: BlackboardSerializedState): void {
+    if (!state || typeof state !== 'object' || !Array.isArray(state.entries) ||
+        state.version !== 1 || !Array.isArray(state.supersededIds)) {
+      throw new Error('Invalid blackboard state: expected version 1 with entries and supersededIds arrays.');
+    }
+    if (!Number.isInteger(state.epoch) || state.epoch < 1) {
+      throw new Error('Invalid blackboard epoch: expected a positive integer.');
+    }
+
+    // Stage the replacement before mutating the live board. Hydration emits no writes.
+    const restored = new Map<string, BlackboardEntry>();
+    let maxNumericBbId = 0;
+    for (const entry of state.entries) {
+      if (!entry || typeof entry.id !== 'string' || !entry.id.trim() || !Array.isArray(entry.tags)) {
+        throw new Error('Invalid blackboard entry: expected an ID and tags.');
+      }
+      if (restored.has(entry.id)) throw new Error('Duplicate blackboard entry ID: ' + entry.id);
+      restored.set(entry.id, cloneEntry(entry));
+      const match = /^bb_(\d+)$/.exec(entry.id);
+      if (match) maxNumericBbId = Math.max(maxNumericBbId, Number(match[1]));
+    }
+
+    this.entries.length = 0;
+    this.entryMap.clear();
+    this.supersededIds.clear();
+    for (const [id, entry] of restored) {
+      this.entries.push(entry);
+      this.entryMap.set(id, entry);
+    }
+    for (const id of state.supersededIds) {
+      if (this.entryMap.has(id)) this.supersededIds.add(id);
+    }
+    this.epoch = state.epoch;
+    this.seq = Math.max(Number.isFinite(state.seq) ? Math.floor(state.seq) : 0, maxNumericBbId);
   }
 
   getHalfLifeMs(): number {

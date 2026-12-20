@@ -7,6 +7,7 @@ import type {
   ActiveSiblingInfo,
   BlackboardEntry,
   BlackboardEntryType,
+  BlackboardSerializedState,
   DispatchToolAction,
   EngineEnergyLedger,
   EngineSnapshot,
@@ -375,7 +376,8 @@ export class FluxEngine {
   private readonly impulseDedupWindowMs: number;
   private readonly traceFilePath: string | null;
   private readonly quiet: boolean;
-  private readonly onTrace?: (event: TraceEvent) => void;
+  private readonly traceListeners = new Set<(event: TraceEvent) => void>();
+  private readonly surfaceListeners = new Set<(output: SurfaceOutput) => void>();
   private readonly onLogLine?: (formattedLine: string, event: TraceEvent) => void;
 
   private readonly startedAt = Date.now();
@@ -458,7 +460,8 @@ export class FluxEngine {
     this.resonanceEnergyPool = Math.max(0, options.resonanceEnergyPool ?? 120);
     this.traceFilePath = options.traceFilePath === undefined ? 'trace.jsonl' : options.traceFilePath;
     this.quiet = options.quiet === true;
-    this.onTrace = options.onTrace;
+    if (options.onTrace) this.onTrace(options.onTrace);
+    if (options.onSurface) this.onSurface(options.onSurface);
     this.onLogLine = options.onLogLine;
 
     this.blackboard = new Blackboard({
@@ -467,12 +470,12 @@ export class FluxEngine {
     });
     this.gate = new SurfaceGate({
       dedupWindowMs: options.dedupWindowMs ?? 8000,
-      onSurface: options.onSurface
-        ? (output) => {
-            if (this.disposed) return;
-            options.onSurface?.(output);
-          }
-        : undefined,
+      onSurface: (output) => {
+        if (this.disposed) return;
+        for (const listener of this.surfaceListeners) {
+          try { listener(output); } catch { /* Isolate subscribers. */ }
+        }
+      },
     });
     this.toolRunner = new ToolRunner(this.tools, {
       ttlMs: options.toolDedupTtlMs ?? 5000,
@@ -501,12 +504,45 @@ export class FluxEngine {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.traceListeners.clear();
+    this.surfaceListeners.clear();
     this.queue.length = 0;
     this.runAbortController.abort(new Error('FluxEngine disposed'));
     const waiters = this.quiescenceWaiters.splice(0, this.quiescenceWaiters.length);
     for (const resolve of waiters) {
       resolve();
     }
+  }
+
+  onTrace(listener: (event: TraceEvent) => void): () => void {
+    if (!this.disposed) this.traceListeners.add(listener);
+    return () => this.traceListeners.delete(listener);
+  }
+
+  onSurface(listener: (output: SurfaceOutput) => void): () => void {
+    if (!this.disposed) this.surfaceListeners.add(listener);
+    return () => this.surfaceListeners.delete(listener);
+  }
+
+  exportBlackboard(): BlackboardSerializedState {
+    return this.blackboard.exportState();
+  }
+
+  importBlackboard(state: BlackboardSerializedState): void {
+    if (this.disposed) throw new Error('Cannot import blackboard into disposed FluxEngine.');
+    this.blackboard.importState(state);
+    this.entryWriteSeq.clear();
+    let latestRoot: BlackboardEntry | undefined;
+    let activeRoot: BlackboardEntry | undefined;
+    for (const entry of this.blackboard.getAllEntries()) {
+      this.monotonicSeq += 1;
+      this.entryWriteSeq.set(entry.id, this.monotonicSeq);
+      if (entry.type === 'root_intent') {
+        latestRoot = entry;
+        if (!this.blackboard.isSuperseded(entry.id)) activeRoot = entry;
+      }
+    }
+    this.currentRootIntentId = (activeRoot ?? latestRoot)?.id ?? null;
   }
 
   isDisposed(): boolean {
@@ -2557,7 +2593,9 @@ export class FluxEngine {
       console.log(formatted);
     }
 
-    this.onTrace?.(event);
+    for (const listener of this.traceListeners) {
+      try { listener(event); } catch { /* Isolate subscribers. */ }
+    }
 
     if (this.traceFilePath) {
       fs.appendFileSync(this.traceFilePath, `${JSON.stringify(event)}\n`, 'utf8');

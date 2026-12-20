@@ -1,10 +1,11 @@
 {
   "name": "flux-mind",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Leaderless, one-shot, full-duplex interruptible consciousness-stream Agent runtime kernel",
-  "private": true,
   "type": "module",
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
     "demo:mock": "tsx src/demo-mock.ts",
     "demo:live": "tsx src/demo-live.ts",
@@ -16,8 +17,9 @@
     "test:v1.1": "tsx src/test-v1.1.ts",
     "test:v1.2": "tsx src/test-v1.2.ts",
     "test:v1.3": "tsx src/test-v1.3.ts",
-    "test": "tsc --noEmit && node --check public/app.js && npm run demo:mock && npm run demo:s2 && npm run test:s3 && npm run test:s4 && npm run test:s5 && npm run test:hotfix && npm run test:v1.1 && npm run test:v1.2 && npm run test:v1.3",
-    "server": "tsx src/server.ts"
+    "test": "npm run build && tsc --noEmit && node --check public/app.js && npm run demo:mock && npm run demo:s2 && npm run test:s3 && npm run test:s4 && npm run test:s5 && npm run test:hotfix && npm run test:v1.1 && npm run test:v1.2 && npm run test:v1.3 && npm run test:v1.4",
+    "server": "tsx src/server.ts",
+    "test:v1.4": "tsx src/test-v1.4.ts"
   },
   "dependencies": {
     "ws": "^8.18.0"
@@ -27,5 +29,26 @@
     "@types/ws": "^8.5.13",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
-  }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./devtools": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js"
+    },
+    "./workspace-tools": {
+      "types": "./dist/workspace-tools.d.ts",
+      "import": "./dist/workspace-tools.js"
+    }
+  },
+  "files": [
+    "dist",
+    "public",
+    "README.md"
+  ]
 }

@@ -24,6 +24,14 @@ export interface BlackboardEntry {
   timestamp: number;
 }
 
+export interface BlackboardSerializedState {
+  version: 1;
+  epoch: number;
+  seq: number;
+  entries: BlackboardEntry[];
+  supersededIds: string[];
+}
+
 export interface BlackboardWriteInput {
   id?: string;
   epoch?: number;
