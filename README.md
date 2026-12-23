@@ -136,3 +136,9 @@ await devtools.close(); // 关闭 DevTools 不会销毁外部挂载的 engine
 - `src/server.ts`：可独立运行或作为 `flux-mind/devtools` 挂载外部引擎的实时遥测 WebSocket 服务。
 - `src/demo-mock.ts` / `src/demo-live.ts` / `src/test-v2.ts`：全景慢放剧本、终端全双工入口与 `v2.0` 零外网自动化测试套件。
 - `public/`：零打包依赖的 Flux-Mind Studio 三栏控制台（全双工对话与急停 / 多步与快照 Fork SVG 拓扑图 / 黑板记忆手术与 Trace 面板）。
+
+---
+
+## 6. 许可协议 (License)
+
+本项目基于 **[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）发布。
