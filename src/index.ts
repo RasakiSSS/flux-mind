@@ -6,6 +6,8 @@ export { ToolRegistry, canonicalizeArgs, clampTimeScale } from './tools.js';
 export { OpenAICompatProvider, MockScenarioProvider } from './llm.js';
 export { createFluxServer, loadDotEnv } from './server.js';
 export type * from './types.js';
+export type { AssetKind, AssetRef, ContentPart, ToolExecutionResult, UserInputOptions } from './types.js';
+export type { ForkReason, ArchivedFiberInfo, PendingJoinInfo } from './types.js';
 export type * from './engine.js';
 export type * from './blackboard.js';
 export type * from './llm.js';

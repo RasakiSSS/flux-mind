@@ -27,13 +27,13 @@ check('Parent continued while probes ran', events('FIBER_STEP', 'T1')[0]?.data?.
   traces.findIndex(e => e.type === 'FIBER_STEP') < traces.findIndex(e => e.type === 'THOUGHT_DIE'));
 check('Single-flight log read', events('TOOL_DEDUP').some(e => e.data?.kind === 'dedup_inflight'));
 check('Both steering impulses', events('EPOCH_BUMP').length === 2);
-check('Coordinator slept and joined', events('FIBER_SLEEP', 'T1').length === 1 &&
-  events('FIBER_WAKE', 'T1')[0]?.data?.wakeReason === 'children_completed');
+check('Coordinator released and forked after join', events('THOUGHT_DIE', 'T1').length === 1 &&
+  events('FIBER_FORK').some(e => e.data?.forkedFromId === 'T1' && e.data?.forkReason === 'join_completed'));
 check('Stale write blocked and revised', events('TOOL_BLOCKED_STALE_WRITE', 'T3').length === 1 &&
   board.some(e => e.content.includes('已拦截写入')) && !board.some(e => e.content.includes('WRITE_APPLIED')));
 check('Evidence triggered resonance', events('RESONANCE_FIRE').length === 1);
-check('Scratchpads cleared', events('THOUGHT_DIE').length === 6 &&
+check('Scratchpads cleared', events('THOUGHT_DIE').length >= 6 &&
   events('THOUGHT_DIE').every(e => Number(e.data?.scratchpadClearedMessages) > 0));
-check('Tail delta and final delivery', Number(events('FIBER_STEP', 'T1')[1]?.data?.deltaEntriesInjected) > 0 &&
-  events('SURFACE_PASS', 'T1')[0]?.data?.urgency === 'final' && !events('THOUGHT_ERROR').length);
+check('Tail delta and final delivery', events('FIBER_FORK').some(e => e.data?.forkReason === 'join_completed' && Number(e.data?.inheritedMessages) > 0) &&
+  events('SURFACE_PASS').some(e => e.data?.urgency === 'final') && !events('THOUGHT_ERROR').length);
 engine.dispose();

@@ -1,6 +1,6 @@
 # flux-mind
 
-> 弹性生命周期（1~N 步自决生死 · 非阻塞父子同跑 · `sleep/wake` 挂起唤醒）、代谢黑板与认知层全双工可打断的 Agent 运行时微内核（TypeScript / Node.js，v2.0.0）
+> 弹性生命周期（1~N 步即完即释 · 非阻塞父子同跑 · 冻结快照按需 `fork`）、代谢黑板与认知层全双工可打断的 Agent 运行时微内核（TypeScript / Node.js，v2.0.0）
 
 `flux-mind` 是一套纯粹的领域无关 Agent 认知运行时微内核（不内置任何文件系统或业务工具，外部工具生态全权交由上层 Agent 框架按需注入），附带零打包依赖的可挂载可视化调试台 **Flux-Mind Studio DevTools**。
 
@@ -17,14 +17,20 @@
    - **N 步深推（攻坚工蜂）**：在私有 `messages[]` 草稿本中连续运行多步原生 `tool_calls`（全程 100% 保持历史前缀不变，满血命中 Prefix KV Cache）；一旦子目标闭环调用 `die`（或达到 `maxSteps` 寿限），**私有草稿当场清空 GC**，只把提纯后的高价值结论留在公共黑板。
 2. **非阻塞即时 `spawn`（父不释放，父子真并行）**
    - `spawn` 是 0ms 立即返回的异步系统调用：父 Fiber 派出子 Fiber 后**无需销毁释放**，可继续并行推进自身主线任务，与子 Fiber 在并发池中肩并肩同跑。
-3. **`sleep / wake` 零死锁挂起让槽**
-   - 父 Fiber 需要等待子分支或特定黑板线索时，调用 `sleep({ waitForFibers, wakeOnTags, timeoutMs })` **彻底让出并发推理槽进入零消耗休眠**（从根源消灭线程池父等子死锁）；条件满足或同伴调用 `wake` 时自动携私有记忆原地苏醒续跑，并具备孤儿休眠防死锁兜底唤醒。
+3. **零挂起态：即完即释 + 限量冻结快照池（LRU）+ 四大时机按需 `fork`**
+   - 内核**彻底摒弃 `sleep / wake` 阻塞挂起态**——Fiber 只有「正在跑」与「已释放」两种纯净状态，从根源消灭线程池父等子死锁、假活跃不静默、定时诈尸与后台监工堆积。
+   - 已释放的关键 Fiber 自动将冻结的 `messages[]` 前缀存入限量 LRU 快照池（`releasedPool`，一次性探针可通过 `die({ keepSnapshot: false })` 直接丢弃），零槽位占用、零定时器开销，并在四大时机按需 **`fork`（`FIBER_FORK`）**：
+     - **汇聚续接（`join_completed`）**：父 Fiber 派生子分支后调用 `die({ joinFibers })` 当场释放让槽；待子分支全部完结后，内核自动克隆父快照前缀并追加子分支结果生成汇总 Fiber。
+     - **多轮对话续接（`user_continuation`）**：需要人类确认/反馈时直接 `surface + die` 进入真正的 `ENGINE_QUIESCENT`；下一轮用户输入到来时自动 `fork` 上一主干快照（100% 命中 Prefix KV Cache，单主线零重复总结）。
+     - **共享前缀并发分叉（`explicit_fork`）**：任意运行中 Fiber 可调用 `fork({ fromFiberId, focusPrompt })` 从已释放快照分叉出多条并行分支，共享前缀缓存且草稿彼此隔离。
+     - **步数上限自动接力与超长换血（`step_limit_relay` & Compaction）**：触及单纤程 `maxSteps` 未完结时自动派生接力 Fiber 防长任务断头；累计上下文超过水位线（`maxForkContextChars`）时自动切换为黑板轻装换血防上下文腐烂。
 4. **保 KV Cache 的「黑板增量尾注」与步间 `Epoch` 写护栏**
    - **潜意识代谢黑板（`Blackboard`）**：支持指数时间半衰期衰减、免衰减长程蓝图 `plan_anchor`、`supersedes` 显式废止、`surface_log` / `system_error` 自动留痕与 `exportState / importState` 快照持久化。
    - **增量尾注（Tail Delta）**：活着的 Fiber 推进下一步前，内核通过单调 `writeSeq` 游标仅将兄弟分支新写入的黑板条目与用户新插话追加在消息末尾，绝不篡改历史前缀。
    - **全双工热转向与过时写拦截**：用户随时插话触发 `epoch++` 而不打断在途推理；若步间检测到 `observedEpoch < currentEpoch`，任何 `effect: "write"` 外部副作用工具均被内核硬拦截（`TOOL_BLOCKED_STALE_WRITE`）并热注入最新指令，让 Fiber 无需重开即可带着已有草稿丝滑拐弯。
-5. **双轨能量控制与非破坏性手动掐断（`engine.stop()`）**
-   - Live 默认开启 `unlimitedEnergy` 无限能量模式（亦可选有限预算防分叉炸弹）；`engine.stop()`（或 Studio `⏹ 掐断`）基于 `runGeneration` 世代锁毫秒级中止在途推理、在途工具与休眠节点，同时 100% 保留黑板记忆与已交付对话，随时可发话原地续跑。
+5. **双轨能量控制、非破坏性手动掐断（`engine.stop()`）与零依赖多模态协议透传**
+   - Live 默认开启 `unlimitedEnergy` 无限能量模式（亦可选有限预算防分叉炸弹）；`engine.stop()`（或 Studio `⏹ 掐断`）基于 `runGeneration` 世代锁毫秒级中止在途推理、在途工具与待汇聚触发器，同时 100% 保留黑板记忆、归档快照与已交付对话，随时可发话原地续跑。
+   - **零依赖多模态协议槽（`ContentPart[]` + `AssetRef`）**：微内核不内置任何编解码库，支持将图像/音频片段或 `asset://id` 句柄（配合 `OpenAICompatProvider.resolveAsset`）直通注入 Fiber 私有草稿箱，而公共 `Blackboard` 强制剥离原始 Base64 仅保留轻量 `AssetRef` 指针；配合 `die({ keepSnapshot: false })` 可在一次性视觉探针结束后当场 100% 回收视觉 Token。
 
 ---
 
@@ -33,16 +39,17 @@
 ```mermaid
 flowchart TD
     User["User Prompt / Mid-flight Impulse / stop()"] -->|"epoch++ / IMPULSE_DEDUP"| BB["Metabolic Blackboard: plan_anchor · half-life · writeSeq"]
-    User -->|"enqueue root / steering Fiber"| Sched
+    User -->|"root / idle user_continuation fork / steering"| Sched
 
-    BB -->|"onWrite -> wakeOnTags / Resonance"| Sched
-    Sched["FluxEngine Fiber Scheduler: Concurrency Slots · THOUGHT_DEDUP"] -->|"run step k (append tail delta)"| Fiber["Elastic Fiber (1..N steps, native tool_calls, private scratchpad)"]
+    BB -->|"onWrite -> Resonance"| Sched
+    Sched["FluxEngine Fiber Scheduler: Concurrency Slots · Pending Joins"] -->|"run step k (append tail delta)"| Fiber["Elastic Fiber (1..N steps, native tool_calls, private scratchpad)"]
 
     Fiber -->|"write_board"| BB
     Fiber -->|"spawn (0ms non-blocking)"| Sched
-    Fiber -->|"sleep (yield slot) / wake"| Sleep["Sleeping Pool (0 slot / 0 token)"]
-    Sleep -->|"children done / tag match / wake()"| Sched
-    Fiber -->|"die (wipe private scratchpad GC)"| GC["Scratchpad GC"]
+    Fiber -->|"fork(fromFiberId)"| Archive["Bounded Snapshot Archive (LRU · 0 slot)"]
+    Fiber -->|"die (joinFibers / keepSnapshot)"| Archive
+    Archive -->|"FIBER_FORK (100% Prefix KV Cache / Compaction)"| Sched
+    Archive -->|"LRU Evict / keepSnapshot:false"| GC["Scratchpad GC"]
     Fiber -->|"external tool (read / write)"| Tool["ToolRunner: Single-Flight · Epoch Stale-Write Guard"]
     Fiber -->|"surface"| Gate["SurfaceGate: stale_epoch block · window dedup"]
 
@@ -62,8 +69,8 @@ npm run server
 ```
 
 打开 `http://localhost:3210/`：
-- **Mock 全景慢放（零 API Key）**：直接点击启动，实时观测主控 Fiber 派生并行子探针后进入 `💤 休眠挂起`、子探针多步单飞查证、中途点击胶囊触发 `Epoch++` 步间写操作拦截与热转向、以及子探针完结后自动 `🔔 唤醒` 主控汇总并执行私有草稿 GC。
-- **Live 纯血意识流 Chatbox**：复制 `.env.example` 为 `.env` 配置任意支持 `tool_calls` 的 OpenAI 兼容接口（`LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`），重启 `npm run server` 切换至 `Live`（默认 `∞ 无限能量`，运转中随时可插话或点 `⏹ 掐断`），或运行 `npm run demo:live` 体验终端全双工交互。
+- **Mock 全景慢放（零 API Key）**：直接点击启动，实时观测主控 Fiber 派生并行子探针并采集指标后**即刻释放让槽（`📦 快照可Fork`）**、子探针多步单飞查证、中途点击胶囊触发 `Epoch++` 步间写操作拦截与热转向、以及子探针全部完结后内核自动 **`🧬 汇聚 Fork`** 克隆主控冻结前缀收拢交付。
+- **Live 纯血意识流 Chatbox**：复制 `.env.example` 为 `.env` 配置任意支持 `tool_calls` 的 OpenAI 兼容接口（`LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`），重启 `npm run server` 切换至 `Live`（默认 `∞ 无限能量`，内置零依赖 GFM Markdown 渲染，支持 `Ctrl+V` 粘贴/拖拽图片多模态对话，运转中随时可插话或点 `⏹ 掐断`），或运行 `npm run demo:live` 体验终端全双工交互。
 
 ### 一键构建与全套确定性验证（零外网消耗）
 
@@ -71,7 +78,7 @@ npm run server
 npm test
 ```
 
-串行执行 ESM SDK 编译（`dist/`）、TypeScript 类型检查、`public/app.js` 语法检查、`demo:mock` 全景剧本（10/10）与 `test:v2` 核心验证集（16/16），共 **26/26 项检查**。
+串行执行 ESM SDK 编译（`dist/`）、TypeScript 类型检查、`public/app.js` 语法检查、`demo:mock` 全景剧本（10/10）与 `test:v2` 核心验证集（49/49），共 **59/59 项检查**。
 
 ---
 
@@ -122,10 +129,10 @@ await devtools.close(); // 关闭 DevTools 不会销毁外部挂载的 engine
 
 - `src/index.ts`：微内核公共 SDK 导出入口（`flux-mind`）。
 - `src/types.ts`：弹性 Fiber、原生 `ChatMessage` / `LLMToolCall`、黑板快照、Trace 事件与 WS 协议类型契约。
-- `src/engine.ts`：`FluxEngine` 弹性生命周期调度器（6 大内核系统调用、非阻塞并行 `spawn`、`sleep/wake`、增量尾注、`ToolRunner` 单飞与步间 `Epoch` 写护栏）。
+- `src/engine.ts`：`FluxEngine` 弹性生命周期调度器（5 大内核系统调用、非阻塞并行 `spawn`、限量冻结快照池与四大时机 `fork`、增量尾注、`ToolRunner` 单飞与步间 `Epoch` 写护栏）。
 - `src/blackboard.ts`：带 `writeSeq` 增量游标、半衰期衰减、`plan_anchor` 永驻与快照导入导出的代谢黑板。
 - `src/gate.ts` / `src/resonance.ts` / `src/tools.ts`：`SurfaceGate` 表层意识闸门、`ResonanceEngine` 联想唤醒引擎与抽象 `ToolRegistry`。
 - `src/llm.ts`：领域无关的原生 `tool_calls` `OpenAICompatProvider`（含脏参数 JSON 修复与自定义 `instructions` 插槽）及 `v2.0` 全景 Mock 模拟器。
 - `src/server.ts`：可独立运行或作为 `flux-mind/devtools` 挂载外部引擎的实时遥测 WebSocket 服务。
 - `src/demo-mock.ts` / `src/demo-live.ts` / `src/test-v2.ts`：全景慢放剧本、终端全双工入口与 `v2.0` 零外网自动化测试套件。
-- `public/`：零打包依赖的 Flux-Mind Studio 三栏控制台（全双工对话与急停 / 多步与休眠唤醒 SVG 拓扑图 / 黑板记忆手术与 Trace 面板）。
+- `public/`：零打包依赖的 Flux-Mind Studio 三栏控制台（全双工对话与急停 / 多步与快照 Fork SVG 拓扑图 / 黑板记忆手术与 Trace 面板）。

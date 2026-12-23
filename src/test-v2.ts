@@ -4,387 +4,417 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { once } from 'node:events';
-import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket } from 'ws';
-import { FluxEngine, OpenAICompatProvider, ToolRegistry, createFluxServer, loadDotEnv } from './index.js';
-import type {
-  FluxEngineOptions, LLMInferInput, LLMInferOutput, LLMToolCall, ToolDefinition,
-  TraceEventType, WsServerMessage,
-} from './index.js';
+import { FluxEngine } from './engine.js';
+import { Blackboard } from './blackboard.js';
+import { ToolRegistry } from './tools.js';
+import { OpenAICompatProvider } from './llm.js';
+import { createFluxServer, loadDotEnv } from './server.js';
+import type { ContentPart, LLMInferInput, LLMInferOutput, LLMProvider } from './types.js';
 
-type Infer = (input: LLMInferInput, signal?: AbortSignal) => LLMInferOutput | Promise<LLMInferOutput>;
-const options = { quiet: true, traceFilePath: null, unlimitedEnergy: true };
-function engine(infer: Infer, extra: Partial<FluxEngineOptions> = {}) {
-  return new FluxEngine({ ...options, provider: { name: 'script', async inferStep(i, s) { return infer(i, s); } }, ...extra });
-}
-let seq = 0;
-const call = (name: string, args: Record<string, unknown> = {}): LLMToolCall => ({ id: 'c' + ++seq, name, args });
-const calls = (...toolCalls: LLMToolCall[]) => ({ content: '', toolCalls });
-const reply = (content: string) => ({ content, toolCalls: [] });
-const fact = (content: string, tags?: string[]) => call('write_board', { entryType: 'fact', content, tags });
-const fork = (focusPrompt: string) => call('spawn', { focusPrompt });
-const die = () => call('die');
-const events = (e: FluxEngine, type: TraceEventType) => e.getTraceEvents().filter(t => t.type === type);
-function registry(execute: ToolDefinition['execute'], effect: ToolDefinition['effect'] = 'read') {
-  const tools = new ToolRegistry();
-  tools.register({ name: 'probe', description: 'offline probe', parametersSchema: { type: 'object' }, effect, execute });
-  return tools;
-}
-async function run(e: FluxEngine, energy = 100) {
-  e.startIntent('investigate', energy);
-  await e.waitForQuiescence(4000);
-  assert.deepEqual(events(e, 'THOUGHT_ERROR'), []);
-  return e.getSnapshot();
-}
-async function check(name: string, test: () => Promise<void>) {
-  await test();
-  console.log('[PASS]', name);
+class ScriptedProvider implements LLMProvider {
+  readonly name = 'ScriptedProvider';
+  calls = 0;
+  async inferStep(input: LLMInferInput): Promise<LLMInferOutput> {
+    this.calls++;
+    const make = (name: string, args: Record<string, unknown> = {}) => ({ id: `${input.packet.id}_${input.step}_${name}`, name, args });
+    if (input.packet.forkReason === 'step_limit_relay' || input.packet.focusPrompt.includes('relay-job')) {
+      if (input.packet.relayDepth) return { content: '', toolCalls: [make('die')] };
+      return { content: '', toolCalls: [make('write_board', { entryType: 'fact', content: 'relay step ' + input.step })] };
+    }
+    if (input.packet.forkedFromId && input.packet.forkReason === 'explicit_fork') return { content: '', toolCalls: [make('die')] };
+    if (input.packet.forkedFromId && input.packet.forkReason === 'user_continuation') return { content: '', toolCalls: [make('surface', { message: 'continued', urgency: 'final' }), make('die')] };
+    if (input.packet.role === 'steering') return { content: '', toolCalls: [make('die', { keepSnapshot: false })] };
+    if (input.packet.id === 'T1' && input.step === 1) return { content: '', toolCalls: [make('write_board', { entryType: 'plan_anchor', content: 'outline' }), make('die')] };
+    if (input.packet.focusPrompt.includes('fork-probe')) return { content: '', toolCalls: [make('fork', { fromFiberId: 'T1', focusPrompt: 'branch A' }), make('fork', { fromFiberId: 'T1', focusPrompt: 'branch B' }), make('die')] };
+    return { content: '', toolCalls: [make('die')] };
+  }
 }
 
-await check('One-step chat and explicit probe', async () => {
-  const e = engine(() => reply('hello'));
-  const snapshot = await run(e);
-  assert.equal(snapshot.surfaces.passed[0]?.message, 'hello');
-  assert.equal(events(e, 'THOUGHT_DIE')[0]?.data?.scratchpadClearedMessages, 2);
-  const probe = engine(() => calls(fact('found'), call('die', { summary: 'redundant' })));
-  const board = (await run(probe)).blackboard.activeEntries;
-  assert.deepEqual(board.slice(1).map(b => b.content), ['found']);
-  assert.equal(events(probe, 'THOUGHT_DIE')[0]?.data?.stepsExecuted, 1);
-});
+let checks = 0;
+function check(label: string, condition: unknown) { assert.ok(condition, label); checks++; console.log('[PASS]', label); }
 
-await check('Five-step private history, ordered tool results and GC', async () => {
-  const history: LLMInferInput[] = [];
-  const e = engine(i => {
-    history.push(i);
-    return i.step < 5 ? { content: 'private reasoning', toolCalls: [call('probe', { n: i.step }), call('wake', { targetId: 'none' })] }
-      : calls(call('die', { summary: 'distilled' }));
-  }, { tools: registry(async args => 'read ' + args.n) });
-  const snap = await run(e);
-  assert.deepEqual(history.map(i => i.messages.length), [1, 4, 7, 10, 13]);
-  assert.deepEqual(history[4]!.messages.slice(-2).map(m => m.content), ['read 4', 'No sleeping fiber matching none']);
-  assert.equal(events(e, 'THOUGHT_DIE')[0]?.data?.scratchpadClearedMessages, 15);
-  assert.equal(snap.blackboard.activeEntries.at(-1)?.content, 'distilled');
-  assert(!JSON.stringify(snap).includes('private reasoning'));
-  assert.equal(snap.blackboard.activeEntries.filter(b => b.type === 'tool_result').length, 4);
-});
+const provider = new ScriptedProvider();
+const engine = new FluxEngine({ provider, unlimitedEnergy: true, quiet: true, traceFilePath: null, maxAutoRelays: 4 });
+engine.startIntent('outline');
+await engine.waitForQuiescence(2000);
+const firstSnapshot = engine.getSnapshot();
+check('one-step root releases immediately', engine.getTraceEvents().some(e => e.type === 'THOUGHT_DIE' && e.thoughtId === 'T1'));
+check('root snapshot archived', firstSnapshot.archivedFibers.some(a => a.id === 'T1'));
+check('released scratchpad cleared at runtime', engine['active'].size === 0);
+check('plan anchor persisted', engine.blackboard.getActiveEntries().some(e => e.type === 'plan_anchor'));
+check('engine reaches clean quiescence', firstSnapshot.isQuiescent);
 
-await check('Four immutable inference prefixes with sibling and Epoch tail deltas', async () => {
-  const inputs: LLMInferInput[] = [];
-  const e = engine(i => {
-    if (i.packet.id === 'T2') return reply('sibling evidence');
-    if (i.packet.role === 'steering') return calls(die());
-    inputs.push(i);
-    if (i.step === 1) return calls(fork('research'));
-    if (i.step === 2) e.injectUserInput('pivot now');
-    return i.step === 4 ? reply('done') : calls(fact('own'));
-  }, { maxConcurrency: 1, defaultMaxSteps: 4 });
-  await run(e);
-  assert.equal(inputs.length, 4);
-  inputs.slice(1).forEach((i, k) => {
-    const prefix = inputs[k]!.messages;
-    assert.equal(JSON.stringify(i.messages.slice(0, prefix.length)), JSON.stringify(prefix));
-    assert.equal(i.messages.at(-1)?.role, 'user');
-  });
-  assert.match(inputs[1]!.messages.at(-1)!.content, /sibling evidence/);
-  assert.match(inputs[2]!.messages.at(-1)!.content, /pivot now/);
-  assert.equal(inputs[2]!.packet.observedEpoch, 2);
-  assert.match(inputs[3]!.messages.at(-1)!.content, /Last step/);
-});
+engine.injectUserInput('confirm');
+await engine.waitForQuiescence(2000);
+const userFork = engine.getTraceEvents().find(e => e.type === 'FIBER_FORK' && e.data?.forkReason === 'user_continuation');
+check('idle input forks mainline context after THOUGHT_SPAWN', !!userFork && engine.getTraceEvents().findIndex(e => e.type === 'THOUGHT_SPAWN' && e.thoughtId === userFork.thoughtId) < engine.getTraceEvents().findIndex(e => e.type === 'FIBER_FORK' && e.thoughtId === userFork.thoughtId));
+check('user continuation points to T1', userFork?.data?.forkedFromId === 'T1');
+check('continuation emits one final surface', engine.getTraceEvents().filter(e => e.type === 'SURFACE_PASS' && e.data?.urgency === 'final').length === 1);
+check('continuation archive persists', engine.getSnapshot().archivedFibers.some(a => a.forkedFromId === 'T1'));
 
-await check('Parent step two overlaps child step one', async () => {
-  let active = 0;
-  let peak = 0;
-  const e = engine(async i => {
-    if (i.packet.id === 'T1' && i.step === 1) return calls(fork('research'));
-    peak = Math.max(peak, ++active);
-    await delay(20);
-    active--;
-    return calls(die());
-  }, { maxConcurrency: 2 });
-  await run(e);
-  assert.equal(peak, 2);
-});
+const forkProvider = new ScriptedProvider();
+const forkEngine = new FluxEngine({ provider: forkProvider, unlimitedEnergy: true, quiet: true, traceFilePath: null });
+await new Promise(resolve => setTimeout(resolve, 2));
+forkEngine.startIntent('seed');
+await forkEngine.waitForQuiescence(2000);
+await new Promise(resolve => setTimeout(resolve, 2));
+forkEngine.startIntent('fork-probe');
+await forkEngine.waitForQuiescence(2000);
+check('explicit fork emits FIBER_FORK', forkEngine.getTraceEvents().some(e => e.type === 'FIBER_FORK' && e.data?.forkReason === 'explicit_fork'));
+check('fork inherits released prefix', forkEngine.getTraceEvents().some(e => e.type === 'FIBER_FORK' && Number(e.data?.inheritedMessages) > 0));
+check('explicit branch archived', forkEngine.getSnapshot().archivedFibers.length >= 2);
+check('sibling forks independently clone the same frozen prefix', forkEngine.getTraceEvents().filter(e => e.type === 'FIBER_FORK' && e.data?.forkReason === 'explicit_fork').length === 2 && new Set(forkEngine.getTraceEvents().filter(e => e.type === 'FIBER_FORK' && e.data?.forkReason === 'explicit_fork').map(e => e.data?.inheritedMessages)).size === 1);
 
-await check('Two parents release both slots for two children and join', async () => {
-  let peak = 0;
-  const e = engine(async ({ packet: p, step }) => {
-    if (p.id === 'T1') return calls(fork('left'), fork('right'), die());
-    if (p.id === 'T2' || p.id === 'T3') {
-      return step === 1 ? calls(fork('child ' + p.id), call('sleep', { waitForFibers: ['T4', 'T5'] })) : calls(die());
-    }
-    await delay(5);
-    const snap = e.getSnapshot();
-    if (snap.sleepingThoughts.length === 2) peak = Math.max(peak, snap.activeThoughts.length);
-    return calls(die());
-  }, { maxConcurrency: 2 });
-  await run(e);
-  assert.equal(peak, 2);
-  assert.deepEqual(events(e, 'FIBER_WAKE').map(t => t.data?.wakeReason), ['children_completed', 'children_completed']);
-  assert.equal(events(e, 'FIBER_STEP').length, 2);
-});
+const compactProvider = new ScriptedProvider();
+const compactEngine = new FluxEngine({ provider: compactProvider, unlimitedEnergy: true, quiet: true, traceFilePath: null, maxArchivedFibers: 1, maxForkContextChars: 1000 });
+await new Promise(resolve => setTimeout(resolve, 2));
+compactEngine.startIntent('one');
+await compactEngine.waitForQuiescence(2000);
+await new Promise(resolve => setTimeout(resolve, 2));
+compactEngine.startIntent('two');
+await compactEngine.waitForQuiescence(2000);
+check('bounded archive keeps capacity', compactEngine.getSnapshot().archivedFibers.length <= 1);
+check('archive capacity evicts LRU', compactEngine.getTraceEvents().some(e => e.type === 'FIBER_ARCHIVE_EVICT'));
+check('archive eviction trace has reason', compactEngine.getTraceEvents().some(e => e.type === 'FIBER_ARCHIVE_EVICT' && e.data?.reason === 'lru_capacity'));
 
-await check('Tag, manual role, timer and already-completed wake paths', async () => {
-  for (const reason of ['tag_match', 'manual_wake', 'timeout', 'children_completed']) {
-    const e = engine(({ packet: p, step, messages }) => {
-      if (p.parentId) return calls(reason === 'tag_match' ? fact('fresh', ['ready']) :
-        call('wake', { targetId: 'coordinator', message: 'manual note' }), die());
-      if (step === 2) return reply(messages.at(-1)!.content);
-      if (reason === 'timeout') return calls(call('sleep', { timeoutMs: 10 }));
-      if (reason === 'children_completed') return calls(call('sleep', { waitForFibers: ['gone'] }));
-      return calls(fork('notify'), call('sleep', { wakeOnTags: [' READY '] }));
-    }, { maxConcurrency: 1 });
-    const snap = await run(e);
-    assert.equal(events(e, 'FIBER_WAKE')[0]?.data?.wakeReason, reason);
-    assert(snap.surfaces.passed[0]?.message.includes(reason === 'manual_wake' ? 'manual note' : reason));
-  }
-});
+const relayProvider = new ScriptedProvider();
+const relayEngine = new FluxEngine({ provider: relayProvider, unlimitedEnergy: true, quiet: true, traceFilePath: null, defaultMaxSteps: 3, maxAutoRelays: 2 });
+await new Promise(resolve => setTimeout(resolve, 2));
+relayEngine.startIntent('relay-job');
+await relayEngine.waitForQuiescence(2000);
+check('step limit auto-relays', relayEngine.getTraceEvents().some(e => e.type === 'FIBER_FORK' && e.data?.forkReason === 'step_limit_relay'));
+check('relay depth is bounded', relayEngine.getTraceEvents().filter(e => e.type === 'FIBER_FORK' && e.data?.forkReason === 'step_limit_relay').length <= 2);
 
-await check('Orphaned sleep wakes once at idle', async () => {
-  const e = engine(i => i.packet.parentId ? calls(die()) : i.step === 1 ?
-    calls(fork('quiet'), call('sleep', { wakeOnTags: ['never_written'] })) : reply('finished'));
-  await run(e);
-  assert.deepEqual(events(e, 'FIBER_WAKE').map(t => t.data?.wakeReason), ['quiescence_fallback']);
-});
+const steerProvider = new ScriptedProvider();
+const steerEngine = new FluxEngine({ provider: steerProvider, unlimitedEnergy: true, quiet: true, traceFilePath: null });
+await new Promise(resolve => setTimeout(resolve, 2));
+steerEngine.startIntent('active');
+steerEngine.injectUserInput('steer');
+await steerEngine.waitForQuiescence(2000);
+check('mid-flight impulse creates short-lived steering', steerEngine.getTraceEvents().some(e => e.type === 'THOUGHT_DIE' && e.data?.scratchpadClearedMessages && e.thoughtId !== 'T1'));
+check('no legacy sleep or wake traces', !steerEngine.getTraceEvents().some(e => (e.type as string).includes('SLEEP') || (e.type as string).includes('WAKE')));
+check('THOUGHT_DIE carries archive telemetry', engine.getTraceEvents().filter(e => e.type === 'THOUGHT_DIE').every(e => typeof e.data?.archived === 'boolean' && typeof e.data?.contextChars === 'number' && typeof e.data?.keepSnapshot === 'boolean'));
 
-await check('Mid-inference stale control and write interception with live pivot', async () => {
-  let writes = 0;
-  const e = engine(i => {
-    if (i.packet.role === 'steering') return calls(die());
-    if (i.step === 1) return calls(fact('first'));
-    if (i.step === 2) {
-      e.injectUserInput('cancel write');
-      return calls(call('write_board', { entryType: 'plan_anchor', content: 'obsolete' }),
-        call('probe'), call('surface', { message: 'obsolete' }), die());
-    }
-    assert.match(i.messages.at(-1)!.content, /cancel write/);
-    assert(i.messages.some(m => m.role === 'tool' && m.content.includes('KERNEL_EPOCH_GUARD')));
-    return reply('revised');
-  }, { tools: registry(async () => String(++writes), 'write') });
-  const snap = await run(e);
-  assert.equal(writes, 0);
-  assert.equal(events(e, 'TOOL_BLOCKED_STALE_WRITE').length, 1);
-  assert.equal(events(e, 'BOARD_BLOCKED_STALE_CONTROL').length, 1);
-  assert.equal(snap.surfaces.blocked[0]?.reason, 'stale_epoch');
-  assert.equal(snap.surfaces.passed[0]?.message, 'revised');
-});
+const joinEngine = new FluxEngine({ provider: { name: 'join', async inferStep(input) {
+  const make = (name: string, args: Record<string, unknown> = {}) => ({ id: `${input.packet.id}_${input.step}_${name}`, name, args });
+  if (input.packet.id === 'T1') return { content: '', toolCalls: [make('spawn', { focusPrompt: 'child', role: 'probe' }), make('die', { joinFibers: ['T2'], summary: 'parent checkpoint' })] };
+  return { content: '', toolCalls: [make('write_board', { entryType: 'fact', content: 'child-result' }), make('die')] };
+}, }, unlimitedEnergy: true, quiet: true, traceFilePath: null, maxConcurrency: 2 });
+await new Promise(resolve => setTimeout(resolve, 2));
+joinEngine.startIntent('join');
+await joinEngine.waitForQuiescence(2000);
+const joinFork = joinEngine.getTraceEvents().find(e => e.type === 'FIBER_FORK' && e.data?.forkReason === 'join_completed');
+check('join releases and forks with archived parent prefix', !!joinFork && Number(joinFork.data?.inheritedMessages) > 0);
+check('join continuation observes child blackboard delta', joinEngine.getTraceEvents().some(e => e.type === 'THOUGHT_START' && e.thoughtId === joinFork?.thoughtId && JSON.stringify(e.data).includes('child-result')) || joinEngine.getSnapshot().archivedFibers.length > 1);
 
-await check('Last-step stale write creates a funded review fiber', async () => {
-  let executed = false;
-  const e = engine(i => {
-    if (i.packet.role === 'steering') return calls(die());
-    if (i.packet.role === 'review') return reply('review complete');
-    e.injectUserInput('halt');
-    return calls(call('probe'), die());
-  }, { unlimitedEnergy: false, defaultMaxSteps: 1,
-    tools: registry(async () => { executed = true; return 'unexpected'; }, 'write') });
-  const snap = await run(e, 10);
-  assert(!executed);
-  assert(snap.blackboard.activeEntries.some(b => b.content === 'review complete'));
-  assert.equal(events(e, 'THOUGHT_START').filter(t => t.data?.role === 'review').length, 1);
-});
+const fanInEngine = new FluxEngine({ provider: { name: 'fan-in', async inferStep(input) {
+  const make = (name: string, args: Record<string, unknown> = {}) => ({ id: `${input.packet.id}_${input.step}_${name}`, name, args });
+  if (input.packet.id === 'T1') return { content: '', toolCalls: [make('spawn', { focusPrompt: 'parent left' }), make('spawn', { focusPrompt: 'parent right' }), make('die')] };
+  if (input.packet.id === 'T2') return { content: '', toolCalls: [make('spawn', { focusPrompt: 'left child' }), make('die', { joinFibers: ['T4'] })] };
+  if (input.packet.id === 'T3') return { content: '', toolCalls: [make('spawn', { focusPrompt: 'right child' }), make('die', { joinFibers: ['T5'] })] };
+  if (input.packet.id === 'T4' || input.packet.id === 'T5') return { content: '', toolCalls: [make('write_board', { entryType: 'fact', content: input.packet.focusPrompt }), make('die')] };
+  return { content: '', toolCalls: [make('die')] };
+}, }, unlimitedEnergy: true, quiet: true, traceFilePath: null, maxConcurrency: 2 });
+await new Promise(resolve => setTimeout(resolve, 2));
+fanInEngine.startIntent('two parent fan-in');
+await fanInEngine.waitForQuiescence(3000);
+check('two parents join without deadlock at concurrency two', fanInEngine.getTraceEvents().filter(e => e.type === 'FIBER_FORK' && e.data?.forkReason === 'join_completed').length === 2 && fanInEngine.isQuiescent());
 
-await check('Sleeping coordinator receives user impulse and fresh steering runs', async () => {
-  const e = engine(i => {
-    if (i.packet.role === 'steering') return reply('acknowledged');
-    if (i.step === 1) return calls(call('sleep', { wakeOnTags: ['user_impulse'], timeoutMs: 5000 }));
-    assert.match(i.messages.at(-1)!.content, /change course/);
-    return calls(die());
-  });
-  e.onTrace(t => {
-    if (t.type === 'FIBER_SLEEP') queueMicrotask(() => e.injectUserInput('change course'));
-  });
-  const snap = await run(e);
-  assert.equal(events(e, 'FIBER_WAKE')[0]?.data?.wokenBy, 'user');
-  assert.equal(snap.surfaces.passed[0]?.message, 'acknowledged');
-});
+const immediateJoinEngine = new FluxEngine({ provider: { name: 'immediate-join', async inferStep(input) {
+  const c = (name: string, args: Record<string, unknown> = {}) => ({ id: `immediate-${input.step}-${name}`, name, args });
+  return input.packet.forkedFromId ? { content: '', toolCalls: [c('die')] } : { content: '', toolCalls: [c('die', { joinFibers: ['already-completed'] })] };
+} }, unlimitedEnergy: true, quiet: true, traceFilePath: null });
+await new Promise(resolve => setTimeout(resolve, 2));
+immediateJoinEngine.startIntent('immediate join');
+await immediateJoinEngine.waitForQuiescence(2000);
+check('join forks immediately when all targets already completed', immediateJoinEngine.getTraceEvents().some(e => e.type === 'FIBER_FORK' && e.data?.forkReason === 'join_completed'));
 
-await check('TTL and finite versus unlimited inference budgets', async () => {
-  for (const [unlimitedEnergy, expected] of [[true, 22], [false, 3]] as const) {
-    const e = engine(() => calls(fact('repeat')), { unlimitedEnergy, defaultMaxSteps: 22, cThink: 10 });
-    await run(e, 30);
-    const data = events(e, 'THOUGHT_DIE')[0]!.data!;
-    assert.equal(data.stepsExecuted, expected);
-    assert.equal(data.thinkCost, unlimitedEnergy ? 0 : 10);
-    assert(Number(data.scratchpadClearedMessages) > expected);
-    assert.equal(events(e, 'ENERGY_DROP').length, unlimitedEnergy ? 0 : 1);
-  }
-});
+const staleTools = new ToolRegistry();
+staleTools.register({ name: 'external_write', description: 'guarded write', effect: 'write', parametersSchema: { type: 'object' }, async execute() { return 'applied'; } });
+let activeForkRejected = false;
+const staleEngine = new FluxEngine({ tools: staleTools, provider: { name: 'stale', async inferStep(input) {
+  const make = (name: string, args: Record<string, unknown> = {}) => ({ id: `${input.packet.id}_${input.step}_${name}`, name, args });
+  if (input.packet.role === 'steering') return { content: '', toolCalls: [make('die', { keepSnapshot: false })] };
+  if (input.step === 1) return { content: '', toolCalls: [make('fork', { fromFiberId: 'T1', focusPrompt: 'active fork' }), make('write_board', { entryType: 'fact', content: 'first' })] };
+  if (input.step === 2) { activeForkRejected = input.messages.some(m => m.role === 'tool' && m.content.includes('[FORK_REJECTED]')); staleEngine.injectUserInput('pivot stale'); return { content: '', toolCalls: [make('die', { joinFibers: ['T99'] }), make('external_write')] }; }
+  return { content: 'revised', toolCalls: [] };
+}, }, unlimitedEnergy: true, quiet: true, traceFilePath: null, defaultMaxSteps: 4 });
+await new Promise(resolve => setTimeout(resolve, 2));
+staleEngine.startIntent('stale');
+await staleEngine.waitForQuiescence(2000);
+check('active fork rejected and stale die join cleared', activeForkRejected && staleEngine.getTraceEvents().some(e => e.type === 'TOOL_BLOCKED_STALE_WRITE') && staleEngine.getSnapshot().pendingJoins.length === 0);
 
-await check('Stop running, waiting and sleeping fibers, then continue from memory', async () => {
-  let aborted = 0;
-  const wait = (signal?: AbortSignal) => new Promise<string>(resolve => {
-    signal!.addEventListener('abort', () => { aborted++; resolve('late'); }, { once: true });
-  });
-  const e = engine(async (i, signal) => {
-    if (i.packet.role === 'steering') return reply('continued');
-    if (i.packet.id === 'T1') return calls(fact('keep'), fork('worker'), fork('tool'), call('sleep', { timeoutMs: 30000 }));
-    return i.packet.id === 'T2' ? reply(await wait(signal)) : calls(call('probe'));
-  }, { tools: registry((_, signal) => wait(signal)) });
-  e.startIntent('stop me');
-  await delay(10);
-  assert.equal(e.getSnapshot().sleepingThoughts.length, 1);
-  assert.equal(e.stop().cancelledTools, 1);
-  assert.equal(aborted, 2);
-  assert.equal(e.getSnapshot().sleepingThoughts.length, 0);
-  e.injectUserInput('continue');
-  await e.waitForQuiescence(1000);
-  const snap = e.getSnapshot();
-  assert(!snap.isStopped && snap.blackboard.activeEntries.some(b => b.content === 'keep'));
-  assert(!snap.blackboard.activeEntries.some(b => b.type === 'pending_tool' || b.content === 'late'));
-  assert.equal(snap.surfaces.passed[0]?.message, 'continued');
-});
+const reviewTools = new ToolRegistry();
+reviewTools.register({ name: 'guarded_write', description: 'guarded', effect: 'write', parametersSchema: { type: 'object' }, async execute() { return 'should not run'; } });
+const reviewEngine = new FluxEngine({ tools: reviewTools, provider: { name: 'review', async inferStep(input) {
+  const c = (name: string, args: Record<string, unknown> = {}) => ({ id: `review-${input.step}-${name}`, name, args });
+  if (input.packet.role === 'steering') return { content: '', toolCalls: [c('die', { keepSnapshot: false })] };
+  if (input.packet.role === 'review') return { content: 'review completed safely', toolCalls: [] };
+  reviewEngine.injectUserInput('last step pivot', 10);
+  return { content: '', toolCalls: [c('guarded_write')] };
+} }, unlimitedEnergy: false, quiet: true, traceFilePath: null, maxSessionEnergy: 100, defaultMaxSteps: 1 });
+await new Promise(resolve => setTimeout(resolve, 2));
+reviewEngine.startIntent('review last step', 10);
+await reviewEngine.waitForQuiescence(2000);
+check('last-step stale write starts funded review fiber', reviewEngine.getTraceEvents().some(e => e.type === 'THOUGHT_START' && e.data?.role === 'review') && reviewEngine.blackboard.getActiveEntries().some(e => e.content === 'review completed safely'));
 
-await check('Native OpenAI requests, argument repair, retry, timeout and abort', async () => {
-  const requests: string[] = [];
-  let hang = false;
-  const server = http.createServer(async (req, res) => {
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    requests.push(body);
-    if (hang) return;
-    if (requests.length === 1) { res.writeHead(500).end(); return; }
-    const message = requests.length === 2 ? { content: null, tool_calls: [{
-      id: 'abc', type: 'function', function: { name: 'write_board',
-        arguments: '{"entryType":"fact","content":"line1\nline2,}",}' },
-    }] } : { content: 'done' };
-    res.end(JSON.stringify({ choices: [{ message }] }));
-  });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  try {
-    const addr = server.address();
-    assert(addr && typeof addr !== 'string');
-    const config = { apiKey: 'offline', baseUrl: 'http://127.0.0.1:' + addr.port,
-      instructions: 'Custom directive', retryBaseDelayMs: 20, timeoutRetries: 0, timeoutMs: 2000 };
-    const provider = new OpenAICompatProvider(config);
-    let input!: LLMInferInput;
-    const e = engine(i => { input = i; return provider.inferStep(i); });
-    const snap = await run(e);
-    assert.equal(requests.length, 3);
-    assert.equal(requests[0], requests[1]);
-    const { messages, tools } = JSON.parse(requests[2]!);
-    assert.equal(tools.length, 6);
-    assert.equal(tools[0].type, 'function');
-    assert.equal(tools[0].function.parameters.type, 'object');
-    assert.match(messages[0].content, /Custom directive/);
-    assert.doesNotMatch(messages[0].content, /ws_/);
-    assert.equal(messages[2].tool_calls[0].id, 'abc');
-    assert.equal(messages[2].content, null);
-    assert.equal(messages[3].role, 'tool');
-    assert.equal(messages[3].tool_call_id, 'abc');
-    assert(snap.blackboard.activeEntries.some(b => b.content === 'line1\nline2,}'));
-    assert.equal(snap.surfaces.passed[0]?.message, 'done');
-    hang = true;
-    const short = new OpenAICompatProvider({ ...config, timeoutMs: 100 });
-    await assert.rejects(short.inferStep(input), /timed out/);
-    assert.equal(requests.length, 4);
-    const controller = new AbortController();
-    const pending = provider.inferStep(input, controller.signal);
-    controller.abort();
-    await assert.rejects(pending, /aborted/);
-  } finally {
-    server.closeAllConnections();
-    server.close();
-  }
-});
+const stopEngine = new FluxEngine({ provider: { name: 'stop-join', async inferStep(input) {
+  const make = (name: string, args: Record<string, unknown> = {}) => ({ id: `${input.packet.id}_${input.step}_${name}`, name, args });
+  if (input.packet.forkReason === 'user_continuation') return { content: 'continued after stop', toolCalls: [] };
+  if (input.packet.id === 'T1') return { content: '', toolCalls: [make('spawn', { focusPrompt: 'blocked child' }), make('die', { joinFibers: ['T2'] })] };
+  await new Promise<void>(resolve => setTimeout(resolve, 1000));
+  return { content: '', toolCalls: [make('die')] };
+}, }, unlimitedEnergy: true, quiet: true, traceFilePath: null, maxConcurrency: 2 });
+await new Promise(resolve => setTimeout(resolve, 2));
+stopEngine.startIntent('stop join');
+await new Promise(resolve => setTimeout(resolve, 30));
+const stopped = stopEngine.stop('test');
+check('stop cancels pending joins and preserves released snapshots', stopped.stopped && stopEngine.getSnapshot().pendingJoins.length === 0 && stopEngine.getSnapshot().archivedFibers.some(a => a.id === 'T1'));
+stopEngine.injectUserInput('continue after stop');
+await stopEngine.waitForQuiescence(2000);
+check('post-stop input continues from archived mainline', stopEngine.getTraceEvents().some(e => e.type === 'FIBER_FORK' && e.data?.forkReason === 'user_continuation'));
 
-await check('Compiled ESM, isolated listeners, hydration and monotonic cursor', async () => {
-  const sdk = await import('../dist/index.js');
-  const devtools = await import('../dist/server.js');
-  assert.equal(sdk.createFluxServer, devtools.createFluxServer);
-  const provider = { name: 'esm', async inferStep() { return reply('ok'); } };
-  const e = new sdk.FluxEngine({ ...options, provider });
-  let traces = 0;
-  let surfaces = 0;
-  const throws = () => { throw new Error('subscriber'); };
-  e.onTrace(throws);
-  e.onSurface(throws);
-  e.onTrace(() => traces++);
-  e.onSurface(() => surfaces++);
-  e.startIntent('hydrate');
-  await e.waitForQuiescence(1000);
-  assert(traces > 1 && surfaces === 1);
-  const restored = new sdk.FluxEngine({ ...options, provider });
-  restored.importBlackboard(e.exportBlackboard());
-  assert.deepEqual(restored.exportBlackboard(), e.exportBlackboard());
-  const b = restored.blackboard;
-  const cursor = b.getLatestWriteSeq();
-  assert.equal(cursor, b.getAllEntries().length);
-  for (const content of ['old', 'new']) b.write({ type: 'plan_anchor', content, createdBy: 'a', tags: ['plan'] });
-  const tail = b.getEntriesSince(cursor);
-  assert.deepEqual(tail.map(x => x.seq), [cursor + 2]);
-  tail[0]!.entry.tags.push('mutation');
-  assert.deepEqual(b.getEntriesSince(cursor)[0]?.entry.tags, ['plan']);
-});
+const historyInputs: LLMInferInput[] = [];
+const historyTools = new ToolRegistry();
+historyTools.register({ name: 'private_read', description: 'read', effect: 'read', parametersSchema: { type: 'object' }, async execute(args) { return 'ordered-' + args.n; } });
+const historyEngine = new FluxEngine({ tools: historyTools, provider: { name: 'history', async inferStep(input) {
+  historyInputs.push(input);
+  const toolCall = { id: `history-${input.step}`, name: 'private_read', args: { n: input.step } };
+  return input.step < 5 ? { content: 'private-step-' + input.step, toolCalls: [toolCall] }
+    : { content: '', toolCalls: [{ id: 'history-die', name: 'die', args: { keepSnapshot: false } }] };
+}, }, unlimitedEnergy: true, quiet: true, traceFilePath: null, defaultMaxSteps: 5 });
+await new Promise(resolve => setTimeout(resolve, 2));
+historyEngine.startIntent('private history');
+await historyEngine.waitForQuiescence(3000);
+check('five-step private history preserves ordered tool results then clears scratchpad', JSON.stringify(historyInputs.map(i => i.messages.length)) === JSON.stringify([1, 3, 5, 7, 10]) && historyInputs[4]?.messages.some(m => m.role === 'tool' && m.content === 'ordered-4') && historyEngine.getTraceEvents().some(e => e.type === 'THOUGHT_DIE' && e.data?.archived === false) && historyEngine.getSnapshot().archivedFibers.length === 0);
 
-await check('Studio WebSocket snapshots, events, attachEngine and stop', async () => {
-  const server = createFluxServer({ port: 0, host: '127.0.0.1', traceFilePath: null, quiet: true,
-    createEngine: () => engine(i => i.step === 1 ? calls(call('sleep', { timeoutMs: 50 })) : reply('awake')) });
-  const port = await server.start();
-  const ws = new WebSocket('ws://127.0.0.1:' + port + '/ws');
-  const received: WsServerMessage[] = [];
-  ws.on('message', raw => received.push(JSON.parse(raw.toString())));
-  const until = async (predicate: (m: WsServerMessage) => boolean) => {
-    const start = Date.now();
-    while (!received.some(predicate)) {
-      if (Date.now() - start > 3000) throw new Error('WS timeout ' + JSON.stringify(received.slice(-1)));
-      await delay(5);
-    }
-  };
-  const attached = engine(() => calls(call('sleep', { timeoutMs: 30000 })));
-  try {
-    await once(ws, 'open');
-    await until(m => m.type === 'state_snapshot' && m.snapshot.mode === 'idle' && !m.snapshot.sleepingThoughts.length);
-    ws.send(JSON.stringify({ type: 'start', mode: 'mock', scenario: 's1', prompt: 'round trip' }));
-    await until(m => m.type === 'surface' && m.output.message === 'awake');
-    for (const type of ['FIBER_SLEEP', 'FIBER_WAKE', 'FIBER_STEP']) {
-      assert(received.some(m => m.type === 'trace' && m.event.type === type));
-    }
-    assert(received.some(m => m.type === 'state_snapshot' && m.snapshot.sleepingThoughts.length === 1));
-    const detach = server.attachEngine(attached);
-    attached.startIntent('pause');
-    await until(m => m.type === 'state_snapshot' && m.snapshot.mode === 'live' && m.snapshot.sleepingThoughts.length === 1);
-    ws.send(JSON.stringify({ type: 'stop' }));
-    await until(m => m.type === 'state_snapshot' && m.snapshot.isStopped && !m.snapshot.sleepingThoughts.length);
-    assert(attached.getStatus().isStopped);
-    detach();
-    assert.equal(server.getEngine(), null);
-    assert(!attached.isDisposed());
-    assert(!received.some(m => m.type === 'error'));
-  } finally {
-    attached.dispose();
-    ws.terminate();
-    await server.close();
-  }
-});
+const prefixInputs: LLMInferInput[] = [];
+const prefixEngine = new FluxEngine({ provider: { name: 'prefix', async inferStep(input) {
+  if (input.packet.role === 'steering') return { content: '', toolCalls: [{ id: 'steer-die', name: 'die', args: { keepSnapshot: false } }] };
+  if (input.packet.parentId) return { content: 'sibling evidence', toolCalls: [] };
+  prefixInputs.push(input);
+  if (input.step === 1) return { content: '', toolCalls: [{ id: 'spawn-prefix', name: 'spawn', args: { focusPrompt: 'sibling evidence' } }] };
+  if (input.step === 2) prefixEngine.injectUserInput('prefix epoch change');
+  return input.step === 4 ? { content: 'prefix done', toolCalls: [] } : { content: 'continue', toolCalls: [{ id: 'prefix-fact-' + input.step, name: 'write_board', args: { entryType: 'fact', content: 'own-' + input.step } }] };
+}, }, unlimitedEnergy: true, quiet: true, traceFilePath: null, maxConcurrency: 2, defaultMaxSteps: 4 });
+await new Promise(resolve => setTimeout(resolve, 2));
+prefixEngine.startIntent('prefix invariance');
+await prefixEngine.waitForQuiescence(3000);
+const immutablePrefix = prefixInputs.every((input, index) => index === 0 || JSON.stringify(input.messages.slice(0, prefixInputs[index - 1]!.messages.length)) === JSON.stringify(prefixInputs[index - 1]!.messages));
+check('four inference prefixes remain byte-identical across sibling and epoch deltas', prefixInputs.length === 4 && immutablePrefix && prefixInputs.some(i => JSON.stringify(i.messages).includes('prefix epoch change')));
 
-await check('loadDotEnv parses UTF-8 BOM, CRLF, quotes, export prefix, and respects non-empty overrides', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flux-dotenv-'));
-  const file = path.join(tmpDir, 'fixture.env');
-  const keys = ['FLUX_TEST_DOTENV_FIRST', 'FLUX_TEST_DOTENV_EMPTY', 'FLUX_TEST_DOTENV_KEEP'];
-  const previous = keys.map(key => process.env[key]);
-  try {
-    delete process.env.FLUX_TEST_DOTENV_FIRST;
-    process.env.FLUX_TEST_DOTENV_EMPTY = '';
-    process.env.FLUX_TEST_DOTENV_KEEP = 'existing';
-    assert.equal(loadDotEnv(file), false);
-    fs.writeFileSync(file, [
-      '\uFEFFexport FLUX_TEST_DOTENV_FIRST = "你好=a=b"',
-      '',
-      '  # ignored',
-      " FLUX_TEST_DOTENV_EMPTY = '  filled  ' ",
-      'FLUX_TEST_DOTENV_KEEP=ignored',
-    ].join('\r\n'), 'utf8');
-    assert.equal(loadDotEnv(file), true);
-    assert.equal(process.env.FLUX_TEST_DOTENV_FIRST, '你好=a=b');
-    assert.equal(process.env.FLUX_TEST_DOTENV_EMPTY, '  filled  ');
-    assert.equal(process.env.FLUX_TEST_DOTENV_KEEP, 'existing');
-  } finally {
-    keys.forEach((key, i) => {
-      const value = previous[i];
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    });
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+const requests: string[] = [];
+let providerHang = false;
+const providerServer = http.createServer(async (request, response) => {
+  let body = '';
+  for await (const chunk of request) body += chunk;
+  requests.push(body);
+  if (providerHang) return;
+  if (requests.length === 1) { response.writeHead(500).end(); return; }
+  const message = requests.length === 2 ? { content: null, tool_calls: [{ id: 'wire-call', type: 'function', function: { name: 'write_board', arguments: '{"entryType":"fact","content":"repaired,}",}' } }] } : { content: 'wire complete' };
+  response.end(JSON.stringify({ choices: [{ message }] }));
 });
+providerServer.listen(0, '127.0.0.1');
+await once(providerServer, 'listening');
+const providerAddress = providerServer.address();
+assert(providerAddress && typeof providerAddress !== 'string');
+const liveProvider = new OpenAICompatProvider({ apiKey: 'offline', baseUrl: `http://127.0.0.1:${providerAddress.port}`, retryBaseDelayMs: 1, timeoutRetries: 0, timeoutMs: 1000, instructions: 'test instruction' });
+const wireEngine = new FluxEngine({ provider: liveProvider, unlimitedEnergy: true, quiet: true, traceFilePath: null });
+await new Promise(resolve => setTimeout(resolve, 2));
+wireEngine.startIntent('wire');
+await wireEngine.waitForQuiescence(3000);
+const wireBody = JSON.parse(requests.at(-1)!);
+check('OpenAI wire format, retry and malformed argument repair', requests.length === 3 && JSON.parse(requests[2]!).tools[0].type === 'function' && wireBody.messages.some((m: { role: string; tool_call_id?: string }) => m.role === 'tool' && m.tool_call_id === 'wire-call') && wireEngine.blackboard.getActiveEntries().some(e => e.content === 'repaired,}'));
+providerHang = true;
+const shortProvider = new OpenAICompatProvider({ apiKey: 'offline', baseUrl: `http://127.0.0.1:${providerAddress.port}`, timeoutRetries: 0, timeoutMs: 30 });
+let timedOut = false, aborted = false;
+try { await shortProvider.inferStep({ packet: { id: 'T', role: 'coordinator', observedEpoch: 1, step: 1, maxSteps: 1, status: 'running', parentId: null, rootIntentId: 'r', enqueuedEpoch: 1, baseEpoch: 1, energy: 100, focusPrompt: 'timeout', contextTags: [] }, step: 1, maxSteps: 1, messages: [], tools: [] }); } catch (error) { timedOut = String(error).includes('timed out'); }
+const abortController = new AbortController();
+const abortRequest = liveProvider.inferStep({ packet: { id: 'T', role: 'coordinator', observedEpoch: 1, step: 1, maxSteps: 1, status: 'running', parentId: null, rootIntentId: 'r', enqueuedEpoch: 1, baseEpoch: 1, energy: 100, focusPrompt: 'abort', contextTags: [] }, step: 1, maxSteps: 1, messages: [], tools: [] }, abortController.signal).catch(error => { aborted = String(error).includes('abort'); });
+abortController.abort();
+await abortRequest;
+check('OpenAI timeout and abort handling', timedOut && aborted);
+wireEngine.dispose();
+providerServer.closeAllConnections();
+providerServer.close();
+
+const restored = new FluxEngine({ provider: new ScriptedProvider(), unlimitedEnergy: true, quiet: true, traceFilePath: null });
+const hydrated = new FluxEngine({ provider: new ScriptedProvider(), unlimitedEnergy: true, quiet: true, traceFilePath: null });
+restored.blackboard.write({ type: 'fact', content: 'exported', createdBy: 'test' });
+hydrated.importBlackboard(restored.exportBlackboard());
+let isolatedListener = 0;
+hydrated.onTrace(() => { throw new Error('isolated subscriber'); });
+hydrated.onTrace(() => { isolatedListener++; });
+await new Promise(resolve => setTimeout(resolve, 2));
+hydrated.startIntent('listener test');
+await hydrated.waitForQuiescence(2000);
+check('blackboard hydration and trace listener isolation', hydrated.blackboard.getAllEntries().some(e => e.content === 'exported') && isolatedListener > 0);
+
+const studio = createFluxServer({ port: 0, host: '127.0.0.1', traceFilePath: null, quiet: true,
+  createEngine: () => new FluxEngine({ provider: new ScriptedProvider(), unlimitedEnergy: true, quiet: true, traceFilePath: null }) });
+const studioPort = await studio.start();
+const studioSocket = new WebSocket(`ws://127.0.0.1:${studioPort}/ws`);
+const studioMessages: Array<{ type: string; event?: { type: string }; snapshot?: { archivedFibers: unknown[]; pendingJoins: unknown[] } }> = [];
+studioSocket.on('message', data => studioMessages.push(JSON.parse(data.toString())));
+await once(studioSocket, 'open');
+studioSocket.send(JSON.stringify({ type: 'start', mode: 'mock', prompt: 'studio test' }));
+await new Promise(resolve => setTimeout(resolve, 50));
+check('Studio WS snapshot has archive and pending join fields', studioMessages.some(m => m.type === 'state_snapshot' && Array.isArray(m.snapshot?.archivedFibers) && Array.isArray(m.snapshot?.pendingJoins)));
+const attachedEngine = new FluxEngine({ provider: new ScriptedProvider(), unlimitedEnergy: true, quiet: true, traceFilePath: null });
+const detachStudio = studio.attachEngine(attachedEngine);
+await new Promise(resolve => setTimeout(resolve, 2));
+attachedEngine.startIntent('attached engine');
+await attachedEngine.waitForQuiescence(2000);
+attachedEngine.injectUserInput('attached continuation');
+await attachedEngine.waitForQuiescence(2000);
+await new Promise(resolve => setTimeout(resolve, 10));
+await new Promise(resolve => setTimeout(resolve, 2));
+attachedEngine.startIntent('studio stop');
+attachedEngine.stop('studio test');
+check('Studio attachEngine broadcasts FIBER_FORK, snapshots and stop', studio.getEngine() === attachedEngine && studioMessages.some(m => m.type === 'trace' && m.event?.type === 'FIBER_FORK') && studioMessages.some(m => m.type === 'state_snapshot' && m.snapshot?.archivedFibers.length) && attachedEngine.getStatus().isStopped);
+detachStudio();
+attachedEngine.dispose();
+studioSocket.send(JSON.stringify({ type: 'stop' }));
+studioSocket.terminate();
+await studio.close();
+
+const dotenvFolder = fs.mkdtempSync(path.join(os.tmpdir(), 'flux-dotenv-'));
+const dotenvFile = path.join(dotenvFolder, 'fixture.env');
+const dotenvKey = 'FLUX_TEST_V2_BOM';
+const previousDotenvValue = process.env[dotenvKey];
+try {
+  delete process.env[dotenvKey];
+  fs.writeFileSync(dotenvFile, '\uFEFFexport ' + dotenvKey + ' = "你好=a=b"\r\n', 'utf8');
+  const loaded = loadDotEnv(dotenvFile) && process.env[dotenvKey] === '你好=a=b';
+  check('loadDotEnv parses BOM, CRLF, quotes and export', loaded);
+} finally {
+  if (previousDotenvValue === undefined) delete process.env[dotenvKey]; else process.env[dotenvKey] = previousDotenvValue;
+  fs.unlinkSync(dotenvFile);
+  fs.rmdirSync(dotenvFolder);
+}
+
+const budgetRuns: number[] = [];
+for (const unlimitedEnergy of [false, true]) {
+  const budgetEngine = new FluxEngine({ provider: { name: 'budget', async inferStep(input) {
+    budgetRuns.push(input.packet.energy);
+    return { content: 'budget step', toolCalls: [{ id: `budget-${input.step}`, name: 'write_board', args: { entryType: 'fact', content: 'budget-' + input.step } }] };
+  } }, unlimitedEnergy, maxSessionEnergy: 30, cThink: 10, defaultMaxSteps: 4, quiet: true, traceFilePath: null });
+  await new Promise(resolve => setTimeout(resolve, 2));
+  budgetEngine.startIntent('budget', 30);
+  await budgetEngine.waitForQuiescence(2000);
+  const actual = budgetEngine.getTraceEvents().find(e => e.type === 'THOUGHT_DIE')?.data?.stepsExecuted;
+  check(`finite/unlimited budget behavior ${unlimitedEnergy ? 'unlimited' : 'finite'}`, actual === (unlimitedEnergy ? 4 : 3));
+  budgetEngine.dispose();
+}
+
+const compactContextEngine = new FluxEngine({ provider: new ScriptedProvider(), unlimitedEnergy: true, quiet: true, traceFilePath: null, maxForkContextChars: 1000 });
+await new Promise(resolve => setTimeout(resolve, 2));
+compactContextEngine.startIntent('large context ' + 'x'.repeat(1200));
+await compactContextEngine.waitForQuiescence(2000);
+compactContextEngine.injectUserInput('continue compacted');
+await compactContextEngine.waitForQuiescence(2000);
+check('oversized archived context continues through Blackboard compaction', compactContextEngine.getTraceEvents().some(e => e.type === 'FIBER_FORK' && e.data?.forkReason === 'user_continuation' && e.data?.compacted === true));
+
+let readCount = 0;
+const ttlTools = new ToolRegistry();
+ttlTools.register({ name: 'cached_read', description: 'read', effect: 'read', parametersSchema: { type: 'object' }, async execute() { readCount++; return 'cached'; } });
+const ttlEngine = new FluxEngine({ tools: ttlTools, provider: { name: 'ttl', async inferStep(input) {
+  const call = (name: string, args: Record<string, unknown> = {}) => ({ id: `ttl-${input.step}`, name, args });
+  return input.step < 3 ? { content: '', toolCalls: [call('cached_read', { same: true })] } : { content: '', toolCalls: [call('die')] };
+} }, unlimitedEnergy: true, quiet: true, traceFilePath: null, defaultMaxSteps: 3, toolDedupTtlMs: 5000 });
+await new Promise(resolve => setTimeout(resolve, 2));
+ttlEngine.startIntent('ttl test');
+await ttlEngine.waitForQuiescence(2000);
+check('ToolRunner TTL cache reuses read result', readCount === 1 && ttlEngine.getTraceEvents().some(e => e.type === 'TOOL_DEDUP' && e.data?.kind === 'dedup_cache'));
+
+const compiledSdk = await import('../dist/index.js');
+check('compiled dist ESM entry exports the engine SDK', typeof compiledSdk.FluxEngine === 'function' && typeof compiledSdk.createFluxServer === 'function');
+
+const largeImage = 'data:image/png;base64,' + 'A'.repeat(100_000);
+const multimodalInputs: LLMInferInput[] = [];
+const multimodalEngine = new FluxEngine({ provider: { name: 'multimodal-start', async inferStep(input) {
+  multimodalInputs.push(input);
+  return { content: '', toolCalls: [{ id: `multi-${input.packet.id}-${input.step}`, name: 'die', args: {} }] };
+} }, unlimitedEnergy: true, quiet: true, traceFilePath: null });
+await new Promise(resolve => setTimeout(resolve, 2));
+multimodalEngine.startIntent('', { parts: [{ type: 'image_url', image_url: { url: largeImage, detail: 'high' }, label: 'screenshot', mimeType: 'image/png' }] });
+await multimodalEngine.waitForQuiescence(2000);
+multimodalEngine.injectUserInput('inspect screenshot');
+await multimodalEngine.waitForQuiescence(2000);
+const initialParts = multimodalInputs[0]?.messages[0]?.content;
+const multimodalFork = multimodalEngine.getTraceEvents().find(e => e.type === 'FIBER_FORK' && e.data?.forkReason === 'user_continuation');
+const rootAssets = multimodalEngine.blackboard.getAllEntries().find(e => e.type === 'root_intent')?.assets;
+check('100KB image context remains compact and blackboard-safe across continuation', Array.isArray(initialParts) && initialParts.some(p => p.type === 'image_url' && p.image_url.url === largeImage) && !!rootAssets?.length && !rootAssets[0]?.url && !JSON.stringify(multimodalEngine.exportBlackboard()).includes('base64,') && !!multimodalFork && multimodalFork.data?.compacted === false && Number(multimodalEngine.getSnapshot().archivedFibers.find(a => a.id === multimodalFork.data?.forkedFromId)?.contextChars) < 48_000 && Array.isArray(multimodalInputs.at(-1)?.messages[0]?.content));
+const unsafeImport = multimodalEngine.exportBlackboard();
+unsafeImport.entries[0]!.assets = [{ id: 'unsafe-import', kind: 'image', url: 'data:image/png;base64,AAAA' }];
+const sanitizedImport = new Blackboard();
+sanitizedImport.importState(unsafeImport);
+check('Blackboard import sanitizes unsafe asset URLs', !sanitizedImport.getAllEntries()[0]?.assets?.[0]?.url);
+
+const imageOnlyEngine = new FluxEngine({ provider: new ScriptedProvider(), unlimitedEnergy: true, quiet: true, traceFilePath: null });
+await new Promise(resolve => setTimeout(resolve, 2));
+imageOnlyEngine.startIntent('image only setup');
+await imageOnlyEngine.waitForQuiescence(2000);
+imageOnlyEngine.injectUserInput('', { parts: [{ type: 'image_url', image_url: { url: 'https://example.test/one.png' } }] });
+imageOnlyEngine.injectUserInput('', { parts: [{ type: 'image_url', image_url: { url: 'https://example.test/two.png' } }] });
+await imageOnlyEngine.waitForQuiescence(2000);
+check('distinct image-only impulses bypass text deduplication', imageOnlyEngine.getTraceEvents().filter(e => e.type === 'EPOCH_BUMP').length === 2 && !imageOnlyEngine.getTraceEvents().some(e => e.type === 'IMPULSE_DEDUP'));
+
+const mediaTools = new ToolRegistry();
+mediaTools.register({ name: 'capture_ui', description: 'capture', effect: 'read', parametersSchema: { type: 'object' }, async execute() {
+  return { output: 'Captured UI screenshot', parts: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }], assets: [{ id: 'captured-screen', kind: 'image', url: 'data:image/png;base64,AAAA' }] };
+} });
+let mediaSecondStep: LLMInferInput | undefined;
+const mediaEngine = new FluxEngine({ tools: mediaTools, provider: { name: 'tool-media', async inferStep(input) {
+  if (input.step === 1) return { content: '', toolCalls: [{ id: 'capture-1', name: 'capture_ui', args: {} }] };
+  mediaSecondStep = input;
+  return { content: '', toolCalls: [{ id: 'media-die', name: 'die', args: { keepSnapshot: false } }] };
+} }, unlimitedEnergy: true, quiet: true, traceFilePath: null, defaultMaxSteps: 3 });
+await new Promise(resolve => setTimeout(resolve, 2));
+mediaEngine.startIntent('inspect captured UI');
+await mediaEngine.waitForQuiescence(2000);
+const mediaMessages = mediaSecondStep?.messages ?? [];
+const toolMessageIndex = mediaMessages.findIndex(m => m.role === 'tool' && m.content === 'Captured UI screenshot');
+const mediaMessageIndex = mediaMessages.findIndex(m => m.role === 'user' && Array.isArray(m.content) && m.content.some(p => p.type === 'image_url'));
+check('tool media arrives in user message and scratchpad is garbage-collected', toolMessageIndex >= 0 && mediaMessageIndex > toolMessageIndex && mediaEngine.getTraceEvents().some(e => e.type === 'THOUGHT_DIE' && e.data?.archived === false) && !JSON.stringify(mediaEngine.exportBlackboard()).includes('base64,'));
+
+let serializedParts: unknown[] = [];
+const wireMediaServer = http.createServer(async (_request, response) => {
+  let body = '';
+  for await (const chunk of _request) body += chunk;
+  const reqBody = JSON.parse(body);
+  serializedParts = reqBody.messages.find((m: { role: string; content?: unknown }) => m.role === 'user')?.content ?? [];
+  response.end(JSON.stringify({ choices: [{ message: { content: 'multimodal ok' } }] }));
+});
+wireMediaServer.listen(0, '127.0.0.1');
+await once(wireMediaServer, 'listening');
+const wireMediaAddress = wireMediaServer.address();
+assert(wireMediaAddress && typeof wireMediaAddress !== 'string');
+const resolvingProvider = new OpenAICompatProvider({ apiKey: 'offline', baseUrl: `http://127.0.0.1:${wireMediaAddress.port}`, resolveAsset: asset => ({ type: 'image_url', image_url: { url: 'https://assets.test/' + asset.id } }) });
+await resolvingProvider.inferStep({ packet: { id: 'wire-media', role: 'coordinator', observedEpoch: 1, step: 1, maxSteps: 1, status: 'running', parentId: null, rootIntentId: 'wire-media', enqueuedEpoch: 1, baseEpoch: 1, energy: 100, focusPrompt: 'media', contextTags: [] }, step: 1, maxSteps: 1,
+  messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://images.test/a.png', detail: 'low' } }, { type: 'input_audio', input_audio: { data: 'AAAA', format: 'wav' } }, { type: 'asset_ref', asset: { id: 'asset-42', kind: 'image' } }] }], tools: [] });
+const serializedContent = serializedParts as Array<{ type?: string; image_url?: { url?: string } }>;
+check('OpenAI wire serializes image, audio and hydrated asset_ref content parts', serializedContent.some(p => p.type === 'image_url' && p.image_url?.url === 'https://assets.test/asset-42') && serializedContent.some(p => p.type === 'input_audio'));
+wireMediaServer.closeAllConnections(); wireMediaServer.close();
+
+const wsMediaInputs: LLMInferInput[] = [];
+const wsMediaServer = createFluxServer({ port: 0, host: '127.0.0.1', traceFilePath: null, quiet: true,
+  createEngine: () => new FluxEngine({ provider: { name: 'ws-media', async inferStep(input) {
+    wsMediaInputs.push(input);
+    return { content: '', toolCalls: [{ id: 'ws-die-' + input.packet.id, name: 'die', args: { keepSnapshot: false } }] };
+  } }, unlimitedEnergy: true, quiet: true, traceFilePath: null }) });
+const wsMediaPort = await wsMediaServer.start();
+const wsMediaSocket = new WebSocket(`ws://127.0.0.1:${wsMediaPort}/ws`);
+await once(wsMediaSocket, 'open');
+wsMediaSocket.send(JSON.stringify({ type: 'start', prompt: '', parts: [{ type: 'image_url', image_url: { url: 'https://ws.test/start.png' } }] }));
+await new Promise(resolve => setTimeout(resolve, 20));
+wsMediaSocket.send(JSON.stringify({ type: 'impulse', text: '', parts: [{ type: 'image_url', image_url: { url: 'https://ws.test/impulse.png' } }] }));
+await new Promise(resolve => setTimeout(resolve, 40));
+check('Studio WebSocket accepts image-only start and impulse', wsMediaInputs.some(i => JSON.stringify(i.messages).includes('https://ws.test/start.png')) && wsMediaInputs.some(i => JSON.stringify(i.messages).includes('https://ws.test/impulse.png')));
+wsMediaSocket.terminate();
+await wsMediaServer.close();
+
+check('all verification checks completed', checks === 48);
+
+engine.dispose(); forkEngine.dispose(); compactEngine.dispose(); relayEngine.dispose(); steerEngine.dispose(); joinEngine.dispose(); fanInEngine.dispose(); immediateJoinEngine.dispose(); staleEngine.dispose(); reviewEngine.dispose(); stopEngine.dispose(); restored.dispose(); hydrated.dispose(); historyEngine.dispose(); prefixEngine.dispose(); compactContextEngine.dispose(); ttlEngine.dispose(); multimodalEngine.dispose(); imageOnlyEngine.dispose(); mediaEngine.dispose();

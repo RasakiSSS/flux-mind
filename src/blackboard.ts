@@ -1,4 +1,4 @@
-import type { BlackboardEntry, BlackboardSerializedState, BlackboardWriteInput } from './types.js';
+import type { AssetKind, AssetRef, BlackboardEntry, BlackboardSerializedState, BlackboardWriteInput } from './types.js';
 
 export interface BlackboardOptions {
   halfLifeMs?: number;
@@ -26,6 +26,29 @@ function normalizeTags(tags?: string[]): string[] {
   return out;
 }
 
+export function sanitizeAssets(assets?: AssetRef[]): AssetRef[] | undefined {
+  if (!Array.isArray(assets)) return undefined;
+  const result: AssetRef[] = [];
+  for (const raw of assets) {
+    if (!raw || typeof raw !== 'object') continue;
+    const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+    const kind = raw.kind;
+    if (!id || (kind !== 'image' && kind !== 'audio' && kind !== 'file')) continue;
+    const asset: AssetRef = { id, kind: kind as AssetKind };
+    if (typeof raw.mimeType === 'string' && raw.mimeType.trim()) asset.mimeType = raw.mimeType.trim();
+    if (typeof raw.label === 'string' && raw.label.trim()) asset.label = raw.label.trim();
+    if (typeof raw.byteLength === 'number' && Number.isFinite(raw.byteLength) && raw.byteLength >= 0) {
+      asset.byteLength = Math.floor(raw.byteLength);
+    }
+    if (typeof raw.url === 'string' && raw.url) {
+      if (raw.url.startsWith('data:') || raw.url.length > 512) asset.byteLength ??= raw.url.length;
+      else asset.url = raw.url;
+    }
+    result.push(asset);
+  }
+  return result.length ? result : undefined;
+}
+
 function normalizeSupersedes(supersedes?: string | string[]): string[] | undefined {
   if (!supersedes) return undefined;
   const list = Array.isArray(supersedes) ? supersedes : [supersedes];
@@ -50,6 +73,7 @@ function cloneEntry(entry: BlackboardEntry): BlackboardEntry {
   return {
     ...entry,
     tags: [...entry.tags],
+    ...(entry.assets ? { assets: sanitizeAssets(entry.assets) ?? [] } : {}),
     ...(entry.supersedes ? { supersedes: [...entry.supersedes] } : {}),
   };
 }
@@ -102,7 +126,7 @@ export class Blackboard {
         throw new Error('Invalid blackboard entry: expected an ID and tags.');
       }
       if (restored.has(entry.id)) throw new Error('Duplicate blackboard entry ID: ' + entry.id);
-      restored.set(entry.id, cloneEntry(entry));
+      restored.set(entry.id, cloneEntry({ ...entry, assets: sanitizeAssets(entry.assets) }));
       const match = /^bb_(\d+)$/.exec(entry.id);
       if (match) maxNumericBbId = Math.max(maxNumericBbId, Number(match[1]));
     }
@@ -222,6 +246,7 @@ export class Blackboard {
       ...(supersedes ? { supersedes } : {}),
       createdBy: input.createdBy,
       timestamp: input.timestamp ?? Date.now(),
+      ...(input.assets ? { assets: sanitizeAssets(input.assets) } : {}),
     };
 
     this.entries.push(entry);

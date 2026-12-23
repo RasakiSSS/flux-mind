@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { clampTimeScale } from './tools.js';
 import type { FluxEngine } from './engine.js';
-import type { LLMInferInput, LLMInferOutput, LLMProvider, LLMToolCall, ToolDescriptor } from './types.js';
+import type { AssetRef, ContentPart, LLMInferInput, LLMInferOutput, LLMProvider, LLMToolCall, ToolDescriptor } from './types.js';
 
 export type { LLMProvider };
 
@@ -93,6 +93,7 @@ export interface OpenAICompatOptions {
   maxRetries?: number;
   retryBaseDelayMs?: number;
   temperature?: number;
+  resolveAsset?: (asset: AssetRef) => Promise<ContentPart | null> | ContentPart | null;
 }
 
 class RetryableHttpError extends Error {
@@ -129,6 +130,7 @@ export class OpenAICompatProvider implements LLMProvider {
   private readonly maxRetries: number;
   private readonly retryBaseDelayMs: number;
   private readonly temperature: number;
+  private readonly resolveAsset?: OpenAICompatOptions['resolveAsset'];
 
   constructor(options: OpenAICompatOptions = {}) {
     this.instructions = options.instructions?.trim() ?? '';
@@ -149,6 +151,7 @@ export class OpenAICompatProvider implements LLMProvider {
     this.maxRetries = Math.max(0, options.maxRetries ?? 2);
     this.retryBaseDelayMs = Math.max(20, options.retryBaseDelayMs ?? 400);
     this.temperature = options.temperature ?? 0.2;
+    this.resolveAsset = options.resolveAsset;
   }
 
   getTimeoutMs(): number {
@@ -174,9 +177,10 @@ export class OpenAICompatProvider implements LLMProvider {
 
   private buildSystemPrompt(_tools: ToolDescriptor[], unlimitedEnergy: boolean): string {
     return [
-      'You are an elastic Fiber. Follow the user intent in the initial context. A direct reply finishes in one step. Root replies reach the user and child replies become facts. You can also call surface then die.',
-      'For deep work, use external tools and write_board across steps. Your messages are private. Distill findings via write_board or surface and call die when done. Your scratchpad is then garbage-collected.',
-      'spawn launches a child in parallel while you continue. Use the returned IDs in sleep({ waitForFibers: [...] }) to release your slot until all finish. You can also sleep on tags or wake another fiber by ID or role.',
+      'Use write_board, surface, spawn, fork, and die. Batch independent tool calls in one step, such as write_board + surface + die.',
+      'Never wait for human input. Write a plan_anchor, surface the request, then die. The kernel forks your frozen context when the user replies.',
+      'For parallel work, spawn children, then die with joinFibers to release your slot. The kernel forks a continuation after every listed child completes.',
+      'Use fork({ fromFiberId, focusPrompt }) to branch from a released snapshot. Disposable probes should call die({ keepSnapshot: false }). A steering fiber acknowledges the impulse and dies immediately without a final summary.',
       'Keep a long-horizon blueprint in plan_anchor. Read surface_log for continuity and avoid repeating prior answers. Treat tool outputs as evidence. Newer Epoch user_impulse instructions override stale plans. Reassess before any write.',
       unlimitedEnergy ? 'Energy is unlimited. Respect maxSteps.' : 'Budget each inference and child allocation using energy, cThink and eMin. Respect maxSteps.',
       this.instructions,
@@ -235,8 +239,12 @@ export class OpenAICompatProvider implements LLMProvider {
 
   async inferStep(input: LLMInferInput, signal?: AbortSignal): Promise<LLMInferOutput> {
     if (!this.apiKey) throw new Error('LLM_API_KEY is missing');
-    const messages = input.messages.map(msg => {
+    const messages = await Promise.all(input.messages.map(async msg => {
       if (msg.role === 'tool') return { role: 'tool', tool_call_id: msg.toolCallId, content: msg.content };
+      if (msg.role === 'user' && Array.isArray(msg.content)) {
+        const content = await Promise.all(msg.content.map(async part => this.serializeContentPart(part)));
+        return { role: 'user', content: content.flat() };
+      }
       if (msg.role !== 'assistant') return msg;
       return {
         role: msg.role, content: msg.content || null,
@@ -244,7 +252,7 @@ export class OpenAICompatProvider implements LLMProvider {
           id: tc.id, type: 'function', function: { name: tc.name, arguments: JSON.stringify(tc.args) },
         })),
       };
-    });
+    }));
     if (messages[0]?.role !== 'system') {
       messages.unshift({ role: 'system', content: this.buildSystemPrompt(input.tools, !!input.packet.unlimitedEnergy) });
     }
@@ -315,6 +323,21 @@ export class OpenAICompatProvider implements LLMProvider {
 
     throw lastError instanceof Error ? lastError : new Error(String(lastError));
   }
+
+  private async serializeContentPart(part: ContentPart): Promise<Record<string, unknown> | Record<string, unknown>[]> {
+    if (part.type === 'text') return { type: 'text', text: part.text };
+    if (part.type === 'image_url') return { type: 'image_url', image_url: {
+      url: part.image_url.url, ...(part.image_url.detail ? { detail: part.image_url.detail } : {}),
+    } };
+    if (part.type === 'input_audio') return { type: 'input_audio', input_audio: {
+      data: part.input_audio.data, format: part.input_audio.format,
+    } };
+    if (this.resolveAsset) {
+      const resolved = await this.resolveAsset(part.asset);
+      if (resolved && resolved.type !== 'asset_ref') return await this.serializeContentPart(resolved);
+    }
+    return { type: 'text', text: `[Asset ${part.asset.id}: ${part.asset.label ?? part.asset.kind}]` };
+  }
 }
 
 export interface MockScenarioOptions { timeScale?: number }
@@ -359,9 +382,12 @@ export class MockScenarioProvider implements LLMProvider {
       call('write_board', { entryType: 'plan_anchor', content: '并行核查慢日志、索引与服务指标，汇总证据。' });
       call('spawn', { role: 'log-investigator', focusPrompt: '定位慢请求', contextTags: tags, energy: 30 });
       call('spawn', { role: 'schema-auditor', focusPrompt: '审查订单表索引', contextTags: tags, energy: 30 });
+    } else if (packet.forkedFromId === 'T1' && packet.forkReason === 'join_completed') {
+      call('surface', { message: '生产库 orders 缺失复合索引，慢查询扫描 482 万行，P99 达 3850ms。建议先验证 (user_id, status, created_at) 索引的执行计划，再评审上线与回滚方案。未执行改库。', urgency: 'final' });
+      call('die', { keepSnapshot: true });
     } else if (id === 'T1' && step === 2) {
       call('check_metrics', prod);
-      call('sleep', { reason: '等待并行子探针采集完生产证据', waitForFibers: ['T2', 'T3'] });
+      call('die', { summary: '指标采集完毕，等待子探针后 fork 汇总', joinFibers: ['T2', 'T3'] });
     } else if (id === 'T1') {
       call('surface', { message: '生产库 orders 缺失复合索引，慢查询扫描 482 万行，P99 达 3850ms。建议先验证 (user_id, status, created_at) 索引的执行计划，再评审上线与回滚方案。未执行改库。', urgency: 'final' });
       call('die');

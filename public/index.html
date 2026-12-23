@@ -138,13 +138,18 @@
           </div>
 
           <form id="chat-form" class="chat-form">
+            <input id="chat-file-input" type="file" accept="image/*" multiple hidden />
+            <div id="chat-attachments" class="chat-attachments hidden"></div>
             <textarea
               id="chat-input"
               class="chat-input"
               rows="2"
-              placeholder="输入任务或随时敲回车中途插话（永不锁死）…"
+              placeholder="输入任务或随时敲回车中途插话（支持 Ctrl+V 粘贴 / 拖拽图片，永不锁死）…"
             >排查订单接口突然变慢</textarea>
             <div class="chat-actions">
+              <button id="btn-attach" class="btn-secondary btn-attach" type="button" title="上传或 Ctrl+V 粘贴图片（多模态协议透传至私有草稿箱，黑板仅留轻量指针）">
+                🖼 贴图
+              </button>
               <button id="btn-restart" class="btn-secondary" type="button" title="以此输入作为全新 root_intent 重新启动（清空当前会话）">
                 ↺ 新一轮
               </button>
@@ -181,12 +186,12 @@
 
         <div class="dag-legend">
           <span class="legend-item"><i class="swatch running"></i>活跃 Fiber</span>
-          <span class="legend-item"><i class="swatch sleeping"></i>💤 休眠挂起</span>
+          <span class="legend-item"><i class="swatch archived"></i>📦 快照可Fork</span>
           <span class="legend-item"><i class="swatch dead"></i>完结(草稿GC)</span>
           <span class="legend-item"><i class="swatch tool"></i>异步工具</span>
           <span class="legend-item"><i class="swatch dedup"></i>单飞合并</span>
           <span class="legend-item"><i class="swatch write-block"></i>写拦截</span>
-          <span class="legend-item"><i class="swatch resonance"></i>联想/唤醒</span>
+          <span class="legend-item"><i class="swatch resonance"></i>🧬 Fork/联想</span>
           <span class="legend-item"><i class="swatch epoch"></i>Epoch冲击波</span>
         </div>
 
@@ -307,7 +312,7 @@
               <option value="THOUGHT">Fiber 生命周期 (FIBER_* / THOUGHT_*)</option>
               <option value="TOOL">工具与安全护栏 (TOOL_*)</option>
               <option value="BOARD">黑板与记忆手术 (BOARD_*)</option>
-              <option value="EPOCH_RESONANCE">Epoch · 联想 · 手动掐断</option>
+              <option value="EPOCH_RESONANCE">Epoch · Fork · 联想 · 掐断</option>
               <option value="SURFACE">表层意识闸门 (SURFACE_*)</option>
               <option value="ENERGY">能量丢弃与封顶</option>
             </select>

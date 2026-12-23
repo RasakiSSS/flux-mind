@@ -12,6 +12,35 @@ export type BlackboardEntryType =
   | 'decision'
   | 'conclusion';
 
+export type AssetKind = 'image' | 'audio' | 'file';
+
+export interface AssetRef {
+  id: string;
+  kind: AssetKind;
+  mimeType?: string;
+  label?: string;
+  url?: string;
+  byteLength?: number;
+}
+
+export type ContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string; detail?: 'auto' | 'low' | 'high' }; label?: string; mimeType?: string }
+  | { type: 'input_audio'; input_audio: { data: string; format: 'wav' | 'mp3' }; label?: string }
+  | { type: 'asset_ref'; asset: AssetRef };
+
+export interface ToolExecutionResult {
+  output: string;
+  parts?: ContentPart[];
+  assets?: AssetRef[];
+}
+
+export interface UserInputOptions {
+  energy?: number;
+  parts?: ContentPart[];
+  assets?: AssetRef[];
+}
+
 export interface BlackboardEntry {
   id: string;
   epoch: number;
@@ -22,6 +51,7 @@ export interface BlackboardEntry {
   supersedes?: string[];
   createdBy: string;
   timestamp: number;
+  assets?: AssetRef[];
 }
 
 export interface BlackboardSerializedState {
@@ -42,14 +72,16 @@ export interface BlackboardWriteInput {
   supersedes?: string | string[];
   createdBy: string;
   timestamp?: number;
+  assets?: AssetRef[];
 }
 
-export type FiberStatus = 'queued' | 'running' | 'waiting_tool' | 'sleeping' | 'dead' | 'stopped' | 'evicted';
+export type FiberStatus = 'queued' | 'running' | 'waiting_tool' | 'dead' | 'stopped' | 'evicted';
+export type ForkReason = 'join_completed' | 'user_continuation' | 'explicit_fork' | 'step_limit_relay';
 
 export interface ActiveSiblingInfo {
   id: string;
   role?: string;
-  status: 'running' | 'waiting_tool' | 'sleeping';
+  status: 'running' | 'waiting_tool';
   step: number;
   maxSteps: number;
   baseEpoch: number;
@@ -65,9 +97,10 @@ export interface ThoughtPacket {
   step: number;
   maxSteps: number;
   status: FiberStatus;
-  sleepReason?: string;
-  wakeOnTags?: string[];
-  waitForFibers?: string[];
+  forkedFromId?: string;
+  forkReason?: ForkReason;
+  compacted?: boolean;
+  relayDepth?: number;
   parentId: string | null;
   rootIntentId: string;
   enqueuedEpoch: number;
@@ -90,8 +123,8 @@ export interface InjectUserInputResult {
 export type SurfaceUrgency = 'stream_chunk' | 'milestone' | 'final';
 
 export type TraceEventType =
-  | 'FIBER_SLEEP'
-  | 'FIBER_WAKE'
+  | 'FIBER_FORK'
+  | 'FIBER_ARCHIVE_EVICT'
   | 'FIBER_STEP'
   | 'THOUGHT_START'
   | 'THOUGHT_DIE'
@@ -138,7 +171,7 @@ export interface ToolDescriptor {
 }
 
 export interface ToolDefinition extends ToolDescriptor {
-  execute: (args: Record<string, unknown>, signal?: AbortSignal) => Promise<string>;
+  execute: (args: Record<string, unknown>, signal?: AbortSignal) => Promise<string | ToolExecutionResult>;
 }
 
 export interface LLMToolCall {
@@ -149,7 +182,7 @@ export interface LLMToolCall {
 
 export type ChatMessage =
   | { role: 'system'; content: string }
-  | { role: 'user'; content: string }
+  | { role: 'user'; content: string | ContentPart[] }
   | { role: 'assistant'; content: string; toolCalls?: LLMToolCall[] }
   | { role: 'tool'; toolCallId: string; name: string; content: string };
 
@@ -180,6 +213,7 @@ export interface SurfaceRequest {
   tags?: string[];
   supersedesPrevious?: boolean;
   urgency?: SurfaceUrgency;
+  assets?: AssetRef[];
 }
 
 export interface SurfaceOutput {
@@ -195,6 +229,7 @@ export interface SurfaceOutput {
   upgradedFrom?: string;
   breakoutReason?: string;
   timestamp: number;
+  assets?: AssetRef[];
 }
 
 export type SurfaceBlockReason = 'stale_epoch' | 'duplicate_window' | 'empty_message';
@@ -257,7 +292,8 @@ export interface EngineSnapshot {
   isQuiescent: boolean;
   isStopped: boolean;
   activeThoughts: ThoughtPacket[];
-  sleepingThoughts: ThoughtPacket[];
+  archivedFibers: ArchivedFiberInfo[];
+  pendingJoins: PendingJoinInfo[];
   queuedThoughts: ThoughtPacket[];
   inFlightTools: InFlightToolInfo[];
   energyLedger: EngineEnergyLedger;
@@ -276,6 +312,28 @@ export interface EngineSnapshot {
   recentTraces: TraceEvent[];
 }
 
+export interface ArchivedFiberInfo {
+  id: string;
+  role?: string;
+  parentId: string | null;
+  forkedFromId?: string;
+  isMainline: boolean;
+  epoch: number;
+  stepsExecuted: number;
+  messageCount: number;
+  contextChars: number;
+  releasedAt: number;
+}
+
+export interface PendingJoinInfo {
+  sourceFiberId: string;
+  joinFibers: string[];
+  remainingFibers: string[];
+  forkPrompt?: string;
+  reservedEnergy: number;
+  enqueuedEpoch: number;
+}
+
 export type WsClientMessage =
   | {
       type: 'start';
@@ -285,8 +343,9 @@ export type WsClientMessage =
       energy?: number;
       unlimitedEnergy?: boolean;
       timeScale?: number;
+      parts?: ContentPart[];
     }
-  | { type: 'impulse'; text: string; energy?: number }
+  | { type: 'impulse'; text: string; energy?: number; parts?: ContentPart[] }
   | { type: 'stop'; reason?: string }
   | { type: 'supersede_entry'; entryId: string; reason?: string }
   | { type: 'snapshot' };

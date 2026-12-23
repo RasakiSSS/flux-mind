@@ -69,7 +69,10 @@ const el = {
   blockedCountBadge: document.getElementById('blocked-count-badge'),
   chatStream: document.getElementById('chat-stream'),
   chatForm: document.getElementById('chat-form'),
+  chatFileInput: document.getElementById('chat-file-input'),
+  chatAttachments: document.getElementById('chat-attachments'),
   chatInput: document.getElementById('chat-input'),
+  btnAttach: document.getElementById('btn-attach'),
   btnSend: document.getElementById('btn-send'),
   btnStop: document.getElementById('btn-stop'),
   btnRestart: document.getElementById('btn-restart'),
@@ -136,6 +139,8 @@ const state = {
   chatItems: [],
   seenChatKeys: new Set(),
   expandedBoardIds: new Set(),
+  pendingAttachments: [],
+  sentMediaQueue: [],
   selectedNodeId: null,
   toastTimer: null,
   renderScheduled: false,
@@ -181,6 +186,238 @@ function escapeHtml(raw) {
     .replace(/"/g, '&quot;');
 }
 
+function sanitizeUrl(rawUrl, allowDataImage = false) {
+  const u = String(rawUrl ?? '').trim();
+  if (!u) return '';
+  if (allowDataImage && /^data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=\s]+$/i.test(u)) {
+    return u;
+  }
+  if (/^(https?:\/\/|mailto:|\/[^/])/i.test(u)) {
+    return u;
+  }
+  return '';
+}
+
+function renderInlineMarkdown(rawLine) {
+  const codeTokens = [];
+  const withCodePlaceholders = String(rawLine ?? '').replace(/`([^`\n]+)`/g, (_, code) => {
+    const idx = codeTokens.length;
+    codeTokens.push(`<code class="md-inline-code">${escapeHtml(code)}</code>`);
+    return `\u0000ICODE_${idx}\u0000`;
+  });
+
+  let safe = escapeHtml(withCodePlaceholders);
+
+  // Images ![alt](url)
+  safe = safe.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, rawUrl) => {
+    const unescapedUrl = rawUrl.replace(/&amp;/g, '&');
+    const valid = sanitizeUrl(unescapedUrl, true);
+    if (!valid) return `![${alt}](${rawUrl})`;
+    return `<img class="md-img" src="${escapeHtml(valid)}" alt="${alt}" loading="lazy" />`;
+  });
+
+  // Links [text](url)
+  safe = safe.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, rawUrl) => {
+    const unescapedUrl = rawUrl.replace(/&amp;/g, '&');
+    const valid = sanitizeUrl(unescapedUrl, false);
+    if (!valid) return `[${label}](${rawUrl})`;
+    return `<a href="${escapeHtml(valid)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+  });
+
+  // Bold+Italic, Bold, Italic, Strikethrough
+  safe = safe
+    .replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^\*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
+    .replace(/~~([^~]+)~~/g, '<del>$1</del>');
+
+  return safe.replace(/\u0000ICODE_(\d+)\u0000/g, (_, idx) => codeTokens[Number(idx)] ?? '');
+}
+
+function splitTableCells(line) {
+  let trimmed = line.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
+  return trimmed.split('|').map((c) => c.trim());
+}
+
+function isTableSeparatorLine(line) {
+  const t = line.trim();
+  if (!t.includes('|')) return false;
+  const cells = splitTableCells(t);
+  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+function renderMarkdown(rawText) {
+  const normalized = String(rawText ?? '').replace(/\r\n?/g, '\n');
+  if (!normalized.trim()) return '';
+
+  // 1) Extract fenced code blocks first
+  const codeBlocks = [];
+  const textWithoutFences = normalized.replace(/```([a-zA-Z0-9_+-]*)[ \t]*\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = codeBlocks.length;
+    const cleanLang = String(lang || '').trim();
+    const langBar = cleanLang ? `<div class="md-code-lang">${escapeHtml(cleanLang)}</div>` : '';
+    const trimmedCode = String(code).replace(/\n$/, '');
+    codeBlocks.push(
+      `<div class="md-code-block">${langBar}<pre><code>${escapeHtml(trimmedCode)}</code></pre></div>`
+    );
+    return `\n\u0000FENCE_${idx}\u0000\n`;
+  });
+
+  const lines = textWithoutFences.split('\n');
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    const fenceMatch = /^\u0000FENCE_(\d+)\u0000$/.exec(trimmed);
+    if (fenceMatch) {
+      out.push(codeBlocks[Number(fenceMatch[1])] ?? '');
+      i += 1;
+      continue;
+    }
+
+    // Headings # .. ######
+    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      out.push(`<h${level}>${renderInlineMarkdown(headingMatch[2])}</h${level}>`);
+      i += 1;
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$/.test(trimmed)) {
+      out.push('<hr />');
+      i += 1;
+      continue;
+    }
+
+    // GFM Table
+    if (trimmed.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+      const headers = splitTableCells(trimmed);
+      const aligns = splitTableCells(lines[i + 1]).map((c) => {
+        if (c.startsWith(':') && c.endsWith(':')) return 'center';
+        if (c.endsWith(':')) return 'right';
+        return 'left';
+      });
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|') && !/^\u0000FENCE_\d+\u0000$/.test(lines[i].trim())) {
+        bodyRows.push(splitTableCells(lines[i]));
+        i += 1;
+      }
+      const thHtml = headers
+        .map((h, idx) => `<th style="text-align:${aligns[idx] || 'left'}">${renderInlineMarkdown(h)}</th>`)
+        .join('');
+      const tbHtml = bodyRows
+        .map(
+          (row) =>
+            `<tr>${headers
+              .map((_, idx) => `<td style="text-align:${aligns[idx] || 'left'}">${renderInlineMarkdown(row[idx] ?? '')}</td>`)
+              .join('')}</tr>`
+        )
+        .join('');
+      out.push(
+        `<div class="md-table-wrap"><table class="md-table"><thead><tr>${thHtml}</tr></thead><tbody>${tbHtml}</tbody></table></div>`
+      );
+      continue;
+    }
+
+    // Blockquote
+    if (/^>\s?/.test(trimmed)) {
+      const quoteLines = [];
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        quoteLines.push(lines[i].trim().replace(/^>\s?/, ''));
+        i += 1;
+      }
+      out.push(`<blockquote>${quoteLines.map(renderInlineMarkdown).join('<br />')}</blockquote>`);
+      continue;
+    }
+
+    // Unordered or Ordered List
+    const isUl = /^[-*+]\s+/.test(trimmed);
+    const isOl = /^\d+\.\s+/.test(trimmed);
+    if (isUl || isOl) {
+      const tag = isOl ? 'ol' : 'ul';
+      const itemRe = isOl ? /^\d+\.\s+(.*)$/ : /^[-*+]\s+(.*)$/;
+      const items = [];
+      while (i < lines.length) {
+        const m = itemRe.exec(lines[i].trim());
+        if (!m) break;
+        let itemBody = m[1];
+        const taskMatch = /^\[([ xX])\]\s+(.*)$/.exec(itemBody);
+        if (taskMatch) {
+          const checked = taskMatch[1].toLowerCase() === 'x' ? ' checked' : '';
+          items.push(`<li><input type="checkbox" disabled${checked} />${renderInlineMarkdown(taskMatch[2])}</li>`);
+        } else {
+          items.push(`<li>${renderInlineMarkdown(itemBody)}</li>`);
+        }
+        i += 1;
+      }
+      out.push(`<${tag}>${items.join('')}</${tag}>`);
+      continue;
+    }
+
+    // Normal paragraph (collect consecutive plain lines)
+    const paraLines = [];
+    while (i < lines.length) {
+      const cur = lines[i];
+      const curTrim = cur.trim();
+      if (
+        !curTrim ||
+        /^\u0000FENCE_\d+\u0000$/.test(curTrim) ||
+        /^(#{1,6})\s+/.test(curTrim) ||
+        /^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$/.test(curTrim) ||
+        /^>\s?/.test(curTrim) ||
+        /^[-*+]\s+/.test(curTrim) ||
+        /^\d+\.\s+/.test(curTrim) ||
+        (curTrim.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1]))
+      ) {
+        break;
+      }
+      paraLines.push(renderInlineMarkdown(cur));
+      i += 1;
+    }
+    out.push(`<p>${paraLines.join('<br />')}</p>`);
+  }
+
+  return out.join('');
+}
+
+function renderMediaStripHtml(mediaList, fallbackAssets) {
+  const previews = Array.isArray(mediaList) && mediaList.length > 0 ? mediaList : [];
+  const assets = Array.isArray(fallbackAssets) && fallbackAssets.length > 0 ? fallbackAssets : [];
+  if (previews.length > 0) {
+    return `<div class="msg-media-strip">${previews
+      .map((m) =>
+        m.dataUrl
+          ? `<img src="${escapeHtml(m.dataUrl)}" alt="${escapeHtml(m.name || 'image')}" title="${escapeHtml(m.name || '')}" loading="lazy" />`
+          : `<span class="msg-media-chip">🖼 ${escapeHtml(m.name || 'attachment')}</span>`
+      )
+      .join('')}</div>`;
+  }
+  if (assets.length > 0) {
+    return `<div class="msg-media-strip">${assets
+      .map((a) => {
+        const safeUrl = a.url ? sanitizeUrl(a.url, true) : '';
+        return safeUrl && a.kind === 'image'
+          ? `<img src="${escapeHtml(safeUrl)}" alt="${escapeHtml(a.label || a.id)}" loading="lazy" />`
+          : `<span class="msg-media-chip">🖼 ${escapeHtml(a.label || a.id)} (${escapeHtml(a.mimeType || a.kind || 'media')})</span>`;
+      })
+      .join('')}</div>`;
+  }
+  return '';
+}
+
 function truncate(text, maxLen = 28) {
   const s = String(text ?? '').replace(/\s+/g, ' ').trim();
   if (s.length <= maxLen) return s;
@@ -221,6 +458,7 @@ function resetSessionVisuals() {
   state.chatItems = [];
   state.seenChatKeys.clear();
   state.expandedBoardIds.clear();
+  state.sentMediaQueue = [];
   state.selectedNodeId = null;
   state.graph = createEmptyGraph();
   state.camera.manual = false;
@@ -341,10 +579,13 @@ function handleServerMessage(msg) {
 function applySnapshot(snapshot) {
   const prevEpoch = state.epoch;
   state.snapshot = snapshot;
-  const sleepingT = snapshot.sleepingThoughts?.length ?? 0;
+  const archivedList = Array.isArray(snapshot.archivedFibers) ? snapshot.archivedFibers : [];
+  const pendingJoinList = Array.isArray(snapshot.pendingJoins) ? snapshot.pendingJoins : [];
+  const archivedCount = archivedList.length;
+  const joinCount = pendingJoinList.length;
   state.epoch = snapshot.epoch ?? 1;
   state.hasStarted = Boolean(snapshot.rootIntentId);
-  state.isActive = state.hasStarted && (!snapshot.isQuiescent || sleepingT > 0);
+  state.isActive = state.hasStarted && !snapshot.isQuiescent;
   state.isStopped = Boolean(snapshot.isStopped) && !state.isActive;
 
   el.epochValue.textContent = `E${state.epoch}`;
@@ -358,17 +599,15 @@ function applySnapshot(snapshot) {
     el.engineStatePill.classList.add('engine-active');
     const activeT = snapshot.activeThoughts?.length ?? 0;
     const inFlight = snapshot.inFlightTools?.length ?? 0;
-    const sleepPart = sleepingT > 0 ? ` · 💤:${sleepingT}` : '';
-    el.engineStateText.textContent = `ACTIVE 运转中 (F:${activeT}${sleepPart} · Tool:${inFlight})`;
-  } else if (sleepingT > 0 && state.hasStarted) {
-    el.engineStatePill.classList.add('engine-active');
-    el.engineStateText.textContent = `SLEEPING 挂起待唤醒 (💤:${sleepingT})`;
+    const joinPart = joinCount > 0 ? ` · ⏳汇聚:${joinCount}` : '';
+    el.engineStateText.textContent = `ACTIVE 运转中 (F:${activeT}${joinPart} · Tool:${inFlight})`;
   } else if (state.isStopped) {
     el.engineStatePill.classList.add('engine-stopped');
     el.engineStateText.textContent = 'STOPPED 已手动掐断';
   } else {
     el.engineStatePill.classList.add('engine-quiescent');
-    el.engineStateText.textContent = 'QUIESCENT 全网静默';
+    const snapPart = state.hasStarted && archivedCount > 0 ? ` (📦快照:${archivedCount})` : '';
+    el.engineStateText.textContent = `QUIESCENT 全网静默${snapPart}`;
   }
 
   // Energy ledger bar
@@ -427,6 +666,31 @@ function applySnapshot(snapshot) {
       }
     }
     renderChatStream();
+  }
+
+  // Sync live archive & pending join state onto released DAG nodes
+  if (state.graph.nodes.size > 0) {
+    const archivedMap = new Map(archivedList.map((a) => [a.id, a]));
+    const joinMap = new Map(pendingJoinList.map((j) => [j.sourceFiberId, j]));
+    let graphDirty = false;
+    for (const node of state.graph.nodes.values()) {
+      if (node.kind !== 'thought' || node.status !== 'dead') continue;
+      const arch = archivedMap.get(node.id);
+      const pj = joinMap.get(node.id);
+      const nextArchived = Boolean(arch);
+      const nextRemaining = pj?.remainingFibers || [];
+      if (
+        node.isArchived !== nextArchived ||
+        (node.pendingJoinRemaining?.length ?? 0) !== nextRemaining.length
+      ) {
+        if (!nextArchived && node.isArchived) node.archiveEvicted = true;
+        node.isArchived = nextArchived;
+        if (arch) node.contextChars = arch.contextChars;
+        node.pendingJoinRemaining = nextRemaining;
+        graphDirty = true;
+      }
+    }
+    if (graphDirty) scheduleDagRender();
   }
 
   // Render Blackboard
@@ -522,7 +786,8 @@ function renderChatStream() {
               <span>E${item.epoch}</span>
               <span>${formatMs(item.elapsedMs)}</span>
             </div>
-            <div class="msg-body">${escapeHtml(item.text)}</div>
+            ${renderMediaStripHtml(item.localMedia, item.assets)}
+            <div class="msg-body md-body">${renderMarkdown(item.text)}</div>
           </div>
         `;
       }
@@ -535,7 +800,8 @@ function renderChatStream() {
               <span>EPOCH E${item.previousEpoch} → E${item.epoch}</span>
               <span>${formatMs(item.elapsedMs)}</span>
             </div>
-            <div class="msg-body">${escapeHtml(item.text)}</div>
+            ${renderMediaStripHtml(item.localMedia, item.assets)}
+            <div class="msg-body md-body">${renderMarkdown(item.text)}</div>
           </div>
         `;
       }
@@ -563,7 +829,8 @@ function renderChatStream() {
               ${upgradeBadge}
               <span>${escapeHtml(out.id)} · ${escapeHtml(out.thoughtId)} · E${out.epoch}</span>
             </div>
-            <div class="msg-body">${escapeHtml(out.message)}</div>
+            ${renderMediaStripHtml(null, out.assets)}
+            <div class="msg-body md-body">${renderMarkdown(out.message)}</div>
             ${breakoutFoot}
           </div>
         `;
@@ -623,6 +890,7 @@ function ingestTraceEvent(event, deferRender = false) {
     state.epoch = event.epoch;
     el.epochValue.textContent = `E${event.epoch}`;
     flashEpochBadge();
+    const localMedia = state.sentMediaQueue.length > 0 ? state.sentMediaQueue.shift() : null;
     addChatItem(
       `impulse_E${event.epoch}_${event.elapsedMs}`,
       {
@@ -631,11 +899,14 @@ function ingestTraceEvent(event, deferRender = false) {
         previousEpoch: event.data?.previousEpoch ?? Math.max(1, event.epoch - 1),
         elapsedMs: event.elapsedMs,
         text: String(event.data?.userText ?? event.summary),
+        localMedia,
+        assets: Array.isArray(event.data?.assets) ? event.data.assets : [],
       },
       deferRender
     );
   } else if (event.type === 'BOARD_WRITE' && event.data?.entryType === 'root_intent') {
     const raw = event.summary.match(/"(.+)"/)?.[1] ?? event.summary;
+    const localMedia = state.sentMediaQueue.length > 0 ? state.sentMediaQueue.shift() : null;
     addChatItem(
       `root_${event.data?.entryId ?? event.elapsedMs}`,
       {
@@ -643,6 +914,8 @@ function ingestTraceEvent(event, deferRender = false) {
         epoch: event.epoch,
         elapsedMs: event.elapsedMs,
         text: raw,
+        localMedia,
+        assets: Array.isArray(event.data?.assets) ? event.data.assets : [],
       },
       deferRender
     );
@@ -660,6 +933,36 @@ function ingestTraceEvent(event, deferRender = false) {
       },
       deferRender
     );
+  } else if (event.type === 'FIBER_FORK') {
+    const d = event.data || {};
+    const reason = String(d.forkReason ?? '');
+    const fromId = String(d.forkedFromId ?? '');
+    const childId = String(d.childId ?? event.thoughtId ?? '?');
+    if (fromId) {
+      const inherited = Number(d.inheritedMessages ?? 0);
+      const compacted = Boolean(d.compacted);
+      const modeNote = compacted
+        ? '上下文达水位线或快照已淘汰，自动切换黑板轻装换血'
+        : `克隆冻结前缀 ${inherited} 条消息，100% 命中 Prefix KV Cache`;
+      const labelMap = {
+        join_completed: '🧬 汇聚续接 FIBER_FORK',
+        user_continuation: '🧬 多轮续接 FIBER_FORK',
+        explicit_fork: '🧬 共享前缀分叉 FIBER_FORK',
+        step_limit_relay: '🧬 步数上限接力 FIBER_FORK',
+      };
+      addChatItem(
+        `fork_${event.elapsedMs}_${childId}_${fromId}`,
+        {
+          kind: 'callout',
+          badge: labelMap[reason] || '🧬 快照分叉 FIBER_FORK',
+          badgeColor: 'purple',
+          epoch: event.epoch,
+          elapsedMs: event.elapsedMs,
+          text: `从已释放快照 ${fromId} 派生 ${childId}（${modeNote}）。`,
+        },
+        deferRender
+      );
+    }
   } else if (event.type === 'RESONANCE_FIRE') {
     addChatItem(
       `res_${event.elapsedMs}_${event.thoughtId}`,
@@ -826,16 +1129,33 @@ function applyTraceToGraph(event) {
     const upgraded = Boolean(d.inheritedFromStaleParent);
 
     const eStr = state.isUnlimitedEnergy ? '∞' : energy;
+    const forkedFromId = d.forkedFromId ? String(d.forkedFromId) : '';
+    const forkReason = d.forkReason ? String(d.forkReason) : '';
     let col = 0;
     const reviewSource = g.blockedNodeByReviewId.get(childId);
     if (reviewSource && g.nodes.has(reviewSource)) {
       col = g.nodes.get(reviewSource).col + 1;
       addEdge(reviewSource, childId, 'blocked', `复核 E=${eStr}`);
+    } else if (forkedFromId && g.nodes.has(forkedFromId)) {
+      if (parentId && g.nodes.has(parentId)) {
+        col = Math.max(g.nodes.get(parentId).col + 1, g.nodes.get(forkedFromId).col + 1);
+        if (parentId !== forkedFromId) {
+          addEdge(parentId, childId, 'spawn', `派发 E=${eStr}`);
+        }
+      } else {
+        col = Math.max(g.nodes.get(forkedFromId).col + 1, getMaxGraphCol());
+        if (forkReason === 'user_continuation' && baseEpoch > 1 && g.impulseNodeByEpoch.has(baseEpoch)) {
+          const impId = g.impulseNodeByEpoch.get(baseEpoch);
+          const impNode = g.nodes.get(impId);
+          col = Math.max(col, (impNode?.col ?? 1) + 1);
+          addEdge(impId, childId, 'impulse', `续接 E=${eStr}`);
+        }
+      }
     } else if (!parentId && baseEpoch > 1 && g.impulseNodeByEpoch.has(baseEpoch)) {
       const impId = g.impulseNodeByEpoch.get(baseEpoch);
       const impNode = g.nodes.get(impId);
       col = (impNode?.col ?? 1) + 1;
-      addEdge(impId, childId, 'impulse', `校准 E=${eStr}`);
+      addEdge(impId, childId, 'impulse', `转向 E=${eStr}`);
     } else if (parentId && g.nodes.has(parentId)) {
       col = g.nodes.get(parentId).col + 1;
       const edgeLabel = `E=${eStr}${upgraded ? ` · E${baseEpoch}` : ''}${d.scaled ? '↓' : ''}`;
@@ -853,6 +1173,8 @@ function applyTraceToGraph(event) {
       subtitle: truncate(focusPrompt, 24),
       focusPrompt,
       parentId,
+      forkedFromId: forkedFromId || null,
+      forkReason: forkReason || '',
       baseEpoch,
       observedEpoch: baseEpoch,
       epoch: event.epoch,
@@ -951,32 +1273,75 @@ function applyTraceToGraph(event) {
     return;
   }
 
-  if (event.type === 'FIBER_SLEEP') {
-    const id = String(event.thoughtId ?? '');
-    const node = g.nodes.get(id);
-    if (node) {
-      node.status = 'sleeping';
-      node.step = Number(d.step ?? node.step ?? 1);
-      node.maxSteps = Number(d.maxSteps ?? node.maxSteps ?? 12);
-      node.sleepReason = String(d.reason ?? event.summary ?? '等待唤醒');
-      node.wakeOnTags = Array.isArray(d.wakeOnTags) ? d.wakeOnTags : [];
-      node.waitForFibers = Array.isArray(d.waitForFibers) ? d.waitForFibers : [];
-      node.traces.push(event);
+  if (event.type === 'FIBER_FORK') {
+    const childId = String(d.childId ?? event.thoughtId ?? '');
+    const fromId = d.forkedFromId ? String(d.forkedFromId) : '';
+    const reason = String(d.forkReason ?? '');
+    const compacted = Boolean(d.compacted);
+    const inherited = Number(d.inheritedMessages ?? 0);
+    if (!childId) return;
+
+    const srcNode = fromId ? g.nodes.get(fromId) : null;
+    if (srcNode) {
+      srcNode.forkCount = (srcNode.forkCount ?? 0) + 1;
+      if (reason === 'join_completed') {
+        srcNode.pendingJoinRemaining = [];
+      }
+      srcNode.traces.push(event);
+    }
+
+    const existing = g.nodes.get(childId);
+    const minCol = srcNode ? srcNode.col + 1 : 1;
+    const targetCol =
+      reason === 'join_completed' || reason === 'step_limit_relay'
+        ? Math.max(existing?.col ?? 0, minCol, getMaxGraphCol())
+        : Math.max(existing?.col ?? 0, minCol);
+
+    const node = ensureNode(childId, {
+      kind: 'thought',
+      status: existing?.status ?? 'queued',
+      label: existing?.label ?? childId,
+      subtitle: existing?.subtitle || truncate(d.focusPrompt ?? event.summary ?? '', 24),
+      focusPrompt: existing?.focusPrompt || String(d.focusPrompt ?? event.summary ?? ''),
+      forkedFromId: fromId || null,
+      forkReason: reason,
+      compacted,
+      inheritedMessages: inherited,
+      contextChars: Number(d.contextChars ?? existing?.contextChars ?? 0),
+      epoch: event.epoch,
+      col: targetCol,
+    });
+    node.traces.push(event);
+
+    if (fromId && fromId !== childId && srcNode) {
+      const forkLabelMap = {
+        join_completed: compacted ? '🧬 汇聚换血' : '🧬 汇聚Fork',
+        user_continuation: compacted ? '🧬 续接换血' : '🧬 续接Fork',
+        step_limit_relay: compacted ? '🧬 接力换血' : '🧬 接力Fork',
+        explicit_fork: compacted ? '🧬 分叉换血' : '🧬 前缀Fork',
+      };
+      addEdge(fromId, childId, 'fork', forkLabelMap[reason] || '🧬 Fork');
+      // Connect joined child fibers visually into the join-fork convergence node
+      if (reason === 'join_completed' && Array.isArray(srcNode.joinFibers)) {
+        for (const joinedChildId of srcNode.joinFibers) {
+          if (g.nodes.has(joinedChildId)) {
+            const jNode = g.nodes.get(joinedChildId);
+            node.col = Math.max(node.col, (jNode?.col ?? 0) + 1);
+            addEdge(joinedChildId, childId, 'dedup', '汇聚');
+          }
+        }
+      }
     }
     return;
   }
 
-  if (event.type === 'FIBER_WAKE') {
-    const id = String(event.thoughtId ?? '');
-    const node = g.nodes.get(id);
+  if (event.type === 'FIBER_ARCHIVE_EVICT') {
+    const evictedId = String(d.evictedFiberId ?? event.thoughtId ?? '');
+    const node = g.nodes.get(evictedId);
     if (node) {
-      node.status = 'running';
-      node.wakeReason = String(d.wakeReason ?? event.summary ?? '');
+      node.isArchived = false;
+      node.archiveEvicted = true;
       node.traces.push(event);
-    }
-    const wokenBy = d.wokenBy ? String(d.wokenBy) : '';
-    if (id && wokenBy && wokenBy !== id && g.nodes.has(wokenBy) && g.nodes.has(id)) {
-      addEdge(wokenBy, id, 'wake', '🔔 唤醒');
     }
     return;
   }
@@ -992,6 +1357,13 @@ function applyTraceToGraph(event) {
       node.durationMs = Number(d.durationMs ?? (node.startedAt ? Math.max(0, event.timestamp - node.startedAt) : 0));
       node.stepsExecuted = Number(d.stepsExecuted ?? node.step ?? 1);
       node.scratchpadClearedMessages = Number(d.scratchpadClearedMessages ?? 0);
+      node.isArchived = d.archived !== undefined ? Boolean(d.archived) : node.role !== 'steering';
+      node.contextChars = Number(d.contextChars ?? node.contextChars ?? 0);
+      node.joinFibers = Array.isArray(d.joinFibers) ? d.joinFibers : [];
+      node.pendingJoinRemaining = node.joinFibers.filter((fid) => {
+        const target = g.nodes.get(fid);
+        return !target || (target.status !== 'dead' && target.status !== 'evicted' && target.status !== 'stopped');
+      });
       node.initialEnergy = Number(d.initialEnergy ?? node.initialEnergy ?? 0);
       node.thinkCost = Number(d.thinkCost ?? 10);
       node.remainingEnergy = Number(d.remainingEnergy ?? 0);
@@ -999,6 +1371,11 @@ function applyTraceToGraph(event) {
       node.actionCount = Number(d.actionCount ?? 0);
       node.dieEpoch = Number(d.currentEpoch ?? event.epoch);
       node.traces.push(event);
+    }
+    for (const other of g.nodes.values()) {
+      if (other.pendingJoinRemaining?.length) {
+        other.pendingJoinRemaining = other.pendingJoinRemaining.filter((fid) => fid !== id);
+      }
     }
     return;
   }
@@ -1040,10 +1417,15 @@ function applyTraceToGraph(event) {
       if (node.kind === 'tool' && node.status === 'running') {
         node.status = 'stopped';
         node.traces.push(event);
-      } else if (node.kind === 'thought' && (node.status === 'queued' || node.status === 'sleeping')) {
-        node.status = 'stopped';
-        node.wasStopped = true;
-        node.traces.push(event);
+      } else if (node.kind === 'thought') {
+        if (node.pendingJoinRemaining?.length) {
+          node.pendingJoinRemaining = [];
+        }
+        if (node.status === 'queued') {
+          node.status = 'stopped';
+          node.wasStopped = true;
+          node.traces.push(event);
+        }
       }
     }
     return;
@@ -1455,7 +1837,7 @@ function renderDag() {
 
     const markerMap = {
       spawn: 'url(#arrow-cyan)',
-      wake: 'url(#arrow-purple)',
+      fork: 'url(#arrow-purple)',
       tool: 'url(#arrow-amber)',
       dedup: 'url(#arrow-blue)',
       blocked: 'url(#arrow-red)',
@@ -1550,8 +1932,8 @@ function buildNodeSvg(node) {
       classes.push('thought-evicted');
     } else if (node.status === 'stopped' || node.wasStopped) {
       classes.push('thought-dead', 'thought-stopped');
-    } else if (node.status === 'sleeping') {
-      classes.push('thought-sleeping');
+    } else if (node.status === 'dead' && node.isArchived) {
+      classes.push('thought-dead', 'thought-archived');
     } else {
       classes.push(node.status === 'dead' ? 'thought-dead' : 'thought-running');
     }
@@ -1581,8 +1963,8 @@ function buildNodeSvg(node) {
     'data-node-id': node.id,
   });
 
-  // Pulse halo for active running or sleeping fibers
-  if (node.kind === 'thought' && (node.status === 'running' || node.status === 'sleeping')) {
+  // Pulse halo for active running fibers
+  if (node.kind === 'thought' && node.status === 'running') {
     g.appendChild(
       svgEl('rect', {
         x: -3,
@@ -1676,14 +2058,22 @@ function buildNodeSvg(node) {
       } else if (node.hasError) {
         foot.setAttribute('fill', '#fb7185');
         foot.textContent = `⚠ 故障隔离 (${node.durationMs ?? 0}ms)`;
-      } else if (node.status === 'sleeping') {
-        foot.setAttribute('fill', '#a5b4fc');
-        foot.textContent = `💤 休眠: ${truncate(node.sleepReason || '等待唤醒', 15)}`;
       } else if (node.status === 'dead') {
-        foot.setAttribute('fill', '#94a3b8');
         const stepsDone = node.stepsExecuted ?? node.step ?? 1;
         const gcCount = node.scratchpadClearedMessages ?? 0;
-        foot.textContent = `${stepsDone}步完结 · 草稿GC(${gcCount}条)`;
+        if (node.isArchived) {
+          foot.setAttribute('fill', '#a5b4fc');
+          if (node.pendingJoinRemaining?.length > 0) {
+            foot.textContent = `📦 已释放 · 待汇聚[${node.pendingJoinRemaining.join(',')}]`;
+          } else {
+            foot.textContent = `📦 快照可Fork (${stepsDone}步 · ${gcCount}条)`;
+          }
+        } else {
+          foot.setAttribute('fill', '#94a3b8');
+          foot.textContent = node.archiveEvicted
+            ? `${stepsDone}步完结 · 快照LRU淘汰`
+            : `${stepsDone}步完结 · 草稿GC(${gcCount}条)`;
+        }
       } else {
         foot.setAttribute('fill', node.isResonance ? '#d8b4fe' : '#22d3ee');
         foot.textContent = node.isResonance
@@ -1716,6 +2106,34 @@ function buildNodeSvg(node) {
       foot.textContent = '跨分支证据集齐触发';
     }
     g.appendChild(foot);
+
+    // Corner badge for Archived Snapshot / Fork Count on Thought nodes
+    if (node.kind === 'thought' && node.status === 'dead' && (node.isArchived || (node.forkCount ?? 0) > 0)) {
+      const hasForked = (node.forkCount ?? 0) > 0;
+      const badgeLabel = hasForked ? `🧬 已Fork×${node.forkCount}` : '📦 快照';
+      const badgeW = hasForked ? 74 : 54;
+      g.appendChild(
+        svgEl('rect', {
+          x: node.w - badgeW + 4,
+          y: -11,
+          width: badgeW,
+          height: 17,
+          class: 'node-badge-bg',
+          fill: hasForked ? '#4c1d95' : '#1e1b4b',
+          stroke: hasForked ? '#c084fc' : '#818cf8',
+          'stroke-width': '1',
+        })
+      );
+      const bt = svgEl('text', {
+        x: node.w - badgeW / 2 + 4,
+        y: 1,
+        'text-anchor': 'middle',
+        class: 'node-badge-text',
+        fill: '#f3e8ff',
+      });
+      bt.textContent = badgeLabel;
+      g.appendChild(bt);
+    }
 
     // Corner badge for Single-Flight Dedup on Tool nodes
     if (node.kind === 'tool' && (node.dedupCount ?? 0) > 0) {
@@ -1892,27 +2310,39 @@ function renderInspector(nodeId) {
         ? '已取消（手动掐断）'
         : node.wasStopped
           ? `已手动掐断 (Step ${node.step ?? 1})`
-          : node.status === 'sleeping'
-            ? `💤 休眠挂起 (${escapeHtml(node.sleepReason || '等待唤醒')})`
-            : node.status === 'dead'
-              ? `已完结 (${node.stepsExecuted ?? node.step ?? 1} 步 · 草稿已 GC ${node.scratchpadClearedMessages ?? 0} 条)`
-              : `运行中 (Step ${node.step ?? 1}/${node.maxSteps ?? 12})`;
+          : node.status === 'dead'
+            ? node.isArchived
+              ? `📦 已释放 · 快照可Fork (${node.stepsExecuted ?? node.step ?? 1} 步 · ${node.contextChars ?? 0} chars)`
+              : `已完结 (${node.stepsExecuted ?? node.step ?? 1} 步 · 草稿已 GC ${node.scratchpadClearedMessages ?? 0} 条)`
+            : `运行中 (Step ${node.step ?? 1}/${node.maxSteps ?? 12})`;
     const energyFlow = state.isUnlimitedEnergy
       ? '∞ 无限能量模式（无思考扣费与预算上限）'
       : node.status === 'dead'
         ? `E_in=${node.initialEnergy ?? 0} → C_think(${node.thinkCost ?? 10}/步) → E_rem=${node.remainingEnergy ?? 0}`
         : `当前能量 E=${node.energy ?? 0}（推理中）`;
-    const waitInfo =
-      node.status === 'sleeping' && (node.waitForFibers?.length || node.wakeOnTags?.length)
-        ? `<div class="inspector-kv"><span>唤醒条件: <strong>${escapeHtml(
-            [
-              node.waitForFibers?.length ? `等待 Fiber [${node.waitForFibers.join(', ')}]` : '',
-              node.wakeOnTags?.length ? `监听标签 [${node.wakeOnTags.join(', ')}]` : '',
-            ]
-              .filter(Boolean)
-              .join(' · ')
-          )}</strong></span></div>`
-        : '';
+    const forkReasonMap = {
+      join_completed: '子分支汇聚续接 (join_completed)',
+      user_continuation: '静默多轮续接 (user_continuation)',
+      explicit_fork: '显式共享前缀分叉 (explicit_fork)',
+      step_limit_relay: '步数上限自动接力 (step_limit_relay)',
+    };
+    const lineageParts = [];
+    if (node.forkedFromId) {
+      const rLabel = forkReasonMap[node.forkReason] || node.forkReason || 'fork';
+      const modeDesc = node.compacted
+        ? '黑板压缩换血'
+        : `继承 ${node.inheritedMessages ?? 0} 条冻结前缀`;
+      lineageParts.push(`Fork 自 ${node.forkedFromId} · ${rLabel} (${modeDesc})`);
+    }
+    if (node.joinFibers?.length) {
+      lineageParts.push(`汇聚合约 joinFibers=[${node.joinFibers.join(', ')}]`);
+    }
+    if ((node.forkCount ?? 0) > 0) {
+      lineageParts.push(`已被 Fork ${node.forkCount} 次`);
+    }
+    const lineageInfo = lineageParts.length
+      ? `<div class="inspector-kv"><span>快照/Fork 血统: <strong>${escapeHtml(lineageParts.join(' · '))}</strong></span></div>`
+      : '';
     leftHtml = `
       <div class="inspector-kv">
         <span>状态: <strong>${statusLabel}</strong></span>
@@ -1920,7 +2350,7 @@ function renderInspector(nodeId) {
         <span>Epoch: <strong>E${node.observedEpoch ?? node.baseEpoch ?? 1}</strong></span>
         <span>parent: <strong>${escapeHtml(node.parentId ?? 'root')}</strong></span>
       </div>
-      ${waitInfo}
+      ${lineageInfo}
       <div class="inspector-kv">
         <span>能量收支: <strong>${escapeHtml(energyFlow)}</strong></span>
       </div>
@@ -2073,6 +2503,7 @@ function renderBlackboard() {
             ${entry.type === 'plan_anchor' && !isSup ? '<span class="pill-tag purple">🗺 蓝图锚点</span>' : ''}
             ${entry.type === 'surface_log' && !isSup ? '<span class="pill-tag cyan">💬 已回复</span>' : ''}
             ${entry.type === 'system_error' && !isSup ? '<span class="pill-tag red">⚠ 异常</span>' : ''}
+            ${Array.isArray(entry.assets) && entry.assets.length > 0 ? `<span class="pill-tag purple" title="多模态资产轻量指针（黑板零 Base64 膨胀）">🖼 资产×${entry.assets.length}</span>` : ''}
           </div>
           ${
             canSupersede
@@ -2137,7 +2568,8 @@ function matchesTraceFilter(event, filterValue) {
       event.type === 'EPOCH_BUMP' ||
       event.type === 'IMPULSE_DEDUP' ||
       event.type === 'RESONANCE_FIRE' ||
-      event.type === 'FIBER_WAKE' ||
+      event.type === 'FIBER_FORK' ||
+      event.type === 'FIBER_ARCHIVE_EVICT' ||
       event.type === 'ENGINE_STOPPED'
     );
   }
@@ -2188,15 +2620,89 @@ function rerenderTraceList() {
   }
 }
 
-// ==================== Actions & Event Bindings ====================
+// ==================== Multimodal Attachment Dock & Actions ====================
+function formatBytes(bytes) {
+  const b = Number(bytes || 0);
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function renderPendingAttachments() {
+  if (!el.chatAttachments) return;
+  if (state.pendingAttachments.length === 0) {
+    el.chatAttachments.classList.add('hidden');
+    el.chatAttachments.innerHTML = '';
+    return;
+  }
+  el.chatAttachments.classList.remove('hidden');
+  el.chatAttachments.innerHTML = state.pendingAttachments
+    .map(
+      (att, idx) => `
+        <div class="att-thumb" title="${escapeHtml(att.name)} (${formatBytes(att.size)})">
+          <img src="${escapeHtml(att.dataUrl)}" alt="${escapeHtml(att.name)}" />
+          <div class="att-meta">
+            <span class="att-name">${escapeHtml(att.name)}</span>
+            <span class="att-size">${formatBytes(att.size)}</span>
+          </div>
+          <button class="att-remove-btn" type="button" data-remove-att="${idx}" title="移除此图片">✕</button>
+        </div>
+      `
+    )
+    .join('');
+}
+
+function ingestImageFiles(fileList) {
+  const files = Array.from(fileList || []).filter((f) => f && f.type && f.type.startsWith('image/'));
+  if (files.length === 0) return;
+  for (const file of files) {
+    if (state.pendingAttachments.length >= 6) {
+      showToast('单轮最多附带 6 张图片。', 2600);
+      break;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      showToast(`图片 ${file.name} 超过 5MB 上限，已跳过。`, 3200);
+      continue;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!dataUrl || state.pendingAttachments.length >= 6) return;
+      state.pendingAttachments.push({
+        name: file.name || `image_${state.pendingAttachments.length + 1}.png`,
+        mimeType: file.type || 'image/png',
+        size: file.size,
+        dataUrl,
+      });
+      renderPendingAttachments();
+    };
+    reader.readAsDataURL(file);
+  }
+}
+
+function consumePendingAttachments() {
+  if (state.pendingAttachments.length === 0) return { parts: undefined, previews: null };
+  const taken = state.pendingAttachments.splice(0, state.pendingAttachments.length);
+  renderPendingAttachments();
+  const parts = taken.map((att) => ({
+    type: 'image_url',
+    image_url: { url: att.dataUrl },
+    label: att.name,
+    mimeType: att.mimeType,
+  }));
+  return { parts, previews: taken };
+}
+
 function startNewSession(promptText) {
   const prompt = (promptText || '').trim();
-  if (!prompt) {
-    showToast('请输入任务描述后再启动意识流。');
+  const { parts, previews } = consumePendingAttachments();
+  if (!prompt && !parts) {
+    showToast('请输入任务描述或粘贴图片后再启动意识流。');
     return;
   }
 
   resetSessionVisuals();
+  if (previews) state.sentMediaQueue.push(previews);
   state.hasStarted = true;
   state.isActive = true;
   updateSendButtonAppearance();
@@ -2205,6 +2711,7 @@ function startNewSession(promptText) {
   sendWs({
     type: 'start',
     prompt,
+    ...(parts ? { parts } : {}),
     mode: state.mode,
     scenario: state.scenario,
     unlimitedEnergy: isUnlimited,
@@ -2225,12 +2732,18 @@ function stopCurrentSession() {
 
 function sendImpulse(text) {
   const clean = (text || '').trim();
-  if (!clean) return;
   if (!state.hasStarted) {
     startNewSession(clean);
     return;
   }
-  const payload = { type: 'impulse', text: clean };
+  const { parts, previews } = consumePendingAttachments();
+  if (!clean && !parts) return;
+  if (previews) state.sentMediaQueue.push(previews);
+  const payload = {
+    type: 'impulse',
+    text: clean,
+    ...(parts ? { parts } : {}),
+  };
   // In finite-budget Live post-quiescence continuation, scale follow-up turn energy with selected budget tier.
   if (state.mode === 'live' && !state.isActive && typeof state.liveBudget === 'number' && state.liveBudget > 100) {
     payload.energy = Math.min(state.liveBudget, 200);
@@ -2314,7 +2827,7 @@ function bindUiEvents() {
   el.chatForm.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const text = el.chatInput.value.trim();
-    if (!text) return;
+    if (!text && state.pendingAttachments.length === 0) return;
     if (!state.hasStarted) {
       startNewSession(text);
     } else {
@@ -2322,6 +2835,58 @@ function bindUiEvents() {
     }
     el.chatInput.value = '';
     el.chatInput.focus();
+  });
+
+  // Multimodal image attach / paste / drag-drop
+  el.btnAttach?.addEventListener('click', () => {
+    el.chatFileInput?.click();
+  });
+
+  el.chatFileInput?.addEventListener('change', () => {
+    if (el.chatFileInput.files?.length) {
+      ingestImageFiles(el.chatFileInput.files);
+      el.chatFileInput.value = '';
+    }
+  });
+
+  el.chatAttachments?.addEventListener('click', (ev) => {
+    const target = ev.target;
+    if (!(target instanceof HTMLElement)) return;
+    const btn = target.closest('[data-remove-att]');
+    if (!btn) return;
+    const idx = Number(btn.getAttribute('data-remove-att'));
+    if (Number.isInteger(idx) && idx >= 0 && idx < state.pendingAttachments.length) {
+      state.pendingAttachments.splice(idx, 1);
+      renderPendingAttachments();
+    }
+  });
+
+  el.chatInput.addEventListener('paste', (ev) => {
+    const items = Array.from(ev.clipboardData?.items || []);
+    const imgFiles = items
+      .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+      .map((it) => it.getAsFile())
+      .filter(Boolean);
+    if (imgFiles.length > 0) {
+      ingestImageFiles(imgFiles);
+    }
+  });
+
+  el.chatInput.addEventListener('dragover', (ev) => {
+    ev.preventDefault();
+    el.chatInput.classList.add('drag-over');
+  });
+
+  el.chatInput.addEventListener('dragleave', () => {
+    el.chatInput.classList.remove('drag-over');
+  });
+
+  el.chatInput.addEventListener('drop', (ev) => {
+    ev.preventDefault();
+    el.chatInput.classList.remove('drag-over');
+    if (ev.dataTransfer?.files?.length) {
+      ingestImageFiles(ev.dataTransfer.files);
+    }
   });
 
   el.chatInput.addEventListener('keydown', (ev) => {

@@ -13,6 +13,8 @@ import type {
   TraceEventType,
   WsClientMessage,
   WsServerMessage,
+  AssetRef,
+  ContentPart,
 } from './types.js';
 
 export function loadDotEnv(filePath?: string): boolean {
@@ -40,8 +42,8 @@ export function loadDotEnv(filePath?: string): boolean {
 }
 
 const IMMEDIATE_SNAPSHOT_EVENTS = new Set<TraceEventType>([
-  'FIBER_SLEEP',
-  'FIBER_WAKE',
+  'FIBER_FORK',
+  'FIBER_ARCHIVE_EVICT',
   'EPOCH_BUMP',
   'BOARD_SUPERSEDE',
   'ENGINE_STOPPED',
@@ -86,6 +88,36 @@ export interface CreateEngineParams {
   initialEnergy: number;
 }
 
+function sanitizeContentParts(value: unknown): ContentPart[] {
+  if (!Array.isArray(value)) return [];
+  const parts: ContentPart[] = [];
+  for (const raw of value.slice(0, 6)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const part = raw as Record<string, unknown>;
+    if (part.type === 'text' && typeof part.text === 'string') {
+      parts.push({ type: 'text', text: part.text });
+    } else if (part.type === 'image_url' && part.image_url && typeof part.image_url === 'object') {
+      const image = part.image_url as Record<string, unknown>;
+      if (typeof image.url !== 'string' || !image.url) continue;
+      const detail = image.detail === 'auto' || image.detail === 'low' || image.detail === 'high' ? image.detail : undefined;
+      parts.push({ type: 'image_url', image_url: { url: image.url, ...(detail ? { detail } : {}) },
+        ...(typeof part.label === 'string' ? { label: part.label } : {}), ...(typeof part.mimeType === 'string' ? { mimeType: part.mimeType } : {}) });
+    } else if (part.type === 'input_audio' && part.input_audio && typeof part.input_audio === 'object') {
+      const audio = part.input_audio as Record<string, unknown>;
+      if (typeof audio.data !== 'string' || (audio.format !== 'wav' && audio.format !== 'mp3')) continue;
+      parts.push({ type: 'input_audio', input_audio: { data: audio.data, format: audio.format }, ...(typeof part.label === 'string' ? { label: part.label } : {}) });
+    } else if (part.type === 'asset_ref' && part.asset && typeof part.asset === 'object') {
+      const asset = part.asset as Record<string, unknown>;
+      if (typeof asset.id !== 'string' || !asset.id.trim() || !['image', 'audio', 'file'].includes(String(asset.kind))) continue;
+      const ref: AssetRef = { id: asset.id.trim(), kind: asset.kind as AssetRef['kind'] };
+      for (const key of ['mimeType', 'label', 'url'] as const) if (typeof asset[key] === 'string') ref[key] = asset[key] as string;
+      if (typeof asset.byteLength === 'number' && Number.isFinite(asset.byteLength) && asset.byteLength >= 0) ref.byteLength = asset.byteLength;
+      parts.push({ type: 'asset_ref', asset: ref });
+    }
+  }
+  return parts;
+}
+
 export interface FluxServerOptions {
   engine?: FluxEngine;
   createEngine?: (params: CreateEngineParams) => FluxEngine;
@@ -117,7 +149,8 @@ function createIdleSnapshot(): EngineSnapshot {
     isQuiescent: true,
     isStopped: false,
     activeThoughts: [],
-    sleepingThoughts: [],
+    archivedFibers: [],
+    pendingJoins: [],
     queuedThoughts: [],
     inFlightTools: [],
     energyLedger: {
@@ -259,7 +292,7 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
           enableQuiescenceGuard: true,
           unlimitedEnergy: true,
         },
-        scenarios: [{ id: 's2', label: 'v2.0 弹性 Fiber 全景剧本（父子并跑 + 休眠唤醒 + 热转向护栏）' }],
+        scenarios: [{ id: 's2', label: 'v2.0 弹性 Fiber 全景剧本（父子并跑 + 即释汇聚 Fork + 热转向护栏）' }],
       };
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(payload));
@@ -275,7 +308,7 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
     res.end(JSON.stringify({ error: 'Method Not Allowed' }));
   });
 
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+  const wss = new WebSocketServer({ server: httpServer, path: '/ws', maxPayload: 16 * 1024 * 1024 });
 
   const sendTo = (ws: WebSocket, msg: WsServerMessage): void => {
     if (ws.readyState === WebSocket.OPEN) {
@@ -440,8 +473,9 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
 
     if (msg.type === 'start') {
       const prompt = typeof msg.prompt === 'string' ? msg.prompt.trim() : '';
-      if (!prompt) {
-        sendTo(ws, { type: 'error', message: '"start" requires a non-empty prompt.' });
+      const parts = sanitizeContentParts(msg.parts);
+      if (!prompt && !parts.length) {
+        sendTo(ws, { type: 'error', message: '"start" requires a prompt or valid content parts.' });
         return;
       }
 
@@ -464,7 +498,7 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
         currentScenario = scenario;
         currentTimeScale = timeScale;
         bindEngine(engine, true, mode);
-        if (!engine.getStatus().rootIntentId) engine.startIntent(prompt, initialEnergy);
+        if (!engine.getStatus().rootIntentId) engine.startIntent(prompt, parts.length ? { energy: initialEnergy, parts } : initialEnergy);
         scheduleSnapshotBroadcast(true);
       } catch (err) {
         sendTo(ws, { type: 'error', message: err instanceof Error ? err.message : String(err) });
@@ -488,8 +522,9 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
 
     if (msg.type === 'impulse') {
       const text = typeof msg.text === 'string' ? msg.text.trim() : '';
-      if (!text) {
-        sendTo(ws, { type: 'error', message: '"impulse" requires a non-empty text.' });
+      const parts = sanitizeContentParts(msg.parts);
+      if (!text && !parts.length) {
+        sendTo(ws, { type: 'error', message: '"impulse" requires text or valid content parts.' });
         return;
       }
 
@@ -503,7 +538,7 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
 
       const energy =
         typeof msg.energy === 'number' && Number.isFinite(msg.energy) ? msg.energy : undefined;
-      currentEngine.injectUserInput(text, energy);
+      currentEngine.injectUserInput(text, parts.length ? { energy, parts } : energy);
       return;
     }
 
