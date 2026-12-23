@@ -4,10 +4,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { FluxEngine } from './engine.js';
-import { MockScenarioProvider, OpenAICompatProvider, Sprint2ScenarioProvider } from './llm.js';
+import { MockScenarioProvider, OpenAICompatProvider, installMockImpulses } from './llm.js';
 import { createProdSlowQueryResonanceRule } from './resonance.js';
-import { clampTimeScale, createDefaultTools } from './tools.js';
-import { createWorkspaceTools } from './workspace-tools.js';
+import { clampTimeScale, createDefaultTools, ToolRegistry } from './tools.js';
 import type {
   EngineSnapshot,
   LLMProvider,
@@ -16,7 +15,33 @@ import type {
   WsServerMessage,
 } from './types.js';
 
+export function loadDotEnv(filePath?: string): boolean {
+  const candidates = filePath === undefined
+    ? [path.resolve(process.cwd(), '.env'), path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.env')]
+    : [filePath];
+  const source = candidates.find(candidate => fs.existsSync(candidate));
+  if (!source) return false;
+
+  const content = fs.readFileSync(source, 'utf8').replace(/^\uFEFF/, '');
+  for (const raw of content.split(/\r?\n/)) {
+    const line = raw.trim().replace(/^export\s+/, '');
+    if (!line || line.startsWith('#')) continue;
+    const separator = line.indexOf('=');
+    if (separator < 1) continue;
+    const key = line.slice(0, separator).trim();
+    if (!key || process.env[key]) continue;
+    let value = line.slice(separator + 1).trim();
+    if (value.length >= 2 && (value[0] === '"' || value[0] === "'") && value.endsWith(value[0])) {
+      value = value.slice(1, -1);
+    }
+    process.env[key] = value;
+  }
+  return true;
+}
+
 const IMMEDIATE_SNAPSHOT_EVENTS = new Set<TraceEventType>([
+  'FIBER_SLEEP',
+  'FIBER_WAKE',
   'EPOCH_BUMP',
   'BOARD_SUPERSEDE',
   'ENGINE_STOPPED',
@@ -24,6 +49,7 @@ const IMMEDIATE_SNAPSHOT_EVENTS = new Set<TraceEventType>([
 ]);
 
 const THROTTLED_SNAPSHOT_EVENTS = new Set<TraceEventType>([
+  'FIBER_STEP',
   'THOUGHT_START',
   'THOUGHT_DIE',
   'THOUGHT_ERROR',
@@ -51,28 +77,6 @@ const MIME_TYPES: Record<string, string> = {
   '.ico': 'image/x-icon',
 };
 
-function loadDotEnv(filePath = path.resolve(process.cwd(), '.env')): void {
-  if (!fs.existsSync(filePath)) return;
-  const content = fs.readFileSync(filePath, 'utf8');
-  for (const rawLine of content.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const eqIdx = line.indexOf('=');
-    if (eqIdx <= 0) continue;
-    const key = line.slice(0, eqIdx).trim();
-    let value = line.slice(eqIdx + 1).trim();
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value.slice(1, -1);
-    }
-    if (key && process.env[key] === undefined) {
-      process.env[key] = value;
-    }
-  }
-}
-
 export interface CreateEngineParams {
   prompt: string;
   mode: 'mock' | 'live';
@@ -88,7 +92,7 @@ export interface FluxServerOptions {
   port?: number;
   host?: string;
   publicDir?: string;
-  workspaceRoot?: string;
+  tools?: ToolRegistry;
   snapshotThrottleMs?: number;
   traceFilePath?: string | null;
   quiet?: boolean;
@@ -113,6 +117,7 @@ function createIdleSnapshot(): EngineSnapshot {
     isQuiescent: true,
     isStopped: false,
     activeThoughts: [],
+    sleepingThoughts: [],
     queuedThoughts: [],
     inFlightTools: [],
     energyLedger: {
@@ -150,7 +155,6 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
     'public'
   );
   const publicDir = path.resolve(options.publicDir ?? defaultPublicDir);
-  const workspaceRoot = path.resolve(options.workspaceRoot ?? process.cwd());
   const snapshotThrottleMs = Math.max(20, options.snapshotThrottleMs ?? 100);
   const traceFilePath = options.traceFilePath === undefined ? 'trace.jsonl' : options.traceFilePath;
   const quiet = options.quiet === true;
@@ -248,17 +252,14 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
         defaultModel,
         defaultTimeScale: 6,
         timeScaleRange: { min: 0.5, max: 10 },
-        liveTools: ['ws_list_files', 'ws_read_file', 'ws_search_text', 'ws_write_report'],
+        liveTools: options.tools?.listDescriptors().map(t => t.name) ?? [],
         liveDefaults: {
           timeoutMs: Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : 90000,
           toolDedupTtlMs: 60_000,
           enableQuiescenceGuard: true,
           unlimitedEnergy: true,
         },
-        scenarios: [
-          { id: 's2', label: 'Sprint 2 完整剧本（单飞 + 写拦截 + 联想唤醒）' },
-          { id: 's1', label: 'Sprint 1 基础剧本（并发分叉 + 过时拦截）' },
-        ],
+        scenarios: [{ id: 's2', label: 'v2.0 弹性 Fiber 全景剧本（父子并跑 + 休眠唤醒 + 热转向护栏）' }],
       };
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(payload));
@@ -334,42 +335,38 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
 
   const createProvider = (
     mode: 'mock' | 'live',
-    scenario: 's1' | 's2',
     timeScale: number
   ): LLMProvider => {
     if (mode === 'live') {
       if (!process.env.LLM_API_KEY || !process.env.LLM_API_KEY.trim()) {
-        throw new Error('LLM_API_KEY is required when mode="live". Configure .env first.');
+        throw new Error('LLM_API_KEY is required when mode="live".');
       }
       return new OpenAICompatProvider();
     }
-    if (scenario === 's2') {
-      return new Sprint2ScenarioProvider({ timeScale });
-    }
+
     return new MockScenarioProvider({ timeScale });
   };
 
   const createDefaultEngine = ({
-    mode, scenario, timeScale, unlimitedEnergy,
+    mode, timeScale, unlimitedEnergy,
   }: CreateEngineParams): FluxEngine => {
-    const provider = createProvider(mode, scenario, timeScale);
+    const provider = createProvider(mode, timeScale);
     const toolDedupTtlMs =
       mode === 'live' ? 60_000 : Math.max(5000, Math.round(5000 * timeScale));
     const scaledSurfaceDedupWindow = Math.max(8000, Math.round(8000 * timeScale));
     const tools =
       mode === 'live'
-        ? createWorkspaceTools({ rootDir: workspaceRoot })
+        ? options.tools ?? new ToolRegistry()
         : createDefaultTools({ timeScale });
     const resonanceRules =
       mode === 'mock' ? [createProdSlowQueryResonanceRule({ triggerEnergy: 30 })] : [];
 
-    return new FluxEngine({
+    const engine = new FluxEngine({
       provider,
       tools,
       maxSessionEnergy: options.maxSessionEnergy ?? 500,
       unlimitedEnergy,
       autoReplenishOnIdle: mode === 'live',
-      preserveSerialRelayEnergy: mode === 'live',
       resonanceEnergyPool: options.resonanceEnergyPool ?? 120,
       resonanceRules,
       enableQuiescenceGuard: mode === 'live',
@@ -378,6 +375,8 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
       traceFilePath,
       quiet,
     });
+    if (mode === 'mock') installMockImpulses(engine);
+    return engine;
   };
 
   const releaseEngine = (): void => {
@@ -447,7 +446,7 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
       }
 
       const mode: 'mock' | 'live' = msg.mode === 'live' ? 'live' : 'mock';
-      const scenario: 's1' | 's2' = msg.scenario === 's2' ? 's2' : 's1';
+      const scenario: 's1' | 's2' = msg.scenario === 's1' ? 's1' : 's2';
       const timeScale = mode === 'mock' ? clampTimeScale(msg.timeScale) : 1;
       const unlimitedEnergy =
         typeof msg.unlimitedEnergy === 'boolean'

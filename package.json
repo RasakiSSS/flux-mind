@@ -1,7 +1,7 @@
 {
   "name": "flux-mind",
-  "version": "1.4.0",
-  "description": "Leaderless, one-shot, full-duplex interruptible consciousness-stream Agent runtime kernel",
+  "version": "2.0.0",
+  "description": "Elastic-lifespan Fiber microkernel with parallel delegation and interruptible tool calls",
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -9,17 +9,9 @@
     "typecheck": "tsc --noEmit",
     "demo:mock": "tsx src/demo-mock.ts",
     "demo:live": "tsx src/demo-live.ts",
-    "demo:s2": "tsx src/demo-sprint2.ts",
-    "test:s3": "tsx src/test-sprint3.ts",
-    "test:s4": "tsx src/test-sprint4.ts",
-    "test:s5": "tsx src/test-sprint5.ts",
-    "test:hotfix": "tsx src/test-hotfix.ts",
-    "test:v1.1": "tsx src/test-v1.1.ts",
-    "test:v1.2": "tsx src/test-v1.2.ts",
-    "test:v1.3": "tsx src/test-v1.3.ts",
-    "test": "npm run build && tsc --noEmit && node --check public/app.js && npm run demo:mock && npm run demo:s2 && npm run test:s3 && npm run test:s4 && npm run test:s5 && npm run test:hotfix && npm run test:v1.1 && npm run test:v1.2 && npm run test:v1.3 && npm run test:v1.4",
-    "server": "tsx src/server.ts",
-    "test:v1.4": "tsx src/test-v1.4.ts"
+    "test:v2": "tsx src/test-v2.ts",
+    "test": "npm run build && tsc --noEmit && node --check public/app.js && npm run demo:mock && npm run test:v2",
+    "server": "tsx src/server.ts"
   },
   "dependencies": {
     "ws": "^8.18.0"
@@ -40,10 +32,6 @@
     "./devtools": {
       "types": "./dist/server.d.ts",
       "import": "./dist/server.js"
-    },
-    "./workspace-tools": {
-      "types": "./dist/workspace-tools.d.ts",
-      "import": "./dist/workspace-tools.js"
     }
   },
   "files": [

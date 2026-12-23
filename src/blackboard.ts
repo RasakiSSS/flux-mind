@@ -56,6 +56,8 @@ function cloneEntry(entry: BlackboardEntry): BlackboardEntry {
 
 export class Blackboard {
   private epoch = 1;
+  private writeSeq = 0;
+  private readonly entrySeqMap = new Map<string, number>();
   private seq = 0;
   private readonly halfLifeMs: number;
   private readonly salienceFloor: number;
@@ -107,16 +109,35 @@ export class Blackboard {
 
     this.entries.length = 0;
     this.entryMap.clear();
+    this.writeSeq = 0;
+    this.entrySeqMap.clear();
     this.supersededIds.clear();
     for (const [id, entry] of restored) {
       this.entries.push(entry);
       this.entryMap.set(id, entry);
+      this.entrySeqMap.set(id, ++this.writeSeq);
     }
     for (const id of state.supersededIds) {
       if (this.entryMap.has(id)) this.supersededIds.add(id);
     }
     this.epoch = state.epoch;
     this.seq = Math.max(Number.isFinite(state.seq) ? Math.floor(state.seq) : 0, maxNumericBbId);
+  }
+
+  getLatestWriteSeq(): number {
+    return this.writeSeq;
+  }
+
+  getEntriesSince(afterSeq: number): Array<{ seq: number; entry: BlackboardEntry }> {
+    const result = [];
+    for (let i = Math.max(0, Math.floor(afterSeq)); i < this.entries.length; i++) {
+      const entry = this.entries[i]!;
+      const seq = this.entrySeqMap.get(entry.id)!;
+      if (seq > afterSeq && !this.isSuperseded(entry.id)) {
+        result.push({ seq, entry: cloneEntry(entry) });
+      }
+    }
+    return result;
   }
 
   getHalfLifeMs(): number {
@@ -205,6 +226,8 @@ export class Blackboard {
 
     this.entries.push(entry);
     this.entryMap.set(entry.id, entry);
+    this.writeSeq += 1;
+    this.entrySeqMap.set(entry.id, this.writeSeq);
 
     if (supersedes) {
       for (const targetId of supersedes) {

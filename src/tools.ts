@@ -196,8 +196,8 @@ export function createDefaultTools(options: DefaultToolsOptions = {}): ToolRegis
   });
 
   registry.register({
-    name: 'apply_index_ddl',
-    description: '【写操作】在指定环境数据库执行 Online DDL 补建索引，具有真实环境副作用，须基于最新 epoch 决策',
+    name: 'execute_ddl',
+    description: '【写操作】在指定环境数据库执行 Online DDL 补建索引，仅模拟写入，须基于最新 epoch 决策',
     effect: 'write',
     parametersSchema: {
       type: 'object',

@@ -836,6 +836,11 @@ body {
   border: 1.5px solid var(--cyan);
   box-shadow: 0 0 6px var(--cyan);
 }
+.swatch.sleeping {
+  background: rgba(129, 140, 248, 0.22);
+  border: 1.5px dashed #818cf8;
+  box-shadow: 0 0 6px rgba(129, 140, 248, 0.65);
+}
 .swatch.dead {
   background: rgba(100, 116, 139, 0.18);
   border: 1.5px dashed var(--slate);
@@ -928,6 +933,23 @@ body {
   animation: svgPulse 1.5s infinite ease-out;
   transform-box: fill-box;
   transform-origin: center;
+}
+
+.dag-node.thought-sleeping .node-rect {
+  fill: #131836;
+  stroke: #818cf8;
+  stroke-width: 1.9px;
+  stroke-dasharray: 6 3;
+  filter: url(#glow-resonance);
+}
+
+.dag-node.thought-sleeping .pulse-ring {
+  fill: none;
+  stroke: #818cf8;
+  stroke-width: 1.5px;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: sleepBreathe 2.4s ease-in-out infinite;
 }
 
 .dag-node.thought-dead {
@@ -1076,6 +1098,10 @@ body {
 
 .dag-edge.edge-spawn {
   stroke: #38bdf8;
+}
+.dag-edge.edge-wake {
+  stroke: #a78bfa;
+  stroke-dasharray: 5 4;
 }
 .dag-edge.edge-tool {
   stroke: var(--amber);
@@ -1568,6 +1594,12 @@ body {
   word-break: break-word;
 }
 
+.ev-FIBER_STEP { border-left-color: #38bdf8; }
+.ev-FIBER_STEP .trace-type { color: #7dd3fc; }
+.ev-FIBER_SLEEP { border-left-color: #818cf8; background: rgba(129, 140, 248, 0.1); }
+.ev-FIBER_SLEEP .trace-type { color: #a5b4fc; }
+.ev-FIBER_WAKE { border-left-color: var(--purple); background: rgba(192, 132, 252, 0.1); }
+.ev-FIBER_WAKE .trace-type { color: #d8b4fe; }
 .ev-THOUGHT_START { border-left-color: var(--cyan); }
 .ev-THOUGHT_START .trace-type { color: var(--cyan); }
 .ev-THOUGHT_DIE { border-left-color: var(--slate); }
@@ -1633,6 +1665,11 @@ body {
 @keyframes svgPulse {
   0% { opacity: 0.85; transform: scale(1); }
   100% { opacity: 0; transform: scale(1.12); }
+}
+
+@keyframes sleepBreathe {
+  0%, 100% { opacity: 0.25; transform: scale(0.99); }
+  50% { opacity: 0.85; transform: scale(1.04); }
 }
 
 @keyframes spin {

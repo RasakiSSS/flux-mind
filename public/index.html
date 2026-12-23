@@ -30,8 +30,7 @@
         <div id="scenario-wrap" class="control-select-wrap">
           <label class="ctrl-label" for="scenario-select">剧本</label>
           <select id="scenario-select" class="hud-select">
-            <option value="s2" selected>Sprint 2 完整剧本</option>
-            <option value="s1">Sprint 1 基础剧本</option>
+            <option value="s2" selected>v2.0 弹性 Fiber 全景剧本</option>
           </select>
         </div>
 
@@ -181,12 +180,13 @@
         </div>
 
         <div class="dag-legend">
-          <span class="legend-item"><i class="swatch running"></i>活跃念头</span>
-          <span class="legend-item"><i class="swatch dead"></i>已释放(父死)</span>
+          <span class="legend-item"><i class="swatch running"></i>活跃 Fiber</span>
+          <span class="legend-item"><i class="swatch sleeping"></i>💤 休眠挂起</span>
+          <span class="legend-item"><i class="swatch dead"></i>完结(草稿GC)</span>
           <span class="legend-item"><i class="swatch tool"></i>异步工具</span>
           <span class="legend-item"><i class="swatch dedup"></i>单飞合并</span>
           <span class="legend-item"><i class="swatch write-block"></i>写拦截</span>
-          <span class="legend-item"><i class="swatch resonance"></i>联想唤醒</span>
+          <span class="legend-item"><i class="swatch resonance"></i>联想/唤醒</span>
           <span class="legend-item"><i class="swatch epoch"></i>Epoch冲击波</span>
         </div>
 
@@ -304,7 +304,7 @@
           <div class="sub-toolbar">
             <select id="trace-filter-select" class="hud-select compact">
               <option value="ALL">全部事件 (ALL)</option>
-              <option value="THOUGHT">念头生命周期 (THOUGHT_*)</option>
+              <option value="THOUGHT">Fiber 生命周期 (FIBER_* / THOUGHT_*)</option>
               <option value="TOOL">工具与安全护栏 (TOOL_*)</option>
               <option value="BOARD">黑板与记忆手术 (BOARD_*)</option>
               <option value="EPOCH_RESONANCE">Epoch · 联想 · 手动掐断</option>

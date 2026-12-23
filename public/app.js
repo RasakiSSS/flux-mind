@@ -22,22 +22,22 @@ const MODE_PRESETS = {
     ],
   },
   live: {
-    defaultPrompt: '并行分析当前 flux-mind 项目的核心模块结构与并发安全机制',
+    defaultPrompt: '并行构思一部近现代江南水乡少年冒险小说的世界观、核心人物与前三章详细大纲，主线统筹汇总',
     capsules: [
       {
-        label: '⚡ 别看 public，只聚焦 src 内核与能量守恒',
-        impulse: '先别看前端 public 目录，只聚焦 src 里的内核与能量守恒逻辑',
-        title: '实时插话缩小源码分析范围',
+        label: '⚡ 主角团加入一位懂机关术的少女',
+        impulse: '把主角团扩充为三人组，加入一位精通风水与木工机关术的船家少女！',
+        title: '实时插话触发 Epoch++，在途多步 Fiber 步间热感知新设定',
       },
       {
-        label: '🛡 严禁写报告文件，直接总结',
-        impulse: '严禁写报告文件，直接在对话里总结即可',
-        title: '触发 Epoch 升级并约束 ws_write_report 写操作护栏',
+        label: '🧭 先别写正文，只输出分章冲突与伏笔表',
+        impulse: '先不要展开正文描写，收敛成结构化的分章核心冲突与暗线伏笔对照表即可',
+        title: '中途热转向收束交付目标，零浪费保留已落板的设定事实',
       },
       {
-        label: '📝 写入分析报告 reports/arch-audit.md',
-        impulse: '请整理一份架构分析报告写入 reports/arch-audit.md',
-        title: '测试真实工作区沙箱写报告工具 ws_write_report',
+        label: '✨ 延续当前黑板设定，正式写出第一章正文',
+        impulse: '非常棒！请严格承接当前黑板上的蓝图与人物设定，正式写出第一章完整正文',
+        title: '静默后无缝延续黑板记忆推进长文创作',
       },
     ],
   },
@@ -341,9 +341,10 @@ function handleServerMessage(msg) {
 function applySnapshot(snapshot) {
   const prevEpoch = state.epoch;
   state.snapshot = snapshot;
+  const sleepingT = snapshot.sleepingThoughts?.length ?? 0;
   state.epoch = snapshot.epoch ?? 1;
   state.hasStarted = Boolean(snapshot.rootIntentId);
-  state.isActive = state.hasStarted && !snapshot.isQuiescent;
+  state.isActive = state.hasStarted && (!snapshot.isQuiescent || sleepingT > 0);
   state.isStopped = Boolean(snapshot.isStopped) && !state.isActive;
 
   el.epochValue.textContent = `E${state.epoch}`;
@@ -353,11 +354,15 @@ function applySnapshot(snapshot) {
 
   // Engine status pill
   el.engineStatePill.classList.remove('engine-active', 'engine-quiescent', 'engine-stopped');
-  if (state.isActive) {
+  if (!snapshot.isQuiescent && state.hasStarted) {
     el.engineStatePill.classList.add('engine-active');
     const activeT = snapshot.activeThoughts?.length ?? 0;
     const inFlight = snapshot.inFlightTools?.length ?? 0;
-    el.engineStateText.textContent = `ACTIVE 运转中 (T:${activeT} · Tool:${inFlight})`;
+    const sleepPart = sleepingT > 0 ? ` · 💤:${sleepingT}` : '';
+    el.engineStateText.textContent = `ACTIVE 运转中 (F:${activeT}${sleepPart} · Tool:${inFlight})`;
+  } else if (sleepingT > 0 && state.hasStarted) {
+    el.engineStatePill.classList.add('engine-active');
+    el.engineStateText.textContent = `SLEEPING 挂起待唤醒 (💤:${sleepingT})`;
   } else if (state.isStopped) {
     el.engineStatePill.classList.add('engine-stopped');
     el.engineStateText.textContent = 'STOPPED 已手动掐断';
@@ -837,14 +842,19 @@ function applyTraceToGraph(event) {
       addEdge(parentId, childId, 'spawn', edgeLabel, { upgraded });
     }
 
+    const role = d.role ? String(d.role) : '';
     const node = ensureNode(childId, {
       kind: 'thought',
       status: 'queued',
-      label: childId,
+      label: role ? `${childId} · ${truncate(role, 10)}` : childId,
+      role,
+      step: 1,
+      maxSteps: Number(d.maxSteps ?? 12),
       subtitle: truncate(focusPrompt, 24),
       focusPrompt,
       parentId,
       baseEpoch,
+      observedEpoch: baseEpoch,
       epoch: event.epoch,
       energy,
       initialEnergy: energy,
@@ -899,6 +909,7 @@ function applyTraceToGraph(event) {
     if (!id) return;
     const existing = g.nodes.get(id);
     const parentId = event.parentId ? String(event.parentId) : null;
+    const role = String(d.role ?? existing?.role ?? '');
     const col = existing
       ? existing.col
       : parentId && g.nodes.has(parentId)
@@ -907,19 +918,66 @@ function applyTraceToGraph(event) {
     const node = ensureNode(id, {
       kind: 'thought',
       status: 'running',
-      label: id,
+      label: role ? `${id} · ${truncate(role, 10)}` : existing?.label ?? id,
+      role,
+      step: Number(d.step ?? existing?.step ?? 1),
+      maxSteps: Number(d.maxSteps ?? existing?.maxSteps ?? 12),
       subtitle: truncate(d.focusPrompt ?? existing?.focusPrompt ?? '', 24),
       focusPrompt: String(d.focusPrompt ?? existing?.focusPrompt ?? ''),
       parentId: existing?.parentId ?? parentId,
       baseEpoch: Number(d.baseEpoch ?? existing?.baseEpoch ?? event.epoch),
+      observedEpoch: Number(d.observedEpoch ?? d.baseEpoch ?? existing?.observedEpoch ?? event.epoch),
       epoch: event.epoch,
       energy: Number(event.energy ?? existing?.energy ?? 0),
       initialEnergy: Number(event.energy ?? existing?.initialEnergy ?? 0),
       isResonance: existing?.isResonance ?? String(parentId ?? '').startsWith('resonance:'),
-      startedAt: event.timestamp,
+      startedAt: existing?.startedAt ?? event.timestamp,
       col,
     });
     node.traces.push(event);
+    return;
+  }
+
+  if (event.type === 'FIBER_STEP') {
+    const id = String(event.thoughtId ?? '');
+    const node = g.nodes.get(id);
+    if (node) {
+      node.status = 'running';
+      node.step = Number(d.step ?? (node.step || 1) + 1);
+      node.maxSteps = Number(d.maxSteps ?? node.maxSteps ?? 12);
+      node.observedEpoch = Number(d.observedEpoch ?? event.epoch);
+      node.traces.push(event);
+    }
+    return;
+  }
+
+  if (event.type === 'FIBER_SLEEP') {
+    const id = String(event.thoughtId ?? '');
+    const node = g.nodes.get(id);
+    if (node) {
+      node.status = 'sleeping';
+      node.step = Number(d.step ?? node.step ?? 1);
+      node.maxSteps = Number(d.maxSteps ?? node.maxSteps ?? 12);
+      node.sleepReason = String(d.reason ?? event.summary ?? '等待唤醒');
+      node.wakeOnTags = Array.isArray(d.wakeOnTags) ? d.wakeOnTags : [];
+      node.waitForFibers = Array.isArray(d.waitForFibers) ? d.waitForFibers : [];
+      node.traces.push(event);
+    }
+    return;
+  }
+
+  if (event.type === 'FIBER_WAKE') {
+    const id = String(event.thoughtId ?? '');
+    const node = g.nodes.get(id);
+    if (node) {
+      node.status = 'running';
+      node.wakeReason = String(d.wakeReason ?? event.summary ?? '');
+      node.traces.push(event);
+    }
+    const wokenBy = d.wokenBy ? String(d.wokenBy) : '';
+    if (id && wokenBy && wokenBy !== id && g.nodes.has(wokenBy) && g.nodes.has(id)) {
+      addEdge(wokenBy, id, 'wake', '🔔 唤醒');
+    }
     return;
   }
 
@@ -931,7 +989,9 @@ function applyTraceToGraph(event) {
       node.status = 'dead';
       node.wasStopped = Boolean(d.stopped);
       node.hasError = Boolean(d.error) || Boolean(node.hasError);
-      node.durationMs = Number(d.durationMs ?? 0);
+      node.durationMs = Number(d.durationMs ?? (node.startedAt ? Math.max(0, event.timestamp - node.startedAt) : 0));
+      node.stepsExecuted = Number(d.stepsExecuted ?? node.step ?? 1);
+      node.scratchpadClearedMessages = Number(d.scratchpadClearedMessages ?? 0);
       node.initialEnergy = Number(d.initialEnergy ?? node.initialEnergy ?? 0);
       node.thinkCost = Number(d.thinkCost ?? 10);
       node.remainingEnergy = Number(d.remainingEnergy ?? 0);
@@ -980,7 +1040,7 @@ function applyTraceToGraph(event) {
       if (node.kind === 'tool' && node.status === 'running') {
         node.status = 'stopped';
         node.traces.push(event);
-      } else if (node.kind === 'thought' && node.status === 'queued') {
+      } else if (node.kind === 'thought' && (node.status === 'queued' || node.status === 'sleeping')) {
         node.status = 'stopped';
         node.wasStopped = true;
         node.traces.push(event);
@@ -1052,7 +1112,8 @@ function applyTraceToGraph(event) {
 
   if (event.type === 'TOOL_DONE') {
     const dispatchId = String(d.dispatchId ?? '');
-    const relayId = String(d.relayThoughtId ?? event.thoughtId ?? '');
+    const originId = String(d.originThoughtId ?? event.thoughtId ?? '');
+    const relayId = d.relayThoughtId ? String(d.relayThoughtId) : '';
     const toolNodeId = g.toolNodeByDispatchId.get(dispatchId);
     const toolNode = toolNodeId ? g.nodes.get(toolNodeId) : undefined;
 
@@ -1066,7 +1127,7 @@ function applyTraceToGraph(event) {
       toolNode.traces.push(event);
     }
 
-    if (relayId) {
+    if (relayId && relayId !== originId) {
       const relayCol = (toolNode?.col ?? getMaxGraphCol()) + 1;
       const relayNode = ensureNode(relayId, {
         kind: 'thought',
@@ -1074,7 +1135,7 @@ function applyTraceToGraph(event) {
         label: relayId,
         subtitle: `接力 ${d.toolName ?? ''}`,
         focusPrompt: '',
-        parentId: String(d.originThoughtId ?? ''),
+        parentId: originId,
         baseEpoch: Number(d.relayEpoch ?? event.epoch),
         epoch: event.epoch,
         energy: Number(d.relayEnergy ?? event.energy ?? 0),
@@ -1092,6 +1153,8 @@ function applyTraceToGraph(event) {
           `${d.dedupMode ? '复用' : '接力'} E=${d.relayEnergy ?? ''}`
         );
       }
+    } else if (originId) {
+      attachTraceToNode(originId, event);
     }
     return;
   }
@@ -1100,16 +1163,17 @@ function applyTraceToGraph(event) {
     const originId = String(d.originThoughtId ?? event.thoughtId ?? '');
     const origin = g.nodes.get(originId);
     const reviewId = String(d.reviewThoughtId ?? '');
+    const staleEpoch = d.observedEpoch ?? d.parentBaseEpoch ?? '?';
     const blockedId = `blocked_write_${originId}_${event.elapsedMs}`;
     const col = (origin?.col ?? 1) + 1;
 
     const node = ensureNode(blockedId, {
       kind: 'tool_blocked',
       label: `🛡 ${d.toolName ?? 'write_tool'}`,
-      subtitle: `写拦截 E${d.parentBaseEpoch}<E${d.currentEpoch}`,
+      subtitle: `写拦截 E${staleEpoch}<E${d.currentEpoch}`,
       toolName: String(d.toolName ?? ''),
       args: d.args ?? {},
-      parentBaseEpoch: d.parentBaseEpoch,
+      parentBaseEpoch: staleEpoch,
       currentEpoch: d.currentEpoch,
       energy: Number(d.allocatedEnergy ?? event.energy ?? 0),
       reviewThoughtId: reviewId,
@@ -1391,6 +1455,7 @@ function renderDag() {
 
     const markerMap = {
       spawn: 'url(#arrow-cyan)',
+      wake: 'url(#arrow-purple)',
       tool: 'url(#arrow-amber)',
       dedup: 'url(#arrow-blue)',
       blocked: 'url(#arrow-red)',
@@ -1485,6 +1550,8 @@ function buildNodeSvg(node) {
       classes.push('thought-evicted');
     } else if (node.status === 'stopped' || node.wasStopped) {
       classes.push('thought-dead', 'thought-stopped');
+    } else if (node.status === 'sleeping') {
+      classes.push('thought-sleeping');
     } else {
       classes.push(node.status === 'dead' ? 'thought-dead' : 'thought-running');
     }
@@ -1514,8 +1581,8 @@ function buildNodeSvg(node) {
     'data-node-id': node.id,
   });
 
-  // Pulse halo for active running thoughts
-  if (node.kind === 'thought' && node.status === 'running') {
+  // Pulse halo for active running or sleeping fibers
+  if (node.kind === 'thought' && (node.status === 'running' || node.status === 'sleeping')) {
     g.appendChild(
       svgEl('rect', {
         x: -3,
@@ -1558,8 +1625,10 @@ function buildNodeSvg(node) {
 
     // Top-right badge (Epoch / Energy / Spinner)
     if (node.kind === 'thought') {
+      const stepTag = `S${node.stepsExecuted ?? node.step ?? 1}`;
       const eBadge = state.isUnlimitedEnergy ? '∞' : (node.initialEnergy ?? node.energy ?? 0);
-      const metaText = `E=${eBadge} · E${node.baseEpoch ?? node.epoch ?? 1}`;
+      const ep = node.observedEpoch ?? node.baseEpoch ?? node.epoch ?? 1;
+      const metaText = state.isUnlimitedEnergy ? `${stepTag} · E${ep}` : `${stepTag} · E=${eBadge}`;
       const meta = svgEl('text', {
         x: node.w - 10,
         y: 19,
@@ -1600,21 +1669,26 @@ function buildNodeSvg(node) {
         foot.textContent = `⊘ 僵尸淘汰 (滞后 ${node.evictedLag ?? 2}E)`;
       } else if (node.status === 'stopped') {
         foot.setAttribute('fill', '#fbbf24');
-        foot.textContent = '⏹ 排队已取消（手动掐断）';
+        foot.textContent = '⏹ 已取消（手动掐断）';
       } else if (node.wasStopped) {
         foot.setAttribute('fill', '#fbbf24');
-        foot.textContent = `⏹ 已手动掐断 (${node.durationMs ?? 0}ms)`;
+        foot.textContent = `⏹ 已手动掐断 (S${node.step ?? 1})`;
       } else if (node.hasError) {
         foot.setAttribute('fill', '#fb7185');
         foot.textContent = `⚠ 故障隔离 (${node.durationMs ?? 0}ms)`;
+      } else if (node.status === 'sleeping') {
+        foot.setAttribute('fill', '#a5b4fc');
+        foot.textContent = `💤 休眠: ${truncate(node.sleepReason || '等待唤醒', 15)}`;
       } else if (node.status === 'dead') {
         foot.setAttribute('fill', '#94a3b8');
-        foot.textContent = state.isUnlimitedEnergy
-          ? `${node.durationMs ?? 0}ms · 已释放`
-          : `${node.durationMs ?? 0}ms · 已释放 (alloc:${node.allocatedEnergy ?? 0})`;
+        const stepsDone = node.stepsExecuted ?? node.step ?? 1;
+        const gcCount = node.scratchpadClearedMessages ?? 0;
+        foot.textContent = `${stepsDone}步完结 · 草稿GC(${gcCount}条)`;
       } else {
         foot.setAttribute('fill', node.isResonance ? '#d8b4fe' : '#22d3ee');
-        foot.textContent = node.isResonance ? '✦ 联想唤醒推理中…' : '● 活跃单轮推理中…';
+        foot.textContent = node.isResonance
+          ? `✦ 联想唤醒 Step ${node.step ?? 1}…`
+          : `● Step ${node.step ?? 1}/${node.maxSteps ?? 12} 推理中…`;
       }
     } else if (node.kind === 'tool') {
       if (node.status === 'stopped') {
@@ -1629,7 +1703,9 @@ function buildNodeSvg(node) {
       }
     } else if (node.kind === 'tool_blocked') {
       foot.setAttribute('fill', '#fb7185');
-      foot.textContent = `拦截降级 → ${node.reviewThoughtId ?? '复核'}`;
+      foot.textContent = node.reviewThoughtId
+        ? `拦截降级 → ${node.reviewThoughtId}`
+        : `步间拦截 · 热转向 E${node.currentEpoch ?? ''}`;
     } else if (node.kind === 'impulse') {
       foot.setAttribute('fill', '#fde68a');
       foot.textContent = state.isUnlimitedEnergy
@@ -1813,23 +1889,38 @@ function renderInspector(nodeId) {
   if (node.kind === 'thought') {
     const statusLabel =
       node.status === 'stopped'
-        ? '排队已取消（手动掐断）'
+        ? '已取消（手动掐断）'
         : node.wasStopped
-          ? `已手动掐断 (${node.durationMs ?? 0}ms)`
-          : node.status === 'dead'
-            ? `已销毁 (${node.durationMs ?? 0}ms)`
-            : '运行中';
+          ? `已手动掐断 (Step ${node.step ?? 1})`
+          : node.status === 'sleeping'
+            ? `💤 休眠挂起 (${escapeHtml(node.sleepReason || '等待唤醒')})`
+            : node.status === 'dead'
+              ? `已完结 (${node.stepsExecuted ?? node.step ?? 1} 步 · 草稿已 GC ${node.scratchpadClearedMessages ?? 0} 条)`
+              : `运行中 (Step ${node.step ?? 1}/${node.maxSteps ?? 12})`;
     const energyFlow = state.isUnlimitedEnergy
       ? '∞ 无限能量模式（无思考扣费与预算上限）'
       : node.status === 'dead'
-        ? `E_in=${node.initialEnergy ?? 0} → C_think(${node.thinkCost ?? 10}) → E_rem=${node.remainingEnergy ?? 0} → alloc=${node.allocatedEnergy ?? 0}`
+        ? `E_in=${node.initialEnergy ?? 0} → C_think(${node.thinkCost ?? 10}/步) → E_rem=${node.remainingEnergy ?? 0}`
         : `当前能量 E=${node.energy ?? 0}（推理中）`;
+    const waitInfo =
+      node.status === 'sleeping' && (node.waitForFibers?.length || node.wakeOnTags?.length)
+        ? `<div class="inspector-kv"><span>唤醒条件: <strong>${escapeHtml(
+            [
+              node.waitForFibers?.length ? `等待 Fiber [${node.waitForFibers.join(', ')}]` : '',
+              node.wakeOnTags?.length ? `监听标签 [${node.wakeOnTags.join(', ')}]` : '',
+            ]
+              .filter(Boolean)
+              .join(' · ')
+          )}</strong></span></div>`
+        : '';
     leftHtml = `
       <div class="inspector-kv">
         <span>状态: <strong>${statusLabel}</strong></span>
-        <span>baseEpoch: <strong>E${node.baseEpoch ?? 1}</strong></span>
+        ${node.role ? `<span>角色: <strong>${escapeHtml(node.role)}</strong></span>` : ''}
+        <span>Epoch: <strong>E${node.observedEpoch ?? node.baseEpoch ?? 1}</strong></span>
         <span>parent: <strong>${escapeHtml(node.parentId ?? 'root')}</strong></span>
       </div>
+      ${waitInfo}
       <div class="inspector-kv">
         <span>能量收支: <strong>${escapeHtml(energyFlow)}</strong></span>
       </div>
@@ -2036,7 +2127,9 @@ function tickBlackboardSalienceBars() {
 // ==================== Right Panel: Trace Stream ====================
 function matchesTraceFilter(event, filterValue) {
   if (filterValue === 'ALL') return true;
-  if (filterValue === 'THOUGHT') return event.type.startsWith('THOUGHT_');
+  if (filterValue === 'THOUGHT') {
+    return event.type.startsWith('THOUGHT_') || event.type.startsWith('FIBER_');
+  }
   if (filterValue === 'TOOL') return event.type.startsWith('TOOL_');
   if (filterValue === 'BOARD') return event.type.startsWith('BOARD_');
   if (filterValue === 'EPOCH_RESONANCE') {
@@ -2044,6 +2137,7 @@ function matchesTraceFilter(event, filterValue) {
       event.type === 'EPOCH_BUMP' ||
       event.type === 'IMPULSE_DEDUP' ||
       event.type === 'RESONANCE_FIRE' ||
+      event.type === 'FIBER_WAKE' ||
       event.type === 'ENGINE_STOPPED'
     );
   }
@@ -2192,7 +2286,7 @@ function bindUiEvents() {
     if (el.budgetWrap) el.budgetWrap.style.display = 'inline-flex';
     applyModePresets('live');
     const budgetLabel = state.liveBudget === 'unlimited' ? '∞ 无限能量' : `预算 ${state.liveBudget}`;
-    showToast(`已切换至 Live 模式（模型：${state.config.defaultModel} · ${budgetLabel} · 随时可点 ⏹ 掐断）`, 2800);
+    showToast(`已切换至 Live 弹性 Fiber 模式（模型：${state.config.defaultModel} · ${budgetLabel} · 随时可点 ⏹ 掐断）`, 2800);
   });
 
   el.budgetSelect?.addEventListener('change', () => {

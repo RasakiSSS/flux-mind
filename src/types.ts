@@ -44,8 +44,14 @@ export interface BlackboardWriteInput {
   timestamp?: number;
 }
 
+export type FiberStatus = 'queued' | 'running' | 'waiting_tool' | 'sleeping' | 'dead' | 'stopped' | 'evicted';
+
 export interface ActiveSiblingInfo {
   id: string;
+  role?: string;
+  status: 'running' | 'waiting_tool' | 'sleeping';
+  step: number;
+  maxSteps: number;
   baseEpoch: number;
   energy: number;
   focusPrompt: string;
@@ -54,6 +60,14 @@ export interface ActiveSiblingInfo {
 
 export interface ThoughtPacket {
   id: string;
+  role?: string;
+  observedEpoch: number;
+  step: number;
+  maxSteps: number;
+  status: FiberStatus;
+  sleepReason?: string;
+  wakeOnTags?: string[];
+  waitForFibers?: string[];
   parentId: string | null;
   rootIntentId: string;
   enqueuedEpoch: number;
@@ -66,61 +80,19 @@ export interface ThoughtPacket {
   activeSiblings?: ActiveSiblingInfo[];
 }
 
+export type FiberPacket = ThoughtPacket;
+
 export interface InjectUserInputResult {
   epoch: number;
   deduplicated: boolean;
 }
 
-export type WritableEntryType = Exclude<
-  BlackboardEntryType,
-  'root_intent' | 'user_impulse' | 'pending_tool' | 'surface_log' | 'system_error'
->;
-
-export interface WriteBoardAction {
-  type: 'write_board';
-  entryType: WritableEntryType;
-  content: string;
-  tags: string[];
-  salience?: number;
-  supersedes?: string | string[];
-  fallbackParsed?: boolean;
-}
-
-export interface SpawnAction {
-  type: 'spawn';
-  focusPrompt: string;
-  contextTags: string[];
-  energy: number;
-}
-
-export interface DispatchToolAction {
-  type: 'dispatch_tool';
-  toolName: string;
-  args: Record<string, unknown>;
-  energy: number;
-  relayFocusPrompt: string;
-  relayContextTags?: string[];
-}
-
 export type SurfaceUrgency = 'stream_chunk' | 'milestone' | 'final';
 
-export interface SurfaceAction {
-  type: 'surface';
-  message: string;
-  confidence?: number;
-  tags?: string[];
-  supersedesPrevious?: boolean;
-  urgency?: SurfaceUrgency;
-  fallbackParsed?: boolean;
-}
-
-export type ThoughtAction =
-  | WriteBoardAction
-  | SpawnAction
-  | DispatchToolAction
-  | SurfaceAction;
-
 export type TraceEventType =
+  | 'FIBER_SLEEP'
+  | 'FIBER_WAKE'
+  | 'FIBER_STEP'
   | 'THOUGHT_START'
   | 'THOUGHT_DIE'
   | 'THOUGHT_SPAWN'
@@ -166,17 +138,37 @@ export interface ToolDescriptor {
 }
 
 export interface ToolDefinition extends ToolDescriptor {
-  execute: (args: Record<string, unknown>) => Promise<string>;
+  execute: (args: Record<string, unknown>, signal?: AbortSignal) => Promise<string>;
+}
+
+export interface LLMToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export type ChatMessage =
+  | { role: 'system'; content: string }
+  | { role: 'user'; content: string }
+  | { role: 'assistant'; content: string; toolCalls?: LLMToolCall[] }
+  | { role: 'tool'; toolCallId: string; name: string; content: string };
+
+export interface LLMInferInput {
+  packet: ThoughtPacket;
+  step: number;
+  maxSteps: number;
+  messages: readonly ChatMessage[];
+  tools: ToolDescriptor[];
+}
+
+export interface LLMInferOutput {
+  content: string;
+  toolCalls: LLMToolCall[];
 }
 
 export interface LLMProvider {
   readonly name: string;
-  infer(
-    packet: ThoughtPacket,
-    blackboardSlice: BlackboardEntry[],
-    tools: ToolDescriptor[],
-    signal?: AbortSignal
-  ): Promise<ThoughtAction[]>;
+  inferStep(input: LLMInferInput, signal?: AbortSignal): Promise<LLMInferOutput>;
 }
 
 export interface SurfaceRequest {
@@ -265,6 +257,7 @@ export interface EngineSnapshot {
   isQuiescent: boolean;
   isStopped: boolean;
   activeThoughts: ThoughtPacket[];
+  sleepingThoughts: ThoughtPacket[];
   queuedThoughts: ThoughtPacket[];
   inFlightTools: InFlightToolInfo[];
   energyLedger: EngineEnergyLedger;

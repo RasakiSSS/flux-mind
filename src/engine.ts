@@ -8,24 +8,19 @@ import type {
   BlackboardEntry,
   BlackboardEntryType,
   BlackboardSerializedState,
-  DispatchToolAction,
   EngineEnergyLedger,
   EngineSnapshot,
   InFlightToolInfo,
   InjectUserInputResult,
-  LLMProvider,
+  LLMProvider, ChatMessage, LLMToolCall, ToolDescriptor,
   ResonanceRule,
-  SpawnAction,
-  SurfaceAction,
   SurfaceOutput,
   SurfaceUrgency,
   StopEngineResult,
-  ThoughtAction,
   ThoughtPacket,
   ToolEffect,
   TraceEvent,
   TraceEventType,
-  WriteBoardAction,
 } from './types.js';
 
 const ANSI = {
@@ -48,6 +43,9 @@ const ANSI = {
 } as const;
 
 const EVENT_COLORS: Record<TraceEventType, string> = {
+  FIBER_STEP: ANSI.blue,
+  FIBER_SLEEP: ANSI.yellow,
+  FIBER_WAKE: ANSI.cyan,
   THOUGHT_START: ANSI.cyan,
   THOUGHT_DIE: ANSI.gray,
   THOUGHT_SPAWN: ANSI.blue,
@@ -82,6 +80,7 @@ const CONTROL_PLANE_ENTRY_TYPES = new Set<BlackboardEntryType>([
 ]);
 
 export interface ToolDispatchJob {
+  signal?: AbortSignal;
   dispatchId: string;
   toolName: string;
   args: Record<string, unknown>;
@@ -189,7 +188,7 @@ export class ToolRunner {
     if (cached) {
       const ageMs = now - cached.completedAt;
       if (ageMs <= this.ttlMs && cached.ok) {
-        // Async microtask ensures caller thought completes THOUGHT_DIE before relay spawns.
+        // Use the same asynchronous completion path as an in-flight read.
         queueMicrotask(() => {
           hooks.onComplete({
             job,
@@ -254,7 +253,8 @@ export class ToolRunner {
           output = `[TOOL_ERROR] Unknown tool "${job.toolName}"`;
           ok = false;
         } else {
-          output = await tool.execute(job.args);
+          if (this.inFlightMap.get(job.cacheKey) !== slot) return;
+          output = await tool.execute(job.args, job.signal);
           ok = true;
         }
       } catch (err) {
@@ -263,12 +263,11 @@ export class ToolRunner {
         ok = false;
       }
 
+      if (this.inFlightMap.get(job.cacheKey) !== slot) return;
       const durationMs = Date.now() - slot.startedAt;
-      if (this.inFlightMap.get(job.cacheKey) === slot) {
-        this.inFlightMap.delete(job.cacheKey);
-      }
+      this.inFlightMap.delete(job.cacheKey);
 
-      // Write single canonical tool_result that supersedes pending_tool before waking relays.
+      // Publish the shared result before resuming any waiting fiber.
       try {
         boardEntryId = hooks.onWriteResult(job, ok, output, pendingEntryId);
       } catch (writeErr) {
@@ -277,7 +276,7 @@ export class ToolRunner {
         ok = false;
       }
 
-      if (ok && boardEntryId && this.ttlMs > 0) {
+      if (job.effect === 'read' && ok && boardEntryId && this.ttlMs > 0) {
         this.resultCache.set(job.cacheKey, {
           output,
           ok,
@@ -313,7 +312,8 @@ export class ToolRunner {
 
 export interface FluxEngineOptions {
   provider: LLMProvider;
-  tools: ToolRegistry;
+  tools?: ToolRegistry;
+  defaultMaxSteps?: number;
   cThink?: number;
   eMin?: number;
   maxConcurrency?: number;
@@ -325,7 +325,6 @@ export interface FluxEngineOptions {
   unlimitedEnergy?: boolean;
   autoReplenishOnIdle?: boolean;
   maxReplenishedSessionEnergy?: number;
-  preserveSerialRelayEnergy?: boolean;
   resonanceEnergyPool?: number;
   resonanceRules?: ResonanceRule[];
   enableQuiescenceGuard?: boolean;
@@ -344,10 +343,63 @@ export interface FluxEngineOptions {
   onLogLine?: (formattedLine: string, event: TraceEvent) => void;
 }
 
-interface QueuedThought {
+
+interface FiberRuntimeState {
   packet: ThoughtPacket;
-  seq: number;
+  messages: ChatMessage[];
+  lastSeenBoardSeq: number;
+  sleepTimer?: NodeJS.Timeout;
+  autoWokenOnIdle: boolean;
+  childrenIds: string[];
+  stepsExecuted: number;
+  remainingEnergy: number;
+  pendingWakeNotes: string[];
+  startedAt: number;
 }
+
+type Args = Record<string, unknown>;
+
+function numberOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function str(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? [...new Set(value.map(str).filter(Boolean))] : [];
+}
+
+const writable = ['plan_anchor', 'fact', 'hypothesis', 'decision', 'conclusion', 'steering_summary'];
+const string = { type: 'string' };
+const list = { type: 'array', items: string };
+const numeric = { type: 'number' };
+
+function syscall(name: string, description: string, properties: Args, required: string[] = []): ToolDescriptor {
+  return { name, description, effect: 'write',
+    parametersSchema: { type: 'object', properties, required, additionalProperties: false } };
+}
+
+const syscalls = [
+  syscall('write_board', 'Share a distilled finding or update the plan.', {
+    entryType: { ...string, enum: writable }, content: string, tags: list, salience: numeric, supersedes: list,
+  }, ['entryType', 'content']),
+  syscall('surface', 'Send a message to the user.', {
+    message: string, urgency: { ...string, enum: ['stream_chunk', 'milestone', 'final'] },
+    supersedesPrevious: { type: 'boolean' }, confidence: numeric, tags: list,
+  }, ['message']),
+  syscall('spawn', 'Launch an independent child in parallel. Returns its ID.', {
+    focusPrompt: string, role: string, contextTags: list, maxSteps: { type: 'integer' }, energy: numeric,
+  }, ['focusPrompt']),
+  syscall('sleep', 'Suspend until a matching tag, all listed IDs finish, manual wake or timeout.', {
+    reason: string, wakeOnTags: list, waitForFibers: list, timeoutMs: numeric,
+  }),
+  syscall('wake', 'Resume a sleeping fiber by ID or role.', { targetId: string, message: string }, ['targetId']),
+  syscall('die', 'Finish this fiber and release its private history.', { summary: string }),
+];
+
+const guardNotice = '[KERNEL_EPOCH_GUARD] 全局 Epoch 已升级（用户刚插入新指令），该过时写操作已被护栏拦截。请阅读下方增量同步的最新用户指令后重新决定下一步。';
 
 export class FluxEngine {
   readonly blackboard: Blackboard;
@@ -366,7 +418,6 @@ export class FluxEngine {
   private maxSessionEnergy: number;
   private readonly autoReplenishOnIdle: boolean;
   private readonly maxReplenishedSessionEnergy: number;
-  private readonly preserveSerialRelayEnergy: boolean;
   private readonly thoughtDedupThreshold: number;
   private readonly enableQuiescenceGuard: boolean;
   private readonly quiescenceGuardEnergy: number;
@@ -385,9 +436,10 @@ export class FluxEngine {
   private runGeneration = 0;
   private stopped = false;
   private readonly stoppedEpochs = new Set<number>();
-  private readonly queue: QueuedThought[] = [];
-  private readonly activeThoughtMap = new Map<string, ThoughtPacket>();
-  private readonly activeThoughtStartedAt = new Map<string, number>();
+  private readonly defaultMaxSteps: number;
+  private readonly queue: FiberRuntimeState[] = [];
+  private readonly active = new Map<string, FiberRuntimeState>();
+  private readonly sleepingFiberMap = new Map<string, FiberRuntimeState>();
   private readonly recentFocusByEpoch = new Map<
     number,
     Array<{ thoughtId: string; normalized: string; raw: string }>
@@ -417,7 +469,6 @@ export class FluxEngine {
 
   private thoughtSeq = 0;
   private dispatchSeq = 0;
-  private queueSeq = 0;
   private monotonicSeq = 0;
   private activeThoughts = 0;
   private activeTools = 0;
@@ -436,10 +487,11 @@ export class FluxEngine {
 
   constructor(options: FluxEngineOptions) {
     this.provider = options.provider;
-    this.tools = options.tools;
+    this.tools = options.tools ?? new ToolRegistry();
+    this.defaultMaxSteps = Math.max(1, Math.floor(numberOr(options.defaultMaxSteps, 12)));
     this.cThink = options.cThink ?? 10;
     this.eMin = options.eMin ?? 10;
-    this.maxConcurrency = Math.max(1, options.maxConcurrency ?? 4);
+    this.maxConcurrency = Math.max(1, Math.floor(numberOr(options.maxConcurrency, 4)));
     this.maxSliceEntries = options.maxSliceEntries ?? 12;
     this.defaultImpulseEnergy = options.defaultImpulseEnergy ?? 60;
     this.unlimitedEnergy = options.unlimitedEnergy === true;
@@ -449,7 +501,6 @@ export class FluxEngine {
       this.maxSessionEnergy,
       options.maxReplenishedSessionEnergy ?? 5000
     );
-    this.preserveSerialRelayEnergy = options.preserveSerialRelayEnergy === true;
     this.thoughtDedupThreshold = options.thoughtDedupThreshold ?? 0.85;
     this.enableQuiescenceGuard = options.enableQuiescenceGuard === true;
     this.quiescenceGuardEnergy = Math.max(this.cThink, options.quiescenceGuardEnergy ?? 20);
@@ -492,6 +543,13 @@ export class FluxEngine {
       if (this.disposed) return;
       this.monotonicSeq += 1;
       this.entryWriteSeq.set(entry.id, this.monotonicSeq);
+      if (this.stopped) return;
+      for (const f of this.sleepingFiberMap.values()) {
+        const tags = f.packet.wakeOnTags ?? [];
+        if (tags.includes('*') || entry.tags.some(tag => tags.includes(tag))) {
+          this.wakeSleepingFiber(f, 'tag_match', entry.createdBy, undefined, entry.id);
+        }
+      }
       this.resonance.evaluate(entry, activeEntries);
     });
   }
@@ -503,10 +561,10 @@ export class FluxEngine {
    */
   dispose(): void {
     if (this.disposed) return;
-    this.disposed = true;
     this.traceListeners.clear();
     this.surfaceListeners.clear();
-    this.queue.length = 0;
+    this.stop('dispose');
+    this.disposed = true;
     this.runAbortController.abort(new Error('FluxEngine disposed'));
     const waiters = this.quiescenceWaiters.splice(0, this.quiescenceWaiters.length);
     for (const resolve of waiters) {
@@ -555,7 +613,7 @@ export class FluxEngine {
       return { stopped: false, epoch, abortedThoughts: 0, droppedQueued: 0, cancelledTools: 0 };
     }
 
-    const abortedThoughts = this.activeThoughts;
+    const abortedThoughts = this.active.size + this.sleepingFiberMap.size;
     const droppedQueued = this.queue.length;
     const cancelledTools = this.activeTools;
     if (abortedThoughts === 0 && droppedQueued === 0 && cancelledTools === 0) {
@@ -565,6 +623,14 @@ export class FluxEngine {
     this.runGeneration += 1;
     this.stopped = true;
     this.stoppedEpochs.add(epoch);
+    for (const f of [...this.queue, ...this.active.values(), ...this.sleepingFiberMap.values()]) {
+      clearTimeout(f.sleepTimer);
+      f.packet.status = 'stopped';
+      f.messages.length = 0;
+    }
+    this.sleepingFiberMap.clear();
+    this.active.clear();
+    this.activeThoughts = 0;
     this.queue.length = 0;
 
     this.toolRunner.cancelAll();
@@ -593,7 +659,7 @@ export class FluxEngine {
       data: { reason, abortedThoughts, droppedQueued, cancelledTools },
     });
 
-    if (abortedThoughts === 0) this.checkQuiescence();
+    this.checkQuiescence();
     return { stopped: true, epoch, abortedThoughts, droppedQueued, cancelledTools };
   }
 
@@ -613,6 +679,7 @@ export class FluxEngine {
   getStatus() {
     return {
       epoch: this.blackboard.getEpoch(),
+      sleepingFibers: this.sleepingFiberMap.size,
       queueLength: this.queue.length,
       activeThoughts: this.activeThoughts,
       activeTools: this.activeTools,
@@ -657,8 +724,9 @@ export class FluxEngine {
       rootIntentId: this.currentRootIntentId,
       isQuiescent: this.isQuiescent(),
       isStopped: this.stopped,
-      activeThoughts: Array.from(this.activeThoughtMap.values()),
-      queuedThoughts: this.queue.map((q) => q.packet),
+      activeThoughts: Array.from(this.active.values(), f => structuredClone(f.packet)),
+      sleepingThoughts: Array.from(this.sleepingFiberMap.values(), f => structuredClone(f.packet)),
+      queuedThoughts: this.queue.map(q => structuredClone(q.packet)),
       inFlightTools: this.toolRunner.getInFlightTools(),
       energyLedger: this.getEnergyLedger(),
       blackboard: {
@@ -790,6 +858,7 @@ export class FluxEngine {
 
     const packet = this.createThoughtPacket({
       parentId: null,
+      role: 'coordinator',
       rootIntentId,
       enqueuedEpoch: epoch,
       baseEpoch: epoch,
@@ -864,7 +933,7 @@ export class FluxEngine {
         ? latestRecorded
         : undefined;
 
-    if (activeMatch || recentMatch) {
+    if (!this.stopped && (activeMatch || recentMatch)) {
       this.totalImpulsesDeduped += 1;
       this.recordTrace({
         type: 'IMPULSE_DEDUP',
@@ -986,11 +1055,9 @@ export class FluxEngine {
       return { epoch: newEpoch, deduplicated: false };
     }
 
-    const focusPrompt = isIdleFollowUp
-      ? `上一轮已静默，用户在 epoch=${newEpoch} 发起新一轮对话/追问：“${cleanText}”。请结合黑板最新记忆（特别是 surface_log 中已向用户展示的内容与 system_error）直接响应；若属于多章节连载或分步长任务，完成当前步并写黑板锚点后，请主动利用剩余能量 spawn 下一跳持续推进，切勿半途停机。`
-      : `用户刚刚插入新指令（epoch=${newEpoch}）：“${cleanText}”。请立即校准全局排查方向：评估并废止过时假设，调度符合新指令的工具或子念头。`;
-
+    const focusPrompt = cleanText;
     const steeringPacket = this.createThoughtPacket({
+      role: 'steering',
       parentId: null,
       rootIntentId: this.currentRootIntentId,
       enqueuedEpoch: newEpoch,
@@ -1025,7 +1092,7 @@ export class FluxEngine {
   }
 
   waitForQuiescence(timeoutMs?: number): Promise<void> {
-    if (this.isQuiescent()) {
+    if (this.isQuiescent() && !this.active.size && !this.hasPendingWake()) {
       return Promise.resolve();
     }
 
@@ -1050,7 +1117,7 @@ export class FluxEngine {
 
   private allocateSessionEnergy(
     requested: number,
-    source: 'root_intent' | 'user_impulse' | 'resonance',
+    source: 'root_intent' | 'user_impulse' | 'resonance' | 'review',
     meta: Record<string, unknown> = {}
   ): number {
     if (this.unlimitedEnergy) return 100;
@@ -1143,6 +1210,7 @@ export class FluxEngine {
     }
 
     const resonancePacket = this.createThoughtPacket({
+      role: 'resonance',
       parentId: `resonance:${rule.id}`,
       rootIntentId: this.currentRootIntentId,
       enqueuedEpoch: epoch,
@@ -1212,1027 +1280,418 @@ export class FluxEngine {
     return null;
   }
 
-  private createThoughtPacket(input: Omit<ThoughtPacket, 'id'>): ThoughtPacket {
-    this.thoughtSeq += 1;
+  private createThoughtPacket(input: Omit<ThoughtPacket, 'id' | 'status' | 'step' | 'observedEpoch' | 'maxSteps'>): ThoughtPacket {
     return {
-      id: `T${this.thoughtSeq}`,
-      ...input,
+      id: 'T' + ++this.thoughtSeq, status: 'queued', step: 1, maxSteps: this.defaultMaxSteps,
+      observedEpoch: input.baseEpoch, ...input,
       ...(this.unlimitedEnergy ? { energy: 100, unlimitedEnergy: true } : {}),
     };
   }
 
   private enqueue(packet: ThoughtPacket): void {
-    this.queueSeq += 1;
-    this.queue.push({ packet, seq: this.queueSeq });
-    // Energy priority queue: highest energy first, then freshest epoch, then FIFO.
-    this.queue.sort((a, b) => {
-      if (b.packet.energy !== a.packet.energy) return b.packet.energy - a.packet.energy;
-      if (b.packet.baseEpoch !== a.packet.baseEpoch) return b.packet.baseEpoch - a.packet.baseEpoch;
-      return a.seq - b.seq;
+    this.hasBeenActive = true;
+    this.queue.push({
+      packet, messages: [], lastSeenBoardSeq: 0, autoWokenOnIdle: false, childrenIds: [],
+      stepsExecuted: 0, remainingEnergy: packet.energy, pendingWakeNotes: [], startedAt: 0,
     });
+  }
+
+  private trace(p: ThoughtPacket, type: TraceEventType, summary: string, data?: Args): void {
+    this.recordTrace({ type, epoch: this.blackboard.getEpoch(), thoughtId: p.id,
+      parentId: p.parentId, energy: p.energy, summary: p.id + ' ' + summary, data });
   }
 
   private pump(): void {
-    if (this.disposed) return;
-    let evictedAny = false;
-    while (this.activeThoughts < this.maxConcurrency && this.queue.length > 0) {
-      const next = this.queue.shift();
-      if (!next) break;
-      const packet = next.packet;
-      const currentEpoch = this.blackboard.getEpoch();
-      const epochLag = currentEpoch - packet.enqueuedEpoch;
-
-      // Stale zombie eviction: drop queued thoughts lagging >= maxQueueEpochLag before spending LLM tokens.
-      if (epochLag >= this.maxQueueEpochLag) {
-        evictedAny = true;
-        this.totalThoughtsEvicted += 1;
-        this.recordTrace({
-          type: 'THOUGHT_EVICTED_STALE',
-          epoch: currentEpoch,
-          thoughtId: packet.id,
-          parentId: packet.parentId,
-          energy: packet.energy,
-          summary: `${packet.id} evicted before start (enqueuedE=${packet.enqueuedEpoch}, curE=${currentEpoch}, lag=${epochLag} >= ${this.maxQueueEpochLag})`,
-          data: {
-            enqueuedEpoch: packet.enqueuedEpoch,
-            currentEpoch,
-            epochLag,
-            maxQueueEpochLag: this.maxQueueEpochLag,
-            energy: packet.energy,
-            focusPrompt: packet.focusPrompt,
-            reason: 'stale_queue_eviction',
-          },
-        });
+    if (this.disposed || this.stopped) return;
+    while (this.activeThoughts < this.maxConcurrency && this.queue.length) {
+      const f = this.queue.shift()!;
+      const p = f.packet;
+      const epochLag = this.blackboard.getEpoch() - p.enqueuedEpoch;
+      if (!f.stepsExecuted && epochLag >= this.maxQueueEpochLag) {
+        p.status = 'evicted';
+        this.totalThoughtsEvicted++;
+        this.trace(p, 'THOUGHT_EVICTED_STALE', 'evicted before start', { epochLag });
+        this.notifyCompleted(p.id);
         continue;
       }
-
-      // Within allowed lag (< maxQueueEpochLag): refresh baseEpoch right before getSlice()
-      // so the thought is judged against the blackboard snapshot it actually observes.
-      packet.baseEpoch = currentEpoch;
-      void this.runThought(packet);
+      this.active.set(p.id, f);
+      this.activeThoughts++;
+      p.status = 'running';
+      void this.runStep(f, this.runGeneration);
     }
-
-    if (evictedAny && this.isQuiescent()) {
-      this.checkQuiescence();
-    }
+    this.checkQuiescence();
   }
 
-  private async runThought(packet: ThoughtPacket): Promise<void> {
-    // Strictly zero throwable operations between activeThoughts increment and try/finally guard.
-    const myRunGen = this.runGeneration;
-    const mySignal = this.runAbortController.signal;
-    this.activeThoughts += 1;
-    let thoughtStartedAt = Date.now();
-    let actions: ThoughtAction[] = [];
-    let inferError: string | null = null;
-    const thinkCost = this.unlimitedEnergy ? 0 : this.cThink;
-    let remainingEnergy = Math.max(0, packet.energy - thinkCost);
-    let allocatedTotal = 0;
-    let usedFallbackParse = false;
+  private initialize(f: FiberRuntimeState): void {
+    const p = f.packet;
+    this.totalThoughtsExecuted++;
+    f.startedAt = Date.now();
+    p.observedEpoch = p.baseEpoch = this.blackboard.getEpoch();
+    const siblings: ActiveSiblingInfo[] = [];
+    for (const other of [...this.active.values(), ...this.sleepingFiberMap.values()]) {
+      const { id, role, status, baseEpoch, step, maxSteps, energy, focusPrompt } = other.packet;
+      if (other !== f && (status === 'running' || status === 'waiting_tool' || status === 'sleeping')) {
+        siblings.push({ id, role, status, baseEpoch, step, maxSteps, energy, focusPrompt,
+          runningMs: f.startedAt - other.startedAt });
+      }
+    }
+    p.activeSiblings = siblings;
+    const blackboard = this.blackboard.getSlice(p.rootIntentId, p.contextTags, this.maxSliceEntries,
+      { pinnedEntryIds: p.pinnedEntryIds });
+    f.lastSeenBoardSeq = this.blackboard.getLatestWriteSeq();
+    f.messages.push({ role: 'user', content: JSON.stringify({
+      thoughtId: p.id, ...p, energyMode: this.unlimitedEnergy ? 'unlimited' : 'finite',
+      cThink: this.unlimitedEnergy ? 0 : this.cThink, eMin: this.eMin, blackboard,
+    }) });
+    this.trace(p, 'THOUGHT_START', p.focusPrompt, { ...p });
+  }
 
+  // Sample on dispatch so writes made while queued are visible to this inference.
+  private appendBoardDeltaIfAny(f: FiberRuntimeState): number {
+    const p = f.packet;
+    const epoch = this.blackboard.getEpoch();
+    const entries = this.blackboard.getEntriesSince(f.lastSeenBoardSeq)
+      .map(item => item.entry).filter(e => e.createdBy !== p.id && e.type !== 'pending_tool');
+    f.lastSeenBoardSeq = this.blackboard.getLatestWriteSeq();
+    const finalStep = p.step === p.maxSteps;
+    if (entries.length || epoch > p.observedEpoch || f.pendingWakeNotes.length || finalStep) {
+      f.messages.push({ role: 'user', content: JSON.stringify({
+        observedEpoch: epoch, step: p.step, maxSteps: p.maxSteps, boardDelta: entries,
+        wakeNotes: f.pendingWakeNotes.splice(0),
+        warning: finalStep ? 'Last step. Deliver findings and finish now.' : undefined,
+      }) });
+      p.baseEpoch = p.observedEpoch = epoch;
+    }
+    return entries.length;
+  }
+
+  private async runStep(f: FiberRuntimeState, generation: number): Promise<void> {
+    const p = f.packet;
+    const current = () => generation === this.runGeneration && !this.disposed;
     try {
-      this.totalThoughtsExecuted += 1;
-      this.activeThoughtMap.set(packet.id, packet);
-      thoughtStartedAt = Date.now();
-      this.activeThoughtStartedAt.set(packet.id, thoughtStartedAt);
+      if (p.step === 1) this.initialize(f);
+      else {
+        const deltaEntriesInjected = this.appendBoardDeltaIfAny(f);
+        this.trace(p, 'FIBER_STEP', 'step ' + p.step, {
+          step: p.step, maxSteps: p.maxSteps, observedEpoch: p.observedEpoch, deltaEntriesInjected,
+        });
+      }
+      if (!current()) return;
+      f.stepsExecuted++;
+      const thinkCost = this.unlimitedEnergy ? 0 : this.cThink;
+      f.remainingEnergy = Math.max(0, f.remainingEnergy - thinkCost);
+      const { content, toolCalls } = await this.provider.inferStep({
+        packet: structuredClone(p), step: p.step, maxSteps: p.maxSteps, messages: structuredClone(f.messages),
+        tools: structuredClone([...syscalls, ...this.tools.listDescriptors().filter(t => !syscalls.some(s => s.name === t.name))]),
+      }, this.runAbortController.signal);
+      if (!current()) return;
+      f.messages.push({ role: 'assistant', content, ...(toolCalls.length ? { toolCalls } : {}) });
+      let die = !toolCalls.length;
+      let sleep: Args | undefined;
+      let wrote = false;
+      let blocked = false;
+      if (die && content.trim()) {
+        if (p.parentId === null) this.surface(p, { message: content.trim(), urgency: 'final' });
+        else this.writeBoard(p, { entryType: 'fact', content, tags: p.contextTags });
+      }
 
-      this.recordTrace({
-        type: 'THOUGHT_START',
-        epoch: this.blackboard.getEpoch(),
-        thoughtId: packet.id,
-        parentId: packet.parentId,
-        energy: packet.energy,
-        summary: `${packet.id} start (E=${packet.energy}, baseEpoch=${packet.baseEpoch}${packet.enqueuedEpoch !== packet.baseEpoch ? `, enqE=${packet.enqueuedEpoch}` : ''}, parent=${packet.parentId ?? 'root'}) "${truncate(packet.focusPrompt, 54)}"`,
-        data: {
-          enqueuedEpoch: packet.enqueuedEpoch,
-          baseEpoch: packet.baseEpoch,
-          contextTags: packet.contextTags,
-          focusPrompt: packet.focusPrompt,
-          ...(packet.pinnedEntryIds && packet.pinnedEntryIds.length > 0
-            ? { pinnedEntryIds: packet.pinnedEntryIds }
-            : {}),
-        },
+      const external: number[] = [];
+      const results = toolCalls.map(({ name, args }, index) => {
+        if (!current()) return '';
+        switch (name) {
+          case 'write_board': {
+            const result = this.writeBoard(p, args);
+            wrote ||= result.startsWith('Wrote ');
+            return result;
+          }
+          case 'surface': return this.surface(p, args);
+          case 'spawn': return this.spawn(f, args);
+          case 'sleep':
+            sleep = args;
+            return 'Sleep requested';
+          case 'wake': {
+            const id = str(args.targetId);
+            const target = this.sleepingFiberMap.get(id) ??
+              [...this.sleepingFiberMap.values()].find(x => x.packet.role === id);
+            if (!target) return 'No sleeping fiber matching ' + id;
+            this.wakeSleepingFiber(target, 'manual_wake', p.id, str(args.message));
+            return 'Woke ' + target.packet.id;
+          }
+          case 'die':
+            die = true;
+            if (!wrote && str(args.summary)) {
+              this.writeBoard(p, { entryType: 'conclusion', content: args.summary, tags: p.contextTags });
+              wrote = true;
+            }
+            return 'Finish requested';
+          default:
+            external.push(index);
+            return '';
+        }
       });
-
-      const slice = this.blackboard.getSlice(
-        packet.rootIntentId,
-        packet.contextTags,
-        this.maxSliceEntries,
-        Date.now(),
-        packet.pinnedEntryIds
-      );
-      const toolDescriptors = this.tools.listDescriptors();
-
-      const nowMs = Date.now();
-      const activeSiblings: ActiveSiblingInfo[] = [];
-      for (const [otherId, otherPacket] of this.activeThoughtMap) {
-        if (otherId === packet.id) continue;
-        const otherStart = this.activeThoughtStartedAt.get(otherId) ?? nowMs;
-        activeSiblings.push({
-          id: otherPacket.id,
-          baseEpoch: otherPacket.baseEpoch,
-          energy: otherPacket.energy,
-          focusPrompt: truncate(otherPacket.focusPrompt, 120),
-          runningMs: Math.max(0, nowMs - otherStart),
-        });
-      }
-      const inferPacket: ThoughtPacket =
-        activeSiblings.length > 0 ? { ...packet, activeSiblings } : packet;
-
-      try {
-        // Strictly one-shot LLM inference: never await child thoughts or tools inside a Thought.
-        actions = await this.provider.infer(
-          inferPacket,
-          slice,
-          toolDescriptors,
-          mySignal
-        );
-      } catch (err) {
-        inferError = err instanceof Error ? err.message : String(err);
-      }
-
-      if (this.disposed) {
-        return;
-      }
-      if (myRunGen !== this.runGeneration) {
-        inferError = null;
-        actions = [];
-        remainingEnergy = 0;
-        allocatedTotal = 0;
-        return;
-      }
-
-      const currentEpochAtCompletion = this.blackboard.getEpoch();
-      const isStale = packet.baseEpoch < currentEpochAtCompletion;
-
-      if (inferError) {
-        this.totalThoughtErrors += 1;
-        remainingEnergy = 0;
-        allocatedTotal = 0;
-        const errDurationMs = Date.now() - thoughtStartedAt;
-
-        this.recordTrace({
-          type: 'THOUGHT_ERROR',
-          epoch: currentEpochAtCompletion,
-          thoughtId: packet.id,
-          parentId: packet.parentId,
-          energy: 0,
-          summary: `${packet.id} infer error (${errDurationMs}ms, E:${packet.energy}->0): ${truncate(inferError, 72)}`,
-          data: {
-            baseEpoch: packet.baseEpoch,
-            currentEpoch: currentEpochAtCompletion,
-            initialEnergy: packet.energy,
-            durationMs: errDurationMs,
-            error: inferError,
-          },
-        });
-        this.recordThoughtErrorToBoard(packet, currentEpochAtCompletion, inferError);
-      } else {
-        const writeActions: WriteBoardAction[] = [];
-        const surfaceActions: SurfaceAction[] = [];
-        const allocActions: Array<SpawnAction | DispatchToolAction> = [];
-
-        for (const action of actions) {
-          if (action.type === 'write_board') {
-            if (action.fallbackParsed) usedFallbackParse = true;
-            writeActions.push(action);
-          } else if (action.type === 'surface') {
-            if (action.fallbackParsed) usedFallbackParse = true;
-            surfaceActions.push(action);
-          } else {
-            allocActions.push(action);
-          }
-        }
-
-        // 1) write_board: data-plane allowed when stale, control-plane blocked & cross-epoch/control supersedes stripped.
-        for (const action of writeActions) {
-          const writeEpochNow = this.blackboard.getEpoch();
-          const isStaleWrite = packet.baseEpoch < writeEpochNow;
-
-          if (isStaleWrite && CONTROL_PLANE_ENTRY_TYPES.has(action.entryType as BlackboardEntryType)) {
-            this.recordTrace({
-              type: 'BOARD_BLOCKED_STALE_CONTROL',
-              epoch: writeEpochNow,
-              thoughtId: packet.id,
-              summary: `${packet.id} BLOCKED stale control write [${action.entryType}] (baseEpoch=${packet.baseEpoch} < currentEpoch=${writeEpochNow})`,
-              data: {
-                entryType: action.entryType,
-                baseEpoch: packet.baseEpoch,
-                currentEpoch: writeEpochNow,
-                contentPreview: truncate(action.content, 120),
-                supersedes: action.supersedes
-                  ? Array.isArray(action.supersedes)
-                    ? action.supersedes
-                    : [action.supersedes]
-                  : [],
-              },
-            });
-            continue;
-          }
-
-          let effectiveSupersedes: string[] | undefined;
-          const strippedSupersedes: string[] = [];
-
-          if (action.supersedes) {
-            const rawList = Array.isArray(action.supersedes)
-              ? action.supersedes
-              : [action.supersedes];
-            if (isStaleWrite) {
-              const kept: string[] = [];
-              for (const rawTargetId of rawList) {
-                const targetId = rawTargetId.trim();
-                if (!targetId) continue;
-                const targetEntry = this.blackboard.getEntry(targetId);
-                if (
-                  !targetEntry ||
-                  targetEntry.epoch > packet.baseEpoch ||
-                  CONTROL_PLANE_ENTRY_TYPES.has(targetEntry.type)
-                ) {
-                  strippedSupersedes.push(targetId);
-                } else {
-                  kept.push(targetId);
-                }
-              }
-              if (kept.length > 0) {
-                effectiveSupersedes = kept;
-              }
-            } else {
-              effectiveSupersedes = rawList;
-            }
-          }
-
-          this.blackboard.write(
-            {
-              epoch: packet.baseEpoch,
-              type: action.entryType,
-              content: action.content,
-              tags: action.tags,
-              salience: action.salience,
-              ...(effectiveSupersedes ? { supersedes: effectiveSupersedes } : {}),
-              createdBy: packet.id,
-            },
-            (entry) => {
-              this.recordTrace({
-                type: 'BOARD_WRITE',
-                epoch: writeEpochNow,
-                thoughtId: packet.id,
-                summary: `${packet.id} [${action.entryType}${isStaleWrite ? ', stale-pass' : ''}${strippedSupersedes.length > 0 ? `, strippedSupersedes=${strippedSupersedes.length}` : ''}${action.fallbackParsed ? ', fallback' : ''}] -> ${entry.id}: "${truncate(entry.content, 62)}"`,
-                data: {
-                  entryId: entry.id,
-                  entryType: entry.type,
-                  entryEpoch: entry.epoch,
-                  currentEpoch: writeEpochNow,
-                  staleSource: isStaleWrite,
-                  supersedes: entry.supersedes ?? [],
-                  ...(strippedSupersedes.length > 0 ? { strippedSupersedes } : {}),
-                  tags: entry.tags,
-                  salience: entry.salience,
-                  ...(action.fallbackParsed ? { fallback_parsed: true } : {}),
-                },
-              });
-            }
-          );
-        }
-
-        // 2) surface: evaluated by SurfaceGate (stale check + urgency/incremental dedup).
-        for (const action of surfaceActions) {
-          const decision = this.gate.evaluate({
-            thoughtId: packet.id,
-            baseEpoch: packet.baseEpoch,
-            currentEpoch: this.blackboard.getEpoch(),
-            message: action.message,
-            confidence: action.confidence,
-            tags: action.tags,
-            supersedesPrevious: action.supersedesPrevious,
-            urgency: action.urgency,
-          });
-
-          if (decision.passed) {
-            this.monotonicSeq += 1;
-            this.lastSurfacePassSeqByEpoch.set(decision.output.epoch, this.monotonicSeq);
-            this.lastSurfaceUrgencyByEpoch.set(decision.output.epoch, decision.output.urgency);
-
-            this.recordTrace({
-              type: 'SURFACE_PASS',
-              epoch: decision.output.epoch,
-              thoughtId: packet.id,
-              summary: `${packet.id} -> USER (${decision.output.id}, ${decision.output.urgency}${decision.output.upgradedFrom ? `, upgraded:${decision.output.upgradedFrom}` : ''}${action.fallbackParsed ? ', fallback' : ''}): "${truncate(decision.output.message, 64)}"`,
-              data: {
-                surfaceId: decision.output.id,
-                baseEpoch: decision.output.baseEpoch,
-                currentEpoch: decision.output.epoch,
-                urgency: decision.output.urgency,
-                supersedesPrevious: decision.output.supersedesPrevious,
-                ...(decision.output.upgradedFrom ? { upgradedFrom: decision.output.upgradedFrom } : {}),
-                ...(decision.output.breakoutReason ? { breakoutReason: decision.output.breakoutReason } : {}),
-                ...(action.fallbackParsed ? { fallback_parsed: true } : {}),
-                confidence: decision.output.confidence,
-                message: decision.output.message,
-              },
-            });
-            this.echoSurfaceOutputToBoard(decision.output);
-          } else {
-            this.recordTrace({
-              type: 'SURFACE_BLOCKED',
-              epoch: decision.record.currentEpoch,
-              thoughtId: packet.id,
-              summary: `${packet.id} BLOCKED (${decision.record.reason}): ${decision.record.detail}`,
-              data: {
-                baseEpoch: decision.record.baseEpoch,
-                currentEpoch: decision.record.currentEpoch,
-                urgency: decision.record.urgency,
-                reason: decision.record.reason,
-                detail: decision.record.detail,
-                message: decision.record.message,
-                ...(action.fallbackParsed ? { fallback_parsed: true } : {}),
-              },
-            });
-          }
-        }
-
-        // 3) Energy audit + greedy floor-preserving reallocation for spawn & dispatch_tool.
-        allocatedTotal = this.auditAndDispatchAllocations(
-          packet,
-          remainingEnergy,
-          allocActions,
-          isStale
-        );
-      }
-    } catch (unexpectedErr) {
-      if (this.disposed) return;
-      if (myRunGen !== this.runGeneration) {
-        inferError = null;
-        actions = [];
-        remainingEnergy = 0;
-        allocatedTotal = 0;
-        return;
-      }
-      inferError = unexpectedErr instanceof Error ? unexpectedErr.message : String(unexpectedErr);
-      remainingEnergy = 0;
-      allocatedTotal = 0;
-      this.totalThoughtErrors += 1;
-      const errDurationMs = Date.now() - thoughtStartedAt;
-      const errEpoch = this.blackboard.getEpoch();
-      try {
-        this.recordTrace({
-          type: 'THOUGHT_ERROR',
-          epoch: errEpoch,
-          thoughtId: packet.id,
-          parentId: packet.parentId,
-          energy: 0,
-          summary: `${packet.id} runtime error (${errDurationMs}ms, E:${packet.energy}->0): ${truncate(inferError, 72)}`,
-          data: {
-            baseEpoch: packet.baseEpoch,
-            currentEpoch: errEpoch,
-            initialEnergy: packet.energy,
-            durationMs: errDurationMs,
-            error: inferError,
-          },
-        });
-      } catch {
-        // Isolate trace sink failures on error path.
-      }
-      this.recordThoughtErrorToBoard(packet, errEpoch, inferError);
-    } finally {
-      // One-shot termination: ALWAYS release core concurrency slots BEFORE side-effectful tracing.
-      const durationMs = Date.now() - thoughtStartedAt;
-      const wasStopped = myRunGen !== this.runGeneration;
-      if (wasStopped) {
-        inferError = null;
-        actions = [];
-        remainingEnergy = 0;
-        allocatedTotal = 0;
-      }
-      this.activeThoughtMap.delete(packet.id);
-      this.activeThoughtStartedAt.delete(packet.id);
-      this.activeThoughts = Math.max(0, this.activeThoughts - 1);
-
-      if (!this.disposed) {
-        const dieEpoch = this.blackboard.getEpoch();
-        this.lastThoughtDieRemEnergyByEpoch.set(dieEpoch, remainingEnergy);
-
-        try {
-          this.recordTrace({
-            type: 'THOUGHT_DIE',
-            epoch: dieEpoch,
-            thoughtId: packet.id,
-            parentId: packet.parentId,
-            energy: remainingEnergy,
-            summary: `${packet.id} die (${durationMs}ms, E:${packet.energy}->rem:${remainingEnergy}->alloc:${allocatedTotal}, actions=${actions.length}${inferError ? ', ERROR' : ''})`,
-            data: {
-              baseEpoch: packet.baseEpoch,
-              currentEpoch: this.blackboard.getEpoch(),
-              initialEnergy: packet.energy,
-              thinkCost: wasStopped ? 0 : inferError ? packet.energy : thinkCost,
-              remainingEnergy,
-              allocatedEnergy: allocatedTotal,
-              actionCount: actions.length,
-              durationMs,
-              ...(wasStopped ? { stopped: true } : {}),
-              ...(usedFallbackParse ? { fallback_parsed: true } : {}),
-              ...(inferError ? { error: inferError } : {}),
-            },
-          });
-        } catch {
-          // Isolate trace/listener errors so pump() and checkQuiescence() always execute.
-        }
-
-        this.pump();
-        this.checkQuiescence();
-      }
-    }
-  }
-
-  private auditAndDispatchAllocations(
-    parent: ThoughtPacket,
-    remainingEnergy: number,
-    allocActions: Array<SpawnAction | DispatchToolAction>,
-    parentWasStale: boolean
-  ): number {
-    if (allocActions.length === 0) return 0;
-
-    const currentEpoch = this.blackboard.getEpoch();
-
-    interface IndexedAlloc {
-      req: SpawnAction | DispatchToolAction;
-      originalIndex: number;
-    }
-
-    const candidates: IndexedAlloc[] = [];
-    for (let i = 0; i < allocActions.length; i += 1) {
-      const req = allocActions[i];
-      if (!req) continue;
-      if (!this.unlimitedEnergy && (!Number.isFinite(req.energy) || req.energy <= 0)) {
-        const target = req.type === 'spawn' ? req.focusPrompt : req.toolName;
-        this.recordTrace({
-          type: 'ENERGY_DROP',
-          epoch: currentEpoch,
-          thoughtId: parent.id,
-          energy: 0,
-          summary: `${parent.id} dropped ${req.type} "${truncate(target, 36)}" (non-positive energy=${req.energy})`,
-          data: {
-            kind: req.type,
-            target,
-            requestedEnergy: req.energy,
-            allocatedEnergy: 0,
-            remainingEnergy,
-            eMin: this.eMin,
-            scaled: false,
-            reason: 'non_positive_energy',
-          },
-        });
-        continue;
-      }
-      const normalizedReq =
-        this.unlimitedEnergy && !Number.isFinite(req.energy) ? { ...req, energy: 100 } : req;
-      candidates.push({ req: normalizedReq, originalIndex: i });
-    }
-
-    if (candidates.length === 0) return 0;
-
-    // Sort by requested energy DESC (tie-break by original action order ASC) for greedy floor preservation.
-    const survivors = [...candidates].sort((a, b) => {
-      if (b.req.energy !== a.req.energy) return b.req.energy - a.req.energy;
-      return a.originalIndex - b.originalIndex;
-    });
-
-    const accepted: Array<{
-      req: SpawnAction | DispatchToolAction;
-      originalIndex: number;
-      allocated: number;
-      scaled: boolean;
-      reallocated: boolean;
-      passedThrough: boolean;
-    }> = [];
-
-    let reallocated = false;
-
-    if (this.unlimitedEnergy) {
-      for (const item of survivors) {
-        accepted.push({
-          req: item.req,
-          originalIndex: item.originalIndex,
-          allocated: 100,
-          scaled: false,
-          reallocated: false,
-          passedThrough: false,
-        });
-      }
-    } else while (survivors.length > 0) {
-      if (remainingEnergy < this.eMin) {
-        for (const item of survivors) {
-          const target = item.req.type === 'spawn' ? item.req.focusPrompt : item.req.toolName;
-          this.monotonicSeq += 1;
-          this.lastEnergyDropSeqByEpoch.set(currentEpoch, this.monotonicSeq);
-          this.recordTrace({
-            type: 'ENERGY_DROP',
-            epoch: currentEpoch,
-            thoughtId: parent.id,
-            energy: 0,
-            summary: `${parent.id} dropped ${item.req.type} "${truncate(target, 36)}" (req=${item.req.energy}, rem=${remainingEnergy} < E_min=${this.eMin})`,
-            data: {
-              kind: item.req.type,
-              target,
-              requestedEnergy: item.req.energy,
-              allocatedEnergy: 0,
-              remainingEnergy,
-              eMin: this.eMin,
-              scaled: false,
-              reallocated,
-              reason: 'insufficient_remaining_energy',
-            },
-          });
-        }
-        break;
-      }
-
-      const sum = survivors.reduce((acc, item) => acc + item.req.energy, 0);
-
-      if (sum <= remainingEnergy) {
-        const isPureSerialRelay =
-          this.preserveSerialRelayEnergy &&
-          candidates.length === 1 &&
-          survivors.length === 1;
-
-        for (const item of survivors) {
-          const requestedFloor = Math.floor(item.req.energy);
-          if (requestedFloor < this.eMin) {
-            const target = item.req.type === 'spawn' ? item.req.focusPrompt : item.req.toolName;
-            this.monotonicSeq += 1;
-            this.lastEnergyDropSeqByEpoch.set(currentEpoch, this.monotonicSeq);
-            this.recordTrace({
-              type: 'ENERGY_DROP',
-              epoch: currentEpoch,
-              thoughtId: parent.id,
-              energy: requestedFloor,
-              summary: `${parent.id} dropped ${item.req.type} "${truncate(target, 36)}" (req=${item.req.energy}, alloc=${requestedFloor} < E_min=${this.eMin}, rem=${remainingEnergy})`,
-              data: {
-                kind: item.req.type,
-                target,
-                requestedEnergy: item.req.energy,
-                allocatedEnergy: requestedFloor,
-                remainingEnergy,
-                eMin: this.eMin,
-                scaled: false,
-                reallocated,
-                reason: 'below_E_min',
-              },
-            });
-          } else {
-            const passedThrough = isPureSerialRelay && requestedFloor < remainingEnergy;
-            const allocated = passedThrough ? remainingEnergy : requestedFloor;
-            accepted.push({
-              req: item.req,
-              originalIndex: item.originalIndex,
-              allocated,
-              scaled: false,
-              reallocated,
-              passedThrough,
-            });
-          }
-        }
-        break;
-      }
-
-      // Over-allocated: test proportional scaling across current survivor set.
-      const scaleFactor = remainingEnergy / sum;
-      const tentative = survivors.map((item) => Math.floor(item.req.energy * scaleFactor));
-      const allAboveMin = tentative.every((val) => val >= this.eMin);
-
-      if (allAboveMin) {
-        for (let i = 0; i < survivors.length; i += 1) {
-          const item = survivors[i];
-          const allocated = tentative[i];
-          if (!item || allocated === undefined) continue;
-          accepted.push({
-            req: item.req,
-            originalIndex: item.originalIndex,
-            allocated,
-            scaled: true,
-            reallocated,
-            passedThrough: false,
-          });
-        }
-        break;
-      }
-
-      // Greedy floor preservation: drop the lowest-priority survivor and reflow energy to higher-priority branches.
-      const dropped = survivors.pop();
-      const droppedTentative = tentative[tentative.length - 1] ?? 0;
-      if (dropped) {
-        reallocated = true;
-        const target = dropped.req.type === 'spawn' ? dropped.req.focusPrompt : dropped.req.toolName;
-        this.recordTrace({
-          type: 'ENERGY_DROP',
-          epoch: currentEpoch,
-          thoughtId: parent.id,
-          energy: droppedTentative,
-          summary: `${parent.id} dropped ${dropped.req.type} "${truncate(target, 36)}" (req=${dropped.req.energy}, scaled=${droppedTentative} < E_min=${this.eMin}, greedy-reflow)`,
-          data: {
-            kind: dropped.req.type,
-            target,
-            requestedEnergy: dropped.req.energy,
-            allocatedEnergy: droppedTentative,
-            remainingEnergy,
-            eMin: this.eMin,
-            scaled: true,
-            reallocated: true,
-            reason: 'greedy_reallocation_drop',
-          },
-        });
-      }
-    }
-
-    // Restore original action order when executing accepted allocations.
-    accepted.sort((a, b) => a.originalIndex - b.originalIndex);
-
-    let allocatedTotal = 0;
-
-    for (const item of accepted) {
-      const { req, allocated, scaled } = item;
-      allocatedTotal += allocated;
-
-      // Inherit latest currentEpoch so children & tool relays bend naturally with new user impulses.
-      const inheritedEpoch = this.blackboard.getEpoch();
-
-      if (req.type === 'spawn') {
-        // Anti-repeat-fork deduplication within the same epoch.
-        const dup = this.findDuplicateFocus(inheritedEpoch, req.focusPrompt);
-        if (dup) {
-          this.totalThoughtsDeduped += 1;
-          allocatedTotal -= allocated;
-          this.recordTrace({
-            type: 'THOUGHT_DEDUP',
-            epoch: inheritedEpoch,
-            thoughtId: parent.id,
-            energy: allocated,
-            summary: `${parent.id} DEDUP spawn "${truncate(req.focusPrompt, 42)}" (sim=${dup.similarity.toFixed(2)} >= ${this.thoughtDedupThreshold} with ${dup.thoughtId})`,
-            data: {
-              parentId: parent.id,
-              matchedThoughtId: dup.thoughtId,
-              similarity: Number(dup.similarity.toFixed(4)),
-              threshold: this.thoughtDedupThreshold,
-              focusPrompt: req.focusPrompt,
-              matchedFocusPrompt: dup.raw,
-              savedEnergy: allocated,
-              epoch: inheritedEpoch,
-            },
+      if (!current()) return;
+      const pending: Promise<void>[] = [];
+      for (const i of external) {
+        if (!current()) return;
+        const call = toolCalls[i]!;
+        if (this.tools.get(call.name)?.effect === 'write' && p.observedEpoch < this.blackboard.getEpoch()) {
+          blocked = true;
+          results[i] = guardNotice;
+          this.trace(p, 'TOOL_BLOCKED_STALE_WRITE', call.name, {
+            toolName: call.name, observedEpoch: p.observedEpoch, currentEpoch: this.blackboard.getEpoch(),
           });
           continue;
         }
-
-        const child = this.createThoughtPacket({
-          parentId: parent.id,
-          rootIntentId: parent.rootIntentId,
-          enqueuedEpoch: inheritedEpoch,
-          baseEpoch: inheritedEpoch,
-          energy: allocated,
-          focusPrompt: req.focusPrompt,
-          contextTags: req.contextTags,
-        });
-
-        this.registerFocusFingerprint(inheritedEpoch, child.id, child.focusPrompt);
-        this.enqueue(child);
-        this.recordTrace({
-          type: 'THOUGHT_SPAWN',
-          epoch: inheritedEpoch,
-          thoughtId: child.id,
-          parentId: parent.id,
-          energy: allocated,
-          summary: `${child.id} <- ${parent.id} (E=${allocated}${scaled ? ` scaled from ${req.energy}` : item.passedThrough ? ` pass-through from ${req.energy}` : item.reallocated ? ' greedy-kept' : ''}, baseEpoch=${inheritedEpoch}${parentWasStale ? ', upgraded' : ''}) "${truncate(child.focusPrompt, 46)}"`,
-          data: {
-            childId: child.id,
-            parentId: parent.id,
-            parentBaseEpoch: parent.baseEpoch,
-            baseEpoch: child.baseEpoch,
-            inheritedFromStaleParent: parentWasStale,
-            requestedEnergy: req.energy,
-            allocatedEnergy: allocated,
-            scaled,
-            reallocated: item.reallocated,
-            ...(item.passedThrough ? { passedThrough: true } : {}),
-            focusPrompt: child.focusPrompt,
-          },
-        });
-      } else {
-        this.dispatchOrGuardTool(parent, req, allocated, scaled, item.reallocated, parentWasStale);
-      }
-    }
-
-    return allocatedTotal;
-  }
-
-  private dispatchOrGuardTool(
-    parent: ThoughtPacket,
-    req: DispatchToolAction,
-    allocated: number,
-    scaled: boolean,
-    reallocated: boolean,
-    parentWasStale: boolean
-  ): void {
-    const inheritedEpoch = this.blackboard.getEpoch();
-    const canonicalArgs = canonicalizeArgs(req.args);
-    const toolDef = this.tools.get(req.toolName);
-    const effect: ToolEffect = toolDef?.effect ?? 'read';
-
-    // Write-tool Epoch Safety Guardrail: stale thoughts are NEVER allowed to execute side-effect writes directly.
-    if (parentWasStale && effect === 'write') {
-      const reviewChild = this.createThoughtPacket({
-        parentId: parent.id,
-        rootIntentId: parent.rootIntentId,
-        enqueuedEpoch: inheritedEpoch,
-        baseEpoch: inheritedEpoch,
-        energy: allocated,
-        focusPrompt: `[二次复核] 过时念头 ${parent.id} (epoch=${parent.baseEpoch}) 试图执行写工具 ${req.toolName}(${canonicalArgs})，因全局 epoch 已升级至 ${inheritedEpoch} 被护栏拦截。请对照黑板最新全部 user_impulse 重新评估：是否放弃写库、改为输出方案或以新参数重派。`,
-        contextTags: Array.from(
-          new Set(['write_review', 'steering', req.toolName, ...(req.relayContextTags ?? [])])
-        ),
-      });
-
-      this.enqueue(reviewChild);
-
-      this.recordTrace({
-        type: 'TOOL_BLOCKED_STALE_WRITE',
-        epoch: inheritedEpoch,
-        thoughtId: parent.id,
-        energy: allocated,
-        summary: `${parent.id} BLOCKED write tool:${req.toolName}(${truncate(canonicalArgs, 40)}) [baseE=${parent.baseEpoch} < curE=${inheritedEpoch}] -> review ${reviewChild.id} (E=${allocated})`,
-        data: {
-          toolName: req.toolName,
-          args: req.args,
-          effect,
-          originThoughtId: parent.id,
-          parentBaseEpoch: parent.baseEpoch,
-          currentEpoch: inheritedEpoch,
-          allocatedEnergy: allocated,
-          reviewThoughtId: reviewChild.id,
-          reason: 'stale_epoch_write_tool',
-        },
-      });
-
-      this.recordTrace({
-        type: 'THOUGHT_SPAWN',
-        epoch: inheritedEpoch,
-        thoughtId: reviewChild.id,
-        parentId: parent.id,
-        energy: allocated,
-        summary: `${reviewChild.id} <- ${parent.id} [write-review] (E=${allocated}, baseEpoch=${inheritedEpoch})`,
-        data: {
-          childId: reviewChild.id,
-          parentId: parent.id,
-          parentBaseEpoch: parent.baseEpoch,
-          baseEpoch: reviewChild.baseEpoch,
-          inheritedFromStaleParent: true,
-          downgradedFromWriteTool: req.toolName,
-          requestedEnergy: req.energy,
-          allocatedEnergy: allocated,
-          scaled,
-          reallocated,
-          focusPrompt: reviewChild.focusPrompt,
-        },
-      });
-      return;
-    }
-
-    // Async Tool Relay + Single-Flight Deduplication + pending_tool transparency.
-    this.dispatchSeq += 1;
-    const dispatchId = `disp_${this.dispatchSeq}`;
-    const cacheKey = `${req.toolName}::${canonicalArgs}`;
-    const job: ToolDispatchJob = {
-      dispatchId,
-      toolName: req.toolName,
-      args: req.args,
-      canonicalArgs,
-      cacheKey,
-      effect,
-      allocatedEnergy: allocated,
-      originThoughtId: parent.id,
-      rootIntentId: parent.rootIntentId,
-      dispatchedEpoch: inheritedEpoch,
-      relayFocusPrompt: req.relayFocusPrompt,
-      relayContextTags: req.relayContextTags ?? [],
-    };
-
-    // Increment activeTools synchronously BEFORE parent dies so quiescence cannot trigger prematurely.
-    const dispatchRunGen = this.runGeneration;
-    this.activeTools += 1;
-
-    const submitStatus = this.toolRunner.submit(job, {
-      onWritePending: (submittedJob) => {
-        const pendingTags = Array.from(
-          new Set([
-            'pending_tool',
-            submittedJob.toolName,
-            ...submittedJob.relayContextTags,
-            ...(typeof submittedJob.args.env === 'string'
-              ? [submittedJob.args.env.toLowerCase()]
-              : []),
-          ])
-        );
-
-        const pendingEntry = this.blackboard.write({
-          epoch: inheritedEpoch,
-          type: 'pending_tool',
-          content: `在途工具 [${submittedJob.dispatchId}]: ${submittedJob.toolName}(${submittedJob.canonicalArgs})（由 ${submittedJob.originThoughtId} 派发）`,
-          tags: pendingTags,
-          salience: 0.9,
-          createdBy: `tool_runner:${submittedJob.dispatchId}`,
-        });
-
-        this.recordTrace({
-          type: 'BOARD_WRITE',
-          epoch: inheritedEpoch,
-          thoughtId: submittedJob.originThoughtId,
-          summary: `pending_tool ${pendingEntry.id} [${submittedJob.dispatchId}]: ${submittedJob.toolName}(${truncate(submittedJob.canonicalArgs, 44)})`,
-          data: {
-            entryId: pendingEntry.id,
-            entryType: pendingEntry.type,
-            entryEpoch: pendingEntry.epoch,
-            currentEpoch: inheritedEpoch,
-            staleSource: false,
-            dispatchId: submittedJob.dispatchId,
-            toolName: submittedJob.toolName,
-            tags: pendingEntry.tags,
-            salience: pendingEntry.salience,
-          },
-        });
-
-        return pendingEntry.id;
-      },
-      onWriteResult: (leaderJob, ok, output, pendingEntryId) => {
-        if (this.disposed || dispatchRunGen !== this.runGeneration) return '';
-        const latestEpoch = this.blackboard.getEpoch();
-        const resultTags = Array.from(
-          new Set([
-            'tool_result',
-            leaderJob.toolName,
-            ...leaderJob.relayContextTags,
-            ...(typeof leaderJob.args.env === 'string' ? [leaderJob.args.env.toLowerCase()] : []),
-          ])
-        );
-
-        const boardEntry = this.blackboard.write(
-          {
-            epoch: latestEpoch,
-            type: 'tool_result',
-            content: output,
-            tags: resultTags,
-            salience: ok ? 0.88 : 0.7,
-            supersedes: [pendingEntryId],
-            createdBy: `tool:${leaderJob.toolName}`,
-          },
-          (stored) => {
-            this.recordTrace({
-              type: 'BOARD_WRITE',
-              epoch: latestEpoch,
-              summary: `tool:${leaderJob.toolName} -> ${stored.id} (supersedes ${pendingEntryId}): "${truncate(output, 58)}"`,
-              data: {
-                entryId: stored.id,
-                entryType: stored.type,
-                entryEpoch: stored.epoch,
-                currentEpoch: latestEpoch,
-                staleSource: false,
-                supersedes: [pendingEntryId],
-                tags: stored.tags,
-                salience: stored.salience,
-                toolName: leaderJob.toolName,
-                dispatchId: leaderJob.dispatchId,
-              },
-            });
+        if (!pending.length) {
+          p.status = 'waiting_tool';
+          this.activeThoughts--;
+        }
+        this.activeTools++;
+        pending.push(this.submitTool(p, call).then(result => {
+          if (current()) {
+            results[i] = result;
+            this.activeTools--;
           }
-        );
-
-        return boardEntry.id;
-      },
-      onComplete: (outcome) => {
-        if (this.disposed || dispatchRunGen !== this.runGeneration) return;
-        this.handleToolCompletion(outcome, dispatchRunGen);
-      },
-    });
-
-    if (submitStatus.kind === 'dispatched') {
-      this.totalToolsExecuted += 1;
-      this.recordTrace({
-        type: 'TOOL_DISPATCH',
-        epoch: inheritedEpoch,
-        thoughtId: parent.id,
-        energy: allocated,
-        summary: `${parent.id} -> tool:${req.toolName}(${canonicalArgs}) [${dispatchId}, ${effect}, relay E=${allocated}${scaled ? ` scaled from ${req.energy}` : ''}]`,
-        data: {
-          dispatchId,
-          toolName: req.toolName,
-          args: req.args,
-          canonicalArgs,
-          effect,
-          pendingEntryId: submitStatus.pendingEntryId,
-          originThoughtId: parent.id,
-          dispatchedEpoch: inheritedEpoch,
-          inheritedFromStaleParent: parentWasStale,
-          requestedEnergy: req.energy,
-          allocatedEnergy: allocated,
-          scaled,
-          reallocated,
-        },
+        }));
+      }
+      if (pending.length) {
+        queueMicrotask(() => this.pump());
+        await Promise.all(pending);
+        if (!current()) return;
+      }
+      if (!current()) return;
+      toolCalls.forEach(({ id, name }, i) => {
+        f.messages.push({ role: 'tool', toolCallId: id, name, content: results[i]! });
       });
-    } else if (submitStatus.kind === 'dedup_cache') {
-      this.totalToolsDeduped += 1;
-      this.recordTrace({
-        type: 'TOOL_DEDUP',
-        epoch: inheritedEpoch,
-        thoughtId: parent.id,
-        energy: allocated,
-        summary: `${parent.id} DEDUP(cache_hit, age=${submitStatus.ageMs}ms) tool:${req.toolName}(${truncate(canonicalArgs, 40)}) -> reuse ${submitStatus.reusedBoardEntryId}`,
-        data: {
-          dispatchId,
-          mode: 'cache_hit',
-          toolName: req.toolName,
-          canonicalArgs,
-          cacheKey: submitStatus.cacheKey,
-          reusedBoardEntryId: submitStatus.reusedBoardEntryId,
-          ageMs: submitStatus.ageMs,
-          allocatedEnergy: allocated,
-        },
-      });
-    } else {
-      this.totalToolsDeduped += 1;
-      this.recordTrace({
-        type: 'TOOL_DEDUP',
-        epoch: inheritedEpoch,
-        thoughtId: parent.id,
-        energy: allocated,
-        summary: `${parent.id} DEDUP(in_flight_coalesced -> ${submitStatus.leaderDispatchId}) tool:${req.toolName}(${truncate(canonicalArgs, 40)})`,
-        data: {
-          dispatchId,
-          mode: 'in_flight_coalesced',
-          toolName: req.toolName,
-          canonicalArgs,
-          cacheKey: submitStatus.cacheKey,
-          leaderDispatchId: submitStatus.leaderDispatchId,
-          pendingEntryId: submitStatus.pendingEntryId,
-          allocatedEnergy: allocated,
-        },
-      });
+      if (blocked) {
+        die = false;
+        sleep = undefined;
+        if (p.step >= p.maxSteps) {
+          // A last-step guard still needs a reviewer, even if this step spent
+          // the original grant. Charge any new grant to the session budget.
+          if (!this.unlimitedEnergy && f.remainingEnergy < this.eMin) {
+            f.remainingEnergy += this.allocateSessionEnergy(Math.max(this.eMin, this.cThink), 'review');
+          }
+          this.spawn(f, { role: 'review', focusPrompt: guardNotice + ' Review ' + p.id + ' ' + p.focusPrompt,
+            energy: f.remainingEnergy, contextTags: ['user_impulse'] });
+        }
+      }
+      if (!die && p.step < p.maxSteps && !this.unlimitedEnergy && f.remainingEnergy < this.cThink) {
+        this.lastEnergyDropSeqByEpoch.set(this.blackboard.getEpoch(), ++this.monotonicSeq);
+        this.trace(p, 'ENERGY_DROP', 'cannot afford next step', { remainingEnergy: f.remainingEnergy, thinkCost });
+        die = true;
+      }
+      if (!current()) return;
+      this.release(f);
+      if (die || p.step >= p.maxSteps) this.finish(f);
+      else if (sleep) this.suspend(f, sleep);
+      else this.resume(f);
+    } catch (error) {
+      if (!current()) return;
+      this.totalThoughtErrors++;
+      const message = error instanceof Error ? error.message : String(error);
+      this.trace(p, 'THOUGHT_ERROR', message, { error: message });
+      this.recordThoughtErrorToBoard(p, p.observedEpoch, message);
+      this.release(f);
+      this.finish(f);
+    } finally {
+      if (current()) this.pump();
     }
   }
 
-  private handleToolCompletion(outcome: ToolCompletionOutcome, dispatchRunGen: number): void {
-    if (this.disposed || dispatchRunGen !== this.runGeneration) return;
-    const { job, ok, durationMs, boardEntryId, supersededPendingId, dedupMode } = outcome;
-    const latestEpoch = this.blackboard.getEpoch();
+  private release(f: FiberRuntimeState): void {
+    if (this.active.delete(f.packet.id) && f.packet.status === 'running') this.activeThoughts--;
+  }
 
-    try {
-      if (this.disposed || dispatchRunGen !== this.runGeneration) return;
-      const tags = Array.from(
-        new Set([
-          'tool_result',
-          job.toolName,
-          ...job.relayContextTags,
-          ...(typeof job.args.env === 'string' ? [job.args.env.toLowerCase()] : []),
-        ])
-      );
+  private finish(f: FiberRuntimeState): void {
+    const p = f.packet;
+    p.status = 'dead';
+    const cleared = f.messages.length;
+    f.messages.length = 0;
+    this.lastThoughtDieRemEnergyByEpoch.set(p.observedEpoch, f.remainingEnergy);
+    this.trace(p, 'THOUGHT_DIE', 'finished after ' + p.step + ' steps', {
+      stepsExecuted: f.stepsExecuted, scratchpadClearedMessages: cleared, remainingEnergy: f.remainingEnergy,
+      thinkCost: this.unlimitedEnergy ? 0 : this.cThink, childrenIds: f.childrenIds,
+    });
+    this.notifyCompleted(p.id);
+  }
 
-      const relayPacket = this.createThoughtPacket({
-        parentId: job.originThoughtId,
-        rootIntentId: job.rootIntentId,
-        enqueuedEpoch: latestEpoch,
-        baseEpoch: latestEpoch,
-        energy: job.allocatedEnergy,
-        focusPrompt: `${job.relayFocusPrompt}（工具 ${job.toolName} 返回已写入黑板 ${boardEntryId}${dedupMode ? `，经单飞复用:${dedupMode}` : ''}）`,
-        contextTags: tags,
-        pinnedEntryIds: [boardEntryId],
-      });
+  private resume(f: FiberRuntimeState): void {
+    f.packet.step++;
+    f.packet.energy = f.remainingEnergy;
+    f.packet.status = 'queued';
+    this.queue.push(f);
+  }
 
-      this.enqueue(relayPacket);
+  private suspend(f: FiberRuntimeState, args: Args): void {
+    const p = f.packet;
+    p.status = 'sleeping';
+    p.sleepReason = str(args.reason);
+    p.wakeOnTags = strings(args.wakeOnTags).map(t => t.toLowerCase());
+    p.waitForFibers = strings(args.waitForFibers);
+    this.sleepingFiberMap.set(p.id, f);
+    const timeoutMs = numberOr(args.timeoutMs, 0);
+    if (timeoutMs > 0) {
+      f.sleepTimer = setTimeout(() => this.wakeSleepingFiber(f, 'timeout'), timeoutMs);
+    }
+    this.trace(p, 'FIBER_SLEEP', p.sleepReason, {
+      step: p.step, maxSteps: p.maxSteps, reason: p.sleepReason,
+      wakeOnTags: p.wakeOnTags, waitForFibers: p.waitForFibers, timeoutMs,
+    });
+    this.notifyCompleted();
+  }
 
-      this.recordTrace({
-        type: 'TOOL_DONE',
-        epoch: latestEpoch,
-        thoughtId: relayPacket.id,
-        parentId: job.originThoughtId,
-        energy: relayPacket.energy,
-        summary: `tool:${job.toolName} done (${durationMs}ms, ${ok ? 'ok' : 'err'}${dedupMode ? `, ${dedupMode}` : ''}) -> relay ${relayPacket.id} (E=${relayPacket.energy}, baseEpoch=${latestEpoch})`,
-        data: {
-          dispatchId: job.dispatchId,
-          toolName: job.toolName,
-          originThoughtId: job.originThoughtId,
-          durationMs,
-          ok,
-          boardEntryId,
-          ...(supersededPendingId ? { supersededPendingId } : {}),
-          ...(dedupMode ? { dedupMode } : {}),
-          relayThoughtId: relayPacket.id,
-          relayEpoch: latestEpoch,
-          relayEnergy: relayPacket.energy,
-        },
-      });
-    } finally {
-      // Decrement activeTools AFTER enqueuing relay thought so quiescence cannot trigger prematurely.
-      this.activeTools = Math.max(0, this.activeTools - 1);
-      if (!this.disposed && dispatchRunGen === this.runGeneration) {
-        this.pump();
-        this.checkQuiescence();
+  private notifyCompleted(id?: string): void {
+    for (const f of this.sleepingFiberMap.values()) {
+      const ids = f.packet.waitForFibers;
+      if (ids?.length && ids.every(target => !this.active.has(target) &&
+        !this.sleepingFiberMap.has(target) && !this.queue.some(q => q.packet.id === target))) {
+        this.wakeSleepingFiber(f, 'children_completed', id);
       }
     }
+  }
+
+  private wakeSleepingFiber(f: FiberRuntimeState, wakeReason: string, wokenBy?: string,
+    message?: string, triggerEntryId?: string): void {
+    const p = f.packet;
+    if (!this.sleepingFiberMap.delete(p.id)) return;
+    clearTimeout(f.sleepTimer);
+    f.sleepTimer = undefined;
+    delete p.sleepReason;
+    delete p.wakeOnTags;
+    delete p.waitForFibers;
+    f.pendingWakeNotes.push([wakeReason, wokenBy, triggerEntryId, message].filter(Boolean).join(' '));
+    this.resume(f);
+    this.hasBeenActive = true;
+    this.trace(p, 'FIBER_WAKE', wakeReason, { step: p.step, maxSteps: p.maxSteps, wakeReason, wokenBy, triggerEntryId });
+    queueMicrotask(() => this.pump());
+  }
+
+  private hasPendingWake(): boolean {
+    return [...this.sleepingFiberMap.values()].some(f => f.sleepTimer || !f.autoWokenOnIdle);
+  }
+
+  private spawn(f: FiberRuntimeState, args: Args): string {
+    const p = f.packet;
+    const focusPrompt = str(args.focusPrompt);
+    if (!focusPrompt) return 'Missing focusPrompt';
+    const energy = this.unlimitedEnergy ? 100 : Math.min(f.remainingEnergy,
+      Math.floor(numberOr(args.energy, Math.max(this.eMin, f.remainingEnergy / 2))));
+    if (!this.unlimitedEnergy && energy < this.eMin) {
+      this.lastEnergyDropSeqByEpoch.set(this.blackboard.getEpoch(), ++this.monotonicSeq);
+      this.trace(p, 'ENERGY_DROP', focusPrompt, { allocatedEnergy: energy, remainingEnergy: f.remainingEnergy });
+      return '[ENERGY_DROP] Insufficient energy to spawn';
+    }
+    const epoch = this.blackboard.getEpoch();
+    const duplicate = this.findDuplicateFocus(epoch, focusPrompt);
+    if (duplicate) {
+      this.totalThoughtsDeduped++;
+      this.trace(p, 'THOUGHT_DEDUP', focusPrompt, { ...duplicate });
+      return '[THOUGHT_DEDUP] Already delegated to ' + duplicate.thoughtId;
+    }
+    if (!this.unlimitedEnergy) f.remainingEnergy -= energy;
+    const role = str(args.role) || undefined;
+    const child = this.createThoughtPacket({
+      role, parentId: p.id, rootIntentId: p.rootIntentId, enqueuedEpoch: epoch, baseEpoch: epoch,
+      energy, focusPrompt, contextTags: strings(args.contextTags),
+    });
+    child.maxSteps = Math.min(50, Math.max(1, Math.floor(numberOr(args.maxSteps, this.defaultMaxSteps))));
+    f.childrenIds.push(child.id);
+    this.registerFocusFingerprint(epoch, child.id, focusPrompt);
+    this.enqueue(child);
+    const notice = 'Spawned child ' + child.id + (role ? ' (' + role + ')' : '') + ' running in parallel';
+    this.trace(child, 'THOUGHT_SPAWN', notice, { childId: child.id, parentId: p.id, focusPrompt, allocatedEnergy: energy, role });
+    queueMicrotask(() => this.pump());
+    return notice;
+  }
+
+  private writeBoard(p: ThoughtPacket, args: Args): string {
+    const type = str(args.entryType) as BlackboardEntryType;
+    const content = str(args.content);
+    if (!writable.includes(type) || !content) return 'Invalid entryType or empty content';
+    const stale = p.observedEpoch < this.blackboard.getEpoch();
+    if (stale && CONTROL_PLANE_ENTRY_TYPES.has(type)) {
+      this.trace(p, 'BOARD_BLOCKED_STALE_CONTROL', type, { entryType: type, observedEpoch: p.observedEpoch });
+      return '[BLOCKED_STALE_CONTROL] Read the latest user impulse before updating ' + type;
+    }
+    const supersedes = strings(args.supersedes).filter(id => {
+      const target = this.blackboard.getEntry(id);
+      return target && (!stale || (target.epoch === p.observedEpoch && !CONTROL_PLANE_ENTRY_TYPES.has(target.type)));
+    });
+    const entry = this.blackboard.write({
+      type, epoch: p.observedEpoch, content, supersedes, tags: strings(args.tags), createdBy: p.id,
+      salience: typeof args.salience === 'number' ? args.salience : undefined,
+    });
+    this.trace(p, 'BOARD_WRITE', type + ' ' + entry.id, { entryId: entry.id, entryType: type,
+      entryEpoch: entry.epoch, tags: entry.tags, staleSource: stale });
+    for (const entryId of entry.supersedes ?? []) {
+      this.trace(p, 'BOARD_SUPERSEDE', entryId, { entryId, supersededBy: entry.id });
+    }
+    return 'Wrote ' + entry.id + ' [' + type + ']';
+  }
+
+  private surface(p: ThoughtPacket, args: Args): string {
+    const currentEpoch = this.blackboard.getEpoch();
+    const decision = this.gate.evaluate({
+      thoughtId: p.id, baseEpoch: p.observedEpoch, currentEpoch, message: str(args.message),
+      urgency: args.urgency === 'milestone' || args.urgency === 'stream_chunk' ? args.urgency : 'final',
+      tags: strings(args.tags), confidence: numberOr(args.confidence, 0.9),
+      supersedesPrevious: args.supersedesPrevious === true,
+    });
+    if (!decision.passed) {
+      const { reason, detail } = decision.record;
+      this.trace(p, 'SURFACE_BLOCKED', detail, { ...decision.record });
+      return '[SURFACE_BLOCKED:' + reason + '] ' + detail;
+    }
+    const out = decision.output;
+    this.lastSurfacePassSeqByEpoch.set(currentEpoch, ++this.monotonicSeq);
+    this.lastSurfaceUrgencyByEpoch.set(currentEpoch, out.urgency);
+    this.trace(p, 'SURFACE_PASS', truncate(out.message, 80), { ...out, surfaceId: out.id });
+    this.echoSurfaceOutputToBoard(out);
+    return 'Surfaced ' + out.id + ' (' + out.urgency + ')';
+  }
+
+  private submitTool(p: ThoughtPacket, call: LLMToolCall): Promise<string> {
+    const { name: toolName, args } = call;
+    const effect = this.tools.get(toolName)?.effect ?? 'read';
+    const dispatchId = 'D' + ++this.dispatchSeq;
+    const canonicalArgs = canonicalizeArgs(args);
+    const job: ToolDispatchJob = {
+      dispatchId, toolName, args, effect, canonicalArgs, signal: this.runAbortController.signal,
+      cacheKey: effect === 'read' ? toolName + ':' + canonicalArgs : dispatchId,
+      originThoughtId: p.id, dispatchedEpoch: p.observedEpoch, rootIntentId: p.rootIntentId,
+      allocatedEnergy: 0, relayFocusPrompt: p.focusPrompt, relayContextTags: p.contextTags,
+    };
+    const tags = [toolName, ...p.contextTags];
+    const data = { toolName, dispatchId, args, effect };
+    return new Promise<string>((resolve) => {
+      const status = this.toolRunner.submit(job, {
+        onWritePending: () => {
+          const entry = this.blackboard.write({ type: 'pending_tool', tags, createdBy: p.id,
+            epoch: job.dispatchedEpoch, content: toolName + ' ' + canonicalArgs });
+          this.totalToolsExecuted++;
+          this.trace(p, 'TOOL_DISPATCH', toolName, { ...data, pendingEntryId: entry.id });
+          return entry.id;
+        },
+        onWriteResult: (_, ok, output, pendingEntryId) => {
+          const entry = this.blackboard.write({ type: 'tool_result', tags, createdBy: p.id,
+            epoch: job.dispatchedEpoch, content: output, supersedes: [pendingEntryId] });
+          this.trace(p, 'BOARD_SUPERSEDE', pendingEntryId, { entryId: pendingEntryId, supersededBy: entry.id });
+          return entry.id;
+        },
+        onComplete: outcome => {
+          if (!job.signal?.aborted) {
+            this.trace(p, 'TOOL_DONE', toolName, { ...data, ok: outcome.ok, durationMs: outcome.durationMs,
+              boardEntryId: outcome.boardEntryId, dedupMode: outcome.dedupMode });
+          }
+          resolve(outcome.output);
+        },
+      });
+      if (status.kind !== 'dispatched') {
+        this.totalToolsDeduped++;
+        this.trace(p, 'TOOL_DEDUP', toolName, { ...data, ...status });
+      }
+    }).catch(error => '[TOOL_ERROR] ' + String(error));
   }
 
   private echoSurfaceOutputToBoard(output: SurfaceOutput): void {
@@ -2498,7 +1957,7 @@ export class FluxEngine {
       enqueuedEpoch: epoch,
       baseEpoch: epoch,
       energy: sessionGrant,
-      focusPrompt: `[静默兜底汇聚] 全网分支已执行完毕，当前 epoch=${epoch} 在最近一次对外汇报之后仍有 ${unsurfacedEvidence.length} 条未汇总的活跃证据（fact/conclusion/tool_result）。严禁再调用任何工具（dispatch_tool）或派生新分支（spawn），请直接基于当前黑板全部最新证据与活跃用户指令，输出一份完整清晰的最终总结 surface（必须设置 urgency: "final", supersedesPrevious: true）。`,
+      focusPrompt: `[静默兜底汇聚] 全网分支已执行完毕，当前 epoch=${epoch} 在最近一次对外汇报之后仍有 ${unsurfacedEvidence.length} 条未汇总的活跃证据（fact/conclusion/tool_result）。请勿调用外部工具或派生新分支，请直接基于当前黑板全部最新证据与活跃用户指令，输出一份完整清晰的最终总结 surface（必须设置 urgency: "final", supersedesPrevious: true）。`,
       contextTags: ['resonance', 'quiescence_synthesis', 'conclusion', 'fact', 'tool_result'],
     });
 
@@ -2527,10 +1986,19 @@ export class FluxEngine {
   }
 
   private checkQuiescence(): void {
-    if (this.disposed || !this.hasBeenActive || !this.isQuiescent()) return;
+    // The last tool callback can resolve before Promise.all resumes its fiber.
+    if (this.disposed || !this.hasBeenActive || this.active.size || !this.isQuiescent()) return;
 
     const epoch = this.blackboard.getEpoch();
     if (!this.stoppedEpochs.has(epoch)) {
+      for (const f of this.sleepingFiberMap.values()) {
+        if (!f.sleepTimer && !f.autoWokenOnIdle) {
+          f.autoWokenOnIdle = true;
+          this.wakeSleepingFiber(f, 'quiescence_fallback', 'kernel',
+            '[内核唤醒] 当前已无其他运行中分支，请基于现有黑板证据收尾并调用 die 结束。');
+        }
+      }
+      if (!this.isQuiescent() || this.hasPendingWake()) return;
       // Universal Quiescence-Guard: prevent high-value conclusions from dying silently on the blackboard.
       if (this.tryFireQuiescenceGuard()) {
         return;
@@ -2543,6 +2011,7 @@ export class FluxEngine {
       }
     }
 
+    this.hasBeenActive = false;
     try {
       this.recordTrace({
         type: 'ENGINE_QUIESCENT',
