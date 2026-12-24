@@ -1,5 +1,9 @@
 # flux-mind
 
+[![Version](https://img.shields.io/badge/version-2.1.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-68%2F68_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
+
+**简体中文** | [English](./README.en.md)
+
 > 弹性生命周期（1~N 步即完即释 · 非阻塞父子同跑 · 冻结快照按需 `fork`）、四协议原生流式推理与认知层全双工可打断的 Agent 运行时微内核（TypeScript / Node.js，v2.1.0）
 
 `flux-mind` 是一套纯粹的领域无关 Agent 认知运行时微内核（不内置任何文件系统或业务工具，外部工具生态全权交由上层 Agent 框架按需注入），附带零打包依赖的可挂载可视化调试台 **Flux-Mind Studio DevTools**。
@@ -10,7 +14,7 @@
 
 传统 Agent 要么是**常驻死循环**（父 `await` 子阻塞输入、几万字废日志单调堆积导致上下文腐烂），要么是**极端一步一死**（打碎 Prefix KV Cache、丢失强因果推理细节）。
 
-`flux-mind v2.0` 将每个执行单元统一抽象为基于大模型原生 `messages[] + tool_calls` 的**弹性生命周期 Fiber**：
+`flux-mind v2.1` 将每个执行单元统一抽象为基于大模型原生 `messages[] + tool_calls` 的**弹性生命周期 Fiber**：
 
 1. **1~N 步弹性生死 + 私有草稿局部 GC**
    - **1 步即死（快探针 / 轻量问答 / 路由）**：单轮直接回复或调用 `die`，1 步完成即刻释放销毁，零常驻开销。
@@ -153,7 +157,7 @@ await devtools.close(); // 关闭 DevTools 不会销毁外部挂载的 engine
 - `src/gate.ts` / `src/resonance.ts` / `src/tools.ts`：`SurfaceGate` 表层意识闸门、`ResonanceEngine` 联想唤醒引擎与抽象 `ToolRegistry`。
 - `src/llm.ts`：零外部依赖的四大原生协议适配器（`OpenAICompatProvider`、`OpenAIResponsesProvider`、`AnthropicMessagesProvider`、`GeminiProvider`、`createLLMProvider` 工厂与 SSE 流解析器）及全景流式 Mock 模拟器。
 - `src/server.ts`：可独立运行或作为 `flux-mind/devtools` 挂载外部引擎的实时遥测 WebSocket 服务。
-- `src/demo-mock.ts` / `src/demo-live.ts` / `src/test-v2.ts`：全景慢放剧本、终端全双工入口与 `v2.0` 零外网自动化测试套件。
+- `src/demo-mock.ts` / `src/demo-live.ts` / `src/test-v2.ts`：全景慢放剧本、终端全双工入口与零外网自动化测试套件。
 - `public/`：零打包依赖的 Flux-Mind Studio 三栏控制台（全双工对话与急停 / 多步与快照 Fork SVG 拓扑图 / 黑板记忆手术与 Trace 面板）。
 
 ---
