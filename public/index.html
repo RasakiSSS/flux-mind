@@ -40,6 +40,29 @@
           <span id="timescale-value" class="mono-val">6.0x</span>
         </div>
 
+        <div id="protocol-wrap" class="control-select-wrap" style="display: none;" title="Live 原生接口协议（零外部依赖支持 OpenAI Chat / Responses / Anthropic Messages / Gemini API）">
+          <label class="ctrl-label" for="protocol-select">协议</label>
+          <select id="protocol-select" class="hud-select">
+            <option value="openai-chat" selected>OpenAI Chat</option>
+            <option value="openai-responses">OpenAI Responses</option>
+            <option value="anthropic">Anthropic Messages</option>
+            <option value="gemini">Gemini API</option>
+          </select>
+        </div>
+
+        <div id="reasoning-wrap" class="control-select-wrap" style="display: none;" title="跨协议推理思考强度（自动映射 reasoning_effort / Responses reasoning / Anthropic thinking / Gemini thinkingConfig）">
+          <label class="ctrl-label" for="reasoning-select">思考</label>
+          <select id="reasoning-select" class="hud-select">
+            <option value="" selected>默认</option>
+            <option value="none">None</option>
+            <option value="minimal">Minimal</option>
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+            <option value="xhigh">XHigh</option>
+          </select>
+        </div>
+
         <div id="budget-wrap" class="control-select-wrap" style="display: none;" title="Live 能量模式（默认 ∞ 无限能量直跑到底；也可选有限预算档位做能量守恒压测）">
           <label class="ctrl-label" for="budget-select">预算</label>
           <select id="budget-select" class="hud-select">
@@ -49,6 +72,11 @@
             <option value="300">深度 300 (≤30步)</option>
           </select>
         </div>
+
+        <label id="stream-wrap" class="toggle-chip" style="display: none;" title="启用 SSE 流式传输（实时透传思考链与 Markdown 正文 Token）">
+          <input id="toggle-stream" type="checkbox" checked />
+          <span>流式</span>
+        </label>
       </div>
 
       <div class="hud-right">

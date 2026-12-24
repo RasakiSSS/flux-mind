@@ -1,7 +1,7 @@
-import { setTimeout as delay } from 'node:timers/promises';
+﻿import { setTimeout as delay } from 'node:timers/promises';
 import { clampTimeScale } from './tools.js';
 import type { FluxEngine } from './engine.js';
-import type { AssetRef, ContentPart, LLMInferInput, LLMInferOutput, LLMProvider, LLMToolCall, ToolDescriptor } from './types.js';
+import type { AssetRef, ContentPart, LLMInferInput, LLMInferOutput, LLMProvider, LLMToolCall, ToolDescriptor, LLMProtocol, ReasoningEffort } from './types.js';
 
 export type { LLMProvider };
 
@@ -83,7 +83,7 @@ function parseArgs(raw: unknown): Record<string, unknown> {
   return args as Record<string, unknown>;
 }
 
-export interface OpenAICompatOptions {
+export interface CommonLLMProviderOptions {
   instructions?: string;
   baseUrl?: string;
   apiKey?: string;
@@ -93,7 +93,87 @@ export interface OpenAICompatOptions {
   maxRetries?: number;
   retryBaseDelayMs?: number;
   temperature?: number;
+  reasoningEffort?: ReasoningEffort;
+  stream?: boolean;
+  maxTokens?: number;
   resolveAsset?: (asset: AssetRef) => Promise<ContentPart | null> | ContentPart | null;
+}
+export interface OpenAICompatOptions extends CommonLLMProviderOptions {}
+export interface OpenAIResponsesOptions extends CommonLLMProviderOptions {}
+export interface AnthropicMessagesOptions extends CommonLLMProviderOptions {}
+export interface GeminiProviderOptions extends CommonLLMProviderOptions {}
+export interface CreateLLMProviderOptions extends CommonLLMProviderOptions { protocol?: LLMProtocol }
+
+export function parseReasoningEffort(value?: string): ReasoningEffort | undefined {
+  return ['none','minimal','low','medium','high','xhigh'].includes(value ?? '') ? value as ReasoningEffort : undefined;
+}
+function protocolOf(value = 'openai-chat'): LLMProtocol {
+  switch (value.trim().toLowerCase()) {
+    case 'openai-responses': case 'responses': return 'openai-responses';
+    case 'anthropic': case 'claude': case 'anthropic-messages': return 'anthropic';
+    case 'gemini': case 'google': return 'gemini';
+    case 'openai-chat': case 'openai': case '': return 'openai-chat';
+    default: throw new Error('Unsupported LLM protocol: ' + value);
+  }
+}
+
+export function resolveLLMConfigFromEnv(protocol = protocolOf(process.env.LLM_PROTOCOL)) {
+  const env = process.env;
+  const [url, key, model] = protocol === 'anthropic'
+    ? [env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com', env.ANTHROPIC_API_KEY, 'claude-3-7-sonnet-latest']
+    : protocol === 'gemini'
+      ? [env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta', env.GEMINI_API_KEY ?? env.GOOGLE_API_KEY, 'gemini-2.5-flash']
+      : [env.OPENAI_BASE_URL || 'https://api.openai.com/v1', env.OPENAI_API_KEY, 'gpt-4o-mini'];
+  return {
+    protocol, baseUrl: env.LLM_BASE_URL || url!, apiKey: env.LLM_API_KEY ?? key ?? '',
+    model: env.LLM_MODEL ?? model!, reasoningEffort: parseReasoningEffort(env.LLM_REASONING_EFFORT),
+    stream: env.LLM_STREAM?.toLowerCase() !== 'false',
+  };
+}
+
+async function* parseSseEvents(body: ReadableStream<Uint8Array>, signal: AbortSignal, reset: () => void) {
+  const reader = body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', cancel, { once: true });
+  const decoder = new TextDecoder();
+  let pending = '';
+  let event: string | null = null;
+  let data: string[] = [];
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const { value, done } = await reader.read();
+      signal.throwIfAborted();
+      reset();
+      const lines = (pending + decoder.decode(value, { stream: !done }) + (done ? '\n\n' : '')).split(/\r?\n/);
+      pending = lines.pop()!;
+      for (const line of lines) {
+        signal.throwIfAborted();
+        if (!line) {
+          const joined = data.join('\n');
+          if (joined.trim() === '[DONE]') return;
+          if (joined) yield { event, data: joined };
+          data = [];
+          event = null;
+        } else if (line.startsWith('event:')) event = line.slice(6).trim();
+        else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+        else if (line === 'data') data.push('');
+      }
+      if (done) break;
+    }
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    cancel();
+    reader.releaseLock();
+  }
+}
+
+// Provider JSON is decoded at the protocol boundary. Only normalized outputs enter the engine.
+type Wire = Record<string, any>;
+type Emit = NonNullable<LLMInferInput['onDelta']>;
+interface Decoder {
+  consume(value: Wire, streaming: boolean): void;
+  finish(): LLMInferOutput;
 }
 
 class RetryableHttpError extends Error {
@@ -113,30 +193,34 @@ class RequestTimeoutError extends Error {
 }
 
 class SessionDisposedError extends Error {
-  constructor(message = 'Session disposed') {
+  constructor(message = 'LLM request aborted because engine was disposed.') {
     super(message);
     this.name = 'SessionDisposedError';
   }
 }
 
-export class OpenAICompatProvider implements LLMProvider {
-  readonly name = 'OpenAICompatProvider';
-  private readonly instructions: string;
-  private readonly baseUrl: string;
-  private readonly apiKey: string;
-  private readonly model: string;
-  private readonly timeoutMs: number;
+abstract class HttpProvider implements LLMProvider {
+  abstract readonly name: string;
+  abstract inferStep(input: LLMInferInput, signal?: AbortSignal): Promise<LLMInferOutput>;
+  protected readonly instructions: string;
+  protected readonly baseUrl: string;
+  protected readonly apiKey: string;
+  protected readonly model: string;
+  protected readonly timeoutMs: number;
   private readonly timeoutRetries: number;
   private readonly maxRetries: number;
   private readonly retryBaseDelayMs: number;
-  private readonly temperature: number;
-  private readonly resolveAsset?: OpenAICompatOptions['resolveAsset'];
+  protected readonly resolveAsset?: OpenAICompatOptions['resolveAsset'];
+  protected readonly reasoningEffort?: ReasoningEffort;
+  protected readonly explicitTemperature?: number;
+  protected readonly stream: boolean;
 
-  constructor(options: OpenAICompatOptions = {}) {
+  constructor(readonly protocol: LLMProtocol, options: CommonLLMProviderOptions) {
+    const config = resolveLLMConfigFromEnv(protocol);
     this.instructions = options.instructions?.trim() ?? '';
-    this.baseUrl = (options.baseUrl ?? process.env.LLM_BASE_URL ?? 'https://api.openai.com/v1').trim();
-    this.apiKey = (options.apiKey ?? process.env.LLM_API_KEY ?? '').trim();
-    this.model = (options.model ?? process.env.LLM_MODEL ?? 'gpt-4o-mini').trim();
+    this.baseUrl = (options.baseUrl ?? config.baseUrl).trim().replace(/\/+$/, '');
+    this.apiKey = (options.apiKey ?? config.apiKey).trim();
+    this.model = (options.model ?? config.model).trim();
     const envTimeout = Number(process.env.LLM_TIMEOUT_MS ?? 90000);
     this.timeoutMs =
       options.timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : 90000);
@@ -150,8 +234,10 @@ export class OpenAICompatProvider implements LLMProvider {
     );
     this.maxRetries = Math.max(0, options.maxRetries ?? 2);
     this.retryBaseDelayMs = Math.max(20, options.retryBaseDelayMs ?? 400);
-    this.temperature = options.temperature ?? 0.2;
+    this.explicitTemperature = options.temperature;
+    this.reasoningEffort = options.reasoningEffort ?? config.reasoningEffort;
     this.resolveAsset = options.resolveAsset;
+    this.stream = options.stream ?? config.stream;
   }
 
   getTimeoutMs(): number {
@@ -166,16 +252,7 @@ export class OpenAICompatProvider implements LLMProvider {
     return this.buildSystemPrompt(tools, unlimitedEnergy);
   }
 
-  private resolveEndpoint(): string {
-    const trimmed = this.baseUrl.replace(/\/+$/, '');
-    if (trimmed.endsWith('/chat/completions')) {
-      return trimmed;
-    }
-    return `${trimmed}/chat/completions`;
-  }
-
-
-  private buildSystemPrompt(_tools: ToolDescriptor[], unlimitedEnergy: boolean): string {
+  protected buildSystemPrompt(_tools: ToolDescriptor[], unlimitedEnergy: boolean): string {
     return [
       'Use write_board, surface, spawn, fork, and die. Batch independent tool calls in one step, such as write_board + surface + die.',
       'Never wait for human input. Write a plan_anchor, surface the request, then die. The kernel forks your frozen context when the user replies.',
@@ -187,156 +264,423 @@ export class OpenAICompatProvider implements LLMProvider {
     ].filter(Boolean).join('\n\n');
   }
 
-  private async fetchWithTimeout(
-    endpoint: string,
-    body: string,
-    externalSignal?: AbortSignal
-  ): Promise<{ status: number; text: string }> {
-    if (externalSignal?.aborted) {
-      throw new SessionDisposedError('LLM request aborted because engine was disposed.');
-    }
-
-    const controller = new AbortController();
-    let didTimeout = false;
-    let didExternalAbort = false;
-
-    const onExternalAbort = () => {
-      didExternalAbort = true;
-      controller.abort(new SessionDisposedError('LLM request aborted because engine was disposed.'));
-    };
-    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
-
-    const timer = setTimeout(() => {
-      didTimeout = true;
-      controller.abort(new RequestTimeoutError(this.timeoutMs));
-    }, this.timeoutMs);
-
-    try {
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.apiKey}`,
-        },
-        body,
-        signal: controller.signal,
-      });
-      return { status: response.status, text: await response.text() };
-    } catch (err) {
-      if (didExternalAbort || externalSignal?.aborted) {
-        throw new SessionDisposedError('LLM request aborted because engine was disposed.');
-      }
-      if (didTimeout) {
-        throw new RequestTimeoutError(this.timeoutMs);
-      }
-      throw err;
-    } finally {
-      clearTimeout(timer);
-      externalSignal?.removeEventListener('abort', onExternalAbort);
-    }
+  protected get sampling() {
+    return { temperature: this.explicitTemperature ?? (!this.reasoningEffort || this.reasoningEffort === 'none' ? 0.2 : undefined) };
   }
 
-
-  async inferStep(input: LLMInferInput, signal?: AbortSignal): Promise<LLMInferOutput> {
-    if (!this.apiKey) throw new Error('LLM_API_KEY is missing');
-    const messages = await Promise.all(input.messages.map(async msg => {
-      if (msg.role === 'tool') return { role: 'tool', tool_call_id: msg.toolCallId, content: msg.content };
-      if (msg.role === 'user' && Array.isArray(msg.content)) {
-        const content = await Promise.all(msg.content.map(async part => this.serializeContentPart(part)));
-        return { role: 'user', content: content.flat() };
-      }
-      if (msg.role !== 'assistant') return msg;
-      return {
-        role: msg.role, content: msg.content || null,
-        tool_calls: msg.toolCalls?.map(tc => ({
-          id: tc.id, type: 'function', function: { name: tc.name, arguments: JSON.stringify(tc.args) },
-        })),
-      };
+  protected async hydrate(content: string | ContentPart[]) {
+    const parts: ContentPart[] = typeof content === 'string' ? [{ type: 'text', text: content }] : content;
+    return Promise.all(parts.map(async part => {
+      if (part.type !== 'asset_ref') return part;
+      const resolved = await this.resolveAsset?.(part.asset);
+      return resolved && resolved.type !== 'asset_ref' ? resolved :
+        { type: 'text' as const, text: '[Asset ' + part.asset.id + ': ' + (part.asset.label ?? part.asset.kind) + ']' };
     }));
-    if (messages[0]?.role !== 'system') {
-      messages.unshift({ role: 'system', content: this.buildSystemPrompt(input.tools, !!input.packet.unlimitedEnergy) });
+  }
+
+  protected async request(input: LLMInferInput, signal: AbortSignal | undefined, endpoint: string,
+    body: unknown, decode: (emit: Emit) => Decoder,
+    headers: Record<string, string> = { Authorization: 'Bearer ' + this.apiKey }): Promise<LLMInferOutput> {
+    if (!this.apiKey) throw new Error('LLM_API_KEY is missing');
+    const payload = JSON.stringify(body);
+    let timeouts = 0, retries = 0;
+    while (true) {
+      if (signal?.aborted) throw new SessionDisposedError();
+      const controller = new AbortController();
+      const abort = () => controller.abort(new SessionDisposedError());
+      signal?.addEventListener('abort', abort, { once: true });
+      const timer = setTimeout(() => controller.abort(new RequestTimeoutError(this.timeoutMs)), this.timeoutMs);
+      let emitted = false;
+      let attempt: number;
+      try {
+        const decoder = decode(delta => {
+          controller.signal.throwIfAborted();
+          if (!delta.delta) return;
+          emitted = true;
+          input.onDelta?.(delta);
+        });
+        const response = await fetch(endpoint, {
+          method: 'POST', body: payload, signal: controller.signal,
+          headers: { 'Content-Type': 'application/json', ...headers },
+        });
+        if (!response.ok) {
+          const message = 'HTTP ' + response.status + ' ' + (await response.text()).slice(0, 500);
+          if (response.status === 429 || response.status >= 500) throw new RetryableHttpError(response.status, message);
+          throw new Error(message);
+        }
+        if (response.headers.get('content-type')?.toLowerCase().includes('text/event-stream') && response.body) {
+          for await (const { event, data } of parseSseEvents(response.body, controller.signal, () => timer.refresh())) {
+            const json = JSON.parse(data);
+            if (event && !json.type) json.type = event;
+            decoder.consume(json, true);
+          }
+        } else decoder.consume(JSON.parse(await response.text()), false);
+        controller.signal.throwIfAborted();
+        return decoder.finish();
+      } catch (error) {
+        if (signal?.aborted) throw new SessionDisposedError();
+        const err = controller.signal.reason ?? error;
+        if (emitted) throw err;
+        if (err instanceof RequestTimeoutError) {
+          if (timeouts >= this.timeoutRetries) throw err;
+          attempt = timeouts++;
+        } else {
+          const transient = err instanceof RetryableHttpError ||
+            (err instanceof Error && !err.message.startsWith('HTTP ') && /fetch failed|ECONNRESET|ECONNREFUSED|UND_ERR_SOCKET|socket hang up/i.test(
+              err.message + ' ' + (err.cause as Wire)?.code));
+          if (!transient || retries >= this.maxRetries) throw err;
+          attempt = retries++;
+        }
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+      }
+      try { await delay(this.retryBaseDelayMs * 2 ** attempt, undefined, { signal }); }
+      catch { throw new SessionDisposedError(); }
     }
-    const body = JSON.stringify({
-      model: this.model, temperature: this.temperature, messages,
+  }
+}
+
+interface Slot { id: string; name: string; args: string }
+function finalize(slots: Map<number, Slot>): LLMToolCall[] {
+  return [...slots.entries()].sort(([a], [b]) => a - b).map(([, slot]) => ({
+    id: slot.id, name: slot.name, args: parseArgs(slot.args || '{}'),
+  }));
+}
+
+export class OpenAICompatProvider extends HttpProvider {
+  readonly name = 'OpenAICompatProvider';
+  constructor(options: OpenAICompatOptions = {}) { super('openai-chat', options); }
+
+  async inferStep(input: LLMInferInput, signal?: AbortSignal) {
+    const messages: Wire[] = [];
+    if (input.messages[0]?.role !== 'system') {
+      messages.push({ role: 'system', content: this.buildSystemPrompt(input.tools, !!input.packet.unlimitedEnergy) });
+    }
+    for (const m of input.messages) {
+      if (m.role === 'tool') messages.push({ role: 'tool', tool_call_id: m.toolCallId, content: m.content });
+      else if (m.role === 'assistant') messages.push({
+        role: m.role, content: m.content || null, tool_calls: m.toolCalls?.map(t => ({
+          id: t.id, type: 'function', function: { name: t.name, arguments: JSON.stringify(t.args) },
+        })),
+      });
+      else if (Array.isArray(m.content)) messages.push({ role: m.role, content: (await this.hydrate(m.content)).map(p =>
+        p.type === 'image_url' ? { type: p.type, image_url: p.image_url } :
+        p.type === 'input_audio' ? { type: p.type, input_audio: p.input_audio } : p) });
+      else messages.push(m);
+    }
+    const endpoint = this.baseUrl.endsWith('/chat/completions') ? this.baseUrl : this.baseUrl + '/chat/completions';
+    return this.request(input, signal, endpoint, {
+      model: this.model, messages, ...this.sampling, reasoning_effort: this.reasoningEffort, stream: this.stream || undefined,
       tools: input.tools.map(t => ({ type: 'function', function: {
         name: t.name, description: t.description, parameters: t.parametersSchema,
       } })),
-    });
-    let timeoutAttempt = 0;
-    let transientAttempt = 0;
-    let lastError: unknown;
-    while (true) {
-      try {
-        const { status, text } = await this.fetchWithTimeout(this.resolveEndpoint(), body, signal);
-        if (status === 429 || status >= 500) throw new RetryableHttpError(status, 'HTTP ' + status);
-        if (status >= 400) throw new Error('HTTP ' + status + ' ' + text.slice(0, 500));
-        const message = JSON.parse(text).choices?.[0]?.message;
-        if (!message) throw new Error('Missing completion message');
-        const toolCalls: LLMToolCall[] = [];
-        for (const tc of message.tool_calls ?? []) {
-          toolCalls.push({ id: tc.id, name: tc.function.name, args: parseArgs(tc.function.arguments) });
-        }
-        return { content: message.content ?? '', toolCalls };
-      } catch (err) {
-        lastError = err;
-        if (err instanceof SessionDisposedError || signal?.aborted) {
-          throw err instanceof SessionDisposedError
-            ? err
-            : new SessionDisposedError('LLM request aborted because engine was disposed.');
-        }
-
-        const isTimeout =
-          err instanceof RequestTimeoutError ||
-          (err instanceof Error &&
-            (err.name === 'AbortError' ||
-              err.name === 'TimeoutError' ||
-              err.message.includes('timed out')));
-
-        if (isTimeout) {
-          if (timeoutAttempt >= this.timeoutRetries) {
-            break;
+    }, emit => {
+      const slots = new Map<number, Slot>();
+      let content = '', reasoning = '';
+      return {
+        consume(json, streaming) {
+          if (json.error) throw new Error(json.error.message || 'Chat completion failed');
+          const choice = json.choices?.[0];
+          const d = streaming ? choice?.delta : choice?.message;
+          if (!d && !streaming) throw new Error('Missing completion message');
+          if (!d) return;
+          const r = typeof d.reasoning_content === 'string' ? d.reasoning_content : d.reasoning;
+          if (typeof r === 'string') {
+            reasoning += r;
+            if (streaming) emit({ kind: 'reasoning', delta: r });
           }
-          const backoffMs = this.retryBaseDelayMs * Math.pow(2, timeoutAttempt);
-          timeoutAttempt += 1;
-          await delay(backoffMs, undefined, { signal });
-          continue;
-        }
+          if (d.content) {
+            content += d.content;
+            if (streaming) emit({ kind: 'text', delta: d.content });
+          }
+          for (const tc of d.tool_calls ?? []) {
+            const index = streaming ? tc.index ?? 0 : slots.size;
+            const slot = slots.get(index) ?? { id: '', name: '', args: '' };
+            if (tc.id) slot.id = tc.id;
+            if (tc.function?.name) slot.name += tc.function.name;
+            const args = tc.function?.arguments ?? '';
+            slot.args += typeof args === 'string' ? args : JSON.stringify(args);
+            slots.set(index, slot);
+            if (streaming && args) emit({ kind: 'tool_args', delta: args, toolCallIndex: index, toolCallId: slot.id, toolName: slot.name });
+          }
+        },
+        finish: () => ({ content, reasoning: reasoning || undefined, toolCalls: finalize(slots) }),
+      };
+    });
+  }
+}
 
-        const isTransient =
-          err instanceof RetryableHttpError ||
-          (err instanceof Error &&
-            (err.message.includes('fetch failed') ||
-              err.message.includes('ECONNRESET') ||
-              err.message.includes('ECONNREFUSED') ||
-              err.message.includes('UND_ERR_SOCKET') ||
-              err.message.includes('socket hang up')));
+export class OpenAIResponsesProvider extends HttpProvider {
+  readonly name = 'OpenAIResponsesProvider';
+  constructor(options: OpenAIResponsesOptions = {}) { super('openai-responses', options); }
 
-        if (!isTransient || transientAttempt >= this.maxRetries) {
-          break;
-        }
-
-        const backoffMs = this.retryBaseDelayMs * Math.pow(2, transientAttempt);
-        transientAttempt += 1;
-        await delay(backoffMs, undefined, { signal });
-      }
+  async inferStep(input: LLMInferInput, signal?: AbortSignal) {
+    const items: Wire[] = [];
+    for (const m of input.messages) {
+      if (m.role === 'user') {
+        const content = (await this.hydrate(m.content)).map(p => {
+          if (p.type === 'text') return { type: 'input_text', text: p.text };
+          if (p.type === 'image_url') return { type: 'input_image', image_url: p.image_url.url, detail: p.image_url.detail };
+          return { type: 'input_audio', input_audio: p.input_audio };
+        });
+        items.push({ role: 'user', content });
+      } else if (m.role === 'assistant') {
+        if (m.content) items.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: m.content }] });
+        for (const t of m.toolCalls ?? []) items.push({
+          type: 'function_call', call_id: t.id, name: t.name, arguments: JSON.stringify(t.args),
+        });
+      } else if (m.role === 'tool') items.push({ type: 'function_call_output', call_id: m.toolCallId, output: m.content });
     }
+    const endpoint = this.baseUrl.endsWith('/responses') ? this.baseUrl : this.baseUrl + '/responses';
+    return this.request(input, signal, endpoint, {
+      model: this.model, instructions: this.buildSystemPrompt(input.tools, !!input.packet.unlimitedEnergy),
+      stream: this.stream, input: items, ...this.sampling,
+      tools: input.tools.map(t => ({ type: 'function', name: t.name, description: t.description, parameters: t.parametersSchema })),
+      reasoning: this.reasoningEffort ? { effort: this.reasoningEffort, summary: 'auto' } : undefined,
+    }, emit => {
+      const slots = new Map<number, Slot>();
+      const indices = new Map<string, number>();
+      let content = '', reasoning = '';
+      function register(item: Wire, index?: number) {
+        const key = indices.get(item.id) ?? indices.get(item.call_id) ?? index ?? slots.size;
+        if (item.id) indices.set(item.id, key);
+        if (item.call_id) indices.set(item.call_id, key);
+        const slot = slots.get(key) ?? { id: '', name: '', args: '' };
+        slot.id = item.call_id || slot.id || item.id;
+        slot.name = item.name || slot.name;
+        slot.args ||= item.arguments ?? '';
+        slots.set(key, slot);
+        return slot;
+      }
+      function complete(response: Wire) {
+        let text = '', summary = '';
+        for (const [i, item] of (response.output ?? []).entries()) {
+          if (item.type === 'reasoning') {
+            for (const part of [...item.summary ?? [], ...item.content ?? []]) summary += part.text ?? '';
+          } else if (item.type === 'message') {
+            for (const part of item.content ?? []) text += part.text ?? '';
+          } else if (item.type === 'function_call') register(item, i);
+        }
+        content ||= text || response.output_text || '';
+        reasoning ||= summary;
+      }
+      return {
+        consume(e, streaming) {
+          if (e.type === 'response.failed' || e.type === 'error' || e.error) {
+            throw new Error(e.response?.error?.message || e.error?.message || e.message || 'OpenAI Responses stream error');
+          }
+          if (!streaming) return complete(e);
+          switch (e.type) {
+            case 'response.output_text.delta':
+              content += e.delta;
+              emit({ kind: 'text', delta: e.delta });
+              break;
+            case 'response.reasoning_summary_text.delta':
+            case 'response.reasoning_text.delta':
+              reasoning += e.delta;
+              emit({ kind: 'reasoning', delta: e.delta });
+              break;
+            case 'response.output_item.added':
+            case 'response.output_item.done':
+              if (e.item?.type === 'function_call') register(e.item, e.output_index);
+              break;
+            case 'response.function_call_arguments.delta': {
+              const slot = register({ id: e.item_id }, e.output_index);
+              slot.args += e.delta;
+              emit({ kind: 'tool_args', delta: e.delta, toolCallId: slot.id, toolName: slot.name });
+              break;
+            }
+            case 'response.completed': complete(e.response ?? {}); break;
+          }
+        },
+        finish: () => ({ content, reasoning: reasoning || undefined, toolCalls: finalize(slots) }),
+      };
+    });
+  }
+}
 
-    throw lastError instanceof Error ? lastError : new Error(String(lastError));
+export class AnthropicMessagesProvider extends HttpProvider {
+  readonly name = 'AnthropicMessagesProvider';
+  private readonly maxTokens: number;
+  constructor(options: AnthropicMessagesOptions = {}) {
+    super('anthropic', options);
+    this.maxTokens = options.maxTokens ?? (Number(process.env.LLM_MAX_TOKENS) || 8192);
   }
 
-  private async serializeContentPart(part: ContentPart): Promise<Record<string, unknown> | Record<string, unknown>[]> {
-    if (part.type === 'text') return { type: 'text', text: part.text };
-    if (part.type === 'image_url') return { type: 'image_url', image_url: {
-      url: part.image_url.url, ...(part.image_url.detail ? { detail: part.image_url.detail } : {}),
-    } };
-    if (part.type === 'input_audio') return { type: 'input_audio', input_audio: {
-      data: part.input_audio.data, format: part.input_audio.format,
-    } };
-    if (this.resolveAsset) {
-      const resolved = await this.resolveAsset(part.asset);
-      if (resolved && resolved.type !== 'asset_ref') return await this.serializeContentPart(resolved);
+  async inferStep(input: LLMInferInput, signal?: AbortSignal) {
+    const messages: { role: string; content: Wire[] }[] = [];
+    for (const m of input.messages) {
+      if (m.role === 'system') continue;
+      const role = m.role === 'assistant' ? 'assistant' : 'user';
+      if (messages.at(-1)?.role !== role) messages.push({ role, content: [] });
+      const blocks = messages.at(-1)!.content;
+      if (m.role === 'tool') blocks.push({ type: 'tool_result', tool_use_id: m.toolCallId, content: m.content });
+      else if (m.role === 'assistant') {
+        const thinking = m.providerState?.anthropicThinkingBlocks;
+        if (Array.isArray(thinking)) blocks.push(...thinking);
+        if (m.content) blocks.push({ type: 'text', text: m.content });
+        for (const t of m.toolCalls ?? []) blocks.push({ type: 'tool_use', id: t.id, name: t.name, input: t.args });
+      } else for (const p of await this.hydrate(m.content)) {
+        if (p.type === 'text') blocks.push(p);
+        else if (p.type === 'input_audio') blocks.push({ type: 'text', text: '[Audio attachment (' + p.input_audio.format + ')]' });
+        else {
+          const url = p.image_url.url;
+          const data = /^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/i.exec(url);
+          blocks.push({ type: 'image', source: data
+            ? { type: 'base64', media_type: data[1], data: data[2]!.replace(/\s+/g, '') }
+            : { type: 'url', url } });
+        }
+      }
     }
-    return { type: 'text', text: `[Asset ${part.asset.id}: ${part.asset.label ?? part.asset.kind}]` };
+    for (const m of messages) if (m.role === 'user') {
+      m.content.sort((a, b) => Number(b.type === 'tool_result') - Number(a.type === 'tool_result'));
+    }
+    const budget = { none: 0, minimal: 1024, low: 2048, medium: 4096, high: 8192, xhigh: 16384 }[this.reasoningEffort ?? 'none'];
+    const endpoint = this.baseUrl.endsWith('/messages') ? this.baseUrl :
+      this.baseUrl + (this.baseUrl.endsWith('/v1') ? '/messages' : '/v1/messages');
+    return this.request(input, signal, endpoint, {
+      model: this.model, system: this.buildSystemPrompt(input.tools, !!input.packet.unlimitedEnergy),
+      messages, stream: this.stream,
+      tools: input.tools.map(t => ({ name: t.name, description: t.description, input_schema: t.parametersSchema })),
+      max_tokens: budget ? Math.max(this.maxTokens, budget + 4096) : this.maxTokens,
+      ...(budget ? { thinking: { type: 'enabled', budget_tokens: budget } } : this.sampling),
+    }, emit => {
+      const blocks: Wire[] = [];
+      const buffers = new Map<number, string>();
+      return {
+        consume(e, streaming) {
+          if (e.type === 'error' || e.error) throw new Error(e.error?.message || 'Anthropic stream error');
+          if (!streaming) blocks.push(...e.content ?? []);
+          else if (e.type === 'content_block_start') {
+            const b = blocks[e.index] = e.content_block;
+            if (b.text) emit({ kind: 'text', delta: b.text });
+            if (b.thinking) emit({ kind: 'reasoning', delta: b.thinking });
+          } else if (e.type === 'content_block_delta') {
+            const b = blocks[e.index]!;
+            const d = e.delta;
+            if (d.type === 'text_delta') {
+              b.text = (b.text ?? '') + d.text;
+              emit({ kind: 'text', delta: d.text });
+            } else if (d.type === 'thinking_delta') {
+              b.thinking = (b.thinking ?? '') + d.thinking;
+              emit({ kind: 'reasoning', delta: d.thinking });
+            } else if (d.type === 'signature_delta') b.signature = (b.signature ?? '') + d.signature;
+            else if (d.type === 'input_json_delta') {
+              buffers.set(e.index, (buffers.get(e.index) ?? '') + d.partial_json);
+              emit({ kind: 'tool_args', delta: d.partial_json, toolCallIndex: e.index, toolCallId: b.id, toolName: b.name });
+            }
+          }
+        },
+        finish() {
+          let content = '', reasoning = '';
+          const toolCalls: LLMToolCall[] = [];
+          const thinking: Wire[] = [];
+          blocks.forEach((b, index) => {
+            if (b.type === 'text') content += b.text;
+            if (b.type === 'thinking') reasoning += b.thinking;
+            if (b.type === 'thinking' || b.type === 'redacted_thinking') thinking.push(b);
+            if (b.type === 'tool_use') toolCalls.push({ id: b.id, name: b.name, args: parseArgs(buffers.get(index) || b.input || {}) });
+          });
+          return { content, toolCalls, reasoning: reasoning || undefined,
+            providerState: thinking.length ? { anthropicThinkingBlocks: thinking } : undefined };
+        },
+      };
+    }, { 'x-api-key': this.apiKey, 'anthropic-version': '2023-06-01' });
+  }
+}
+
+function sanitizeGeminiSchema(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sanitizeGeminiSchema);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).filter(([k]) => k !== 'additionalProperties')
+    .map(([k, v]) => [k, sanitizeGeminiSchema(v)]));
+}
+
+export class GeminiProvider extends HttpProvider {
+  readonly name = 'GeminiProvider';
+  constructor(options: GeminiProviderOptions = {}) { super('gemini', options); }
+
+  async inferStep(input: LLMInferInput, signal?: AbortSignal) {
+    const contents: { role: string; parts: Wire[] }[] = [];
+    for (const m of input.messages) {
+      if (m.role === 'system') continue;
+      const role = m.role === 'assistant' ? 'model' : 'user';
+      if (contents.at(-1)?.role !== role) contents.push({ role, parts: [] });
+      const parts = contents.at(-1)!.parts;
+      if (m.role === 'assistant') {
+        const saved = m.providerState?.geminiModelParts;
+        if (Array.isArray(saved) && saved.length) parts.push(...saved);
+        else {
+          if (m.content) parts.push({ text: m.content });
+          for (const t of m.toolCalls ?? []) parts.push({ functionCall: { name: t.name, args: t.args } });
+        }
+      } else if (m.role === 'tool') parts.push({ functionResponse: { name: m.name, response: { result: m.content } } });
+      else for (const p of await this.hydrate(m.content)) {
+        if (p.type === 'text') parts.push({ text: p.text });
+        else if (p.type === 'input_audio') parts.push({ inlineData: {
+          mimeType: p.input_audio.format === 'mp3' ? 'audio/mp3' : 'audio/wav', data: p.input_audio.data,
+        } });
+        else {
+          const url = p.image_url.url;
+          const data = /^data:([^;]+);base64,([\s\S]+)$/i.exec(url);
+          parts.push(data ? { inlineData: { mimeType: data[1], data: data[2]!.replace(/\s+/g, '') } }
+            : { fileData: { mimeType: p.mimeType || 'image/png', fileUri: url } });
+        }
+      }
+    }
+    const effort = this.reasoningEffort;
+    const thinkingConfig = effort && {
+      includeThoughts: effort !== 'none',
+      ...(/^gemini-3/i.test(this.model)
+        ? { thinkingLevel: { none: 'MINIMAL', minimal: 'MINIMAL', low: 'LOW', medium: 'MEDIUM', high: 'HIGH', xhigh: 'HIGH' }[effort] }
+        : { thinkingBudget: { none: 0, minimal: 1024, low: 2048, medium: 8192, high: 16384, xhigh: 24576 }[effort] }),
+    };
+    const base = this.baseUrl.includes('/models/') ? this.baseUrl.replace(/:(streamGenerateContent|generateContent).*$/, '')
+      : this.baseUrl + '/models/' + encodeURIComponent(this.model);
+    const endpoint = base + (this.stream ? ':streamGenerateContent?alt=sse' : ':generateContent');
+    return this.request(input, signal, endpoint, {
+      systemInstruction: { parts: [{ text: this.buildSystemPrompt(input.tools, !!input.packet.unlimitedEnergy) }] },
+      contents, generationConfig: { ...this.sampling, thinkingConfig },
+      tools: input.tools.length ? [{ functionDeclarations: input.tools.map(t => ({
+        name: t.name, description: t.description, parameters: sanitizeGeminiSchema(t.parametersSchema),
+      })) }] : undefined,
+    }, emit => {
+      const geminiModelParts: Wire[] = [];
+      const toolCalls: LLMToolCall[] = [];
+      let content = '', reasoning = '', seq = 0;
+      return {
+        consume(json) {
+          if (json.error) throw new Error(json.error.message || 'Gemini request failed');
+          for (const part of json.candidates?.[0]?.content?.parts ?? []) {
+            geminiModelParts.push(part);
+            if (typeof part.text === 'string') {
+              if (part.thought === true) reasoning += part.text;
+              else content += part.text;
+              emit({ kind: part.thought === true ? 'reasoning' : 'text', delta: part.text });
+            }
+            if (part.functionCall) {
+              const call = part.functionCall;
+              const id = call.id || 'gemini_call_' + (++seq);
+              const args = parseArgs(call.args ?? {});
+              toolCalls.push({ id, name: call.name, args });
+              emit({ kind: 'tool_args', delta: JSON.stringify(args), toolCallId: id, toolName: call.name });
+            }
+          }
+        },
+        finish: () => ({ content, toolCalls, reasoning: reasoning || undefined,
+          providerState: geminiModelParts.length ? { geminiModelParts } : undefined }),
+      };
+    }, { 'x-goog-api-key': this.apiKey });
+  }
+}
+
+export function createLLMProvider(options: CreateLLMProviderOptions = {}): LLMProvider {
+  switch (protocolOf(options.protocol ?? process.env.LLM_PROTOCOL)) {
+    case 'openai-chat': return new OpenAICompatProvider(options);
+    case 'openai-responses': return new OpenAIResponsesProvider(options);
+    case 'anthropic': return new AnthropicMessagesProvider(options);
+    case 'gemini': return new GeminiProvider(options);
   }
 }
 
@@ -369,7 +713,8 @@ export class MockScenarioProvider implements LLMProvider {
     this.timeScale = clampTimeScale(options.timeScale);
   }
 
-  async inferStep({ packet, step, messages }: LLMInferInput, signal?: AbortSignal): Promise<LLMInferOutput> {
+  async inferStep(input: LLMInferInput, signal?: AbortSignal): Promise<LLMInferOutput> {
+    const { packet, step, messages } = input;
     const { role, id } = packet;
     const calls: LLMToolCall[] = [];
     function call(name: string, args: Record<string, unknown> = {}) {
@@ -378,6 +723,7 @@ export class MockScenarioProvider implements LLMProvider {
     const prod = { env: 'prod' };
     const tags = ['prod'];
     await delay((role === 'schema-auditor' && step === 2 ? 130 : 40) * this.timeScale, undefined, { signal });
+    input.onDelta?.({ kind: 'reasoning', delta: 'Reviewing the available evidence. ' });
     if (id === 'T1' && step === 1) {
       call('write_board', { entryType: 'plan_anchor', content: '并行核查慢日志、索引与服务指标，汇总证据。' });
       call('spawn', { role: 'log-investigator', focusPrompt: '定位慢请求', contextTags: tags, energy: 30 });
@@ -410,6 +756,16 @@ export class MockScenarioProvider implements LLMProvider {
       call('surface', { message: '收到，' + packet.focusPrompt, urgency: 'milestone' });
       call('die');
     }
-    return { content: '', toolCalls: calls };
+    const surfaceCall = calls.find(c => c.name === 'surface');
+    if (surfaceCall) {
+      const serialized = JSON.stringify(surfaceCall.args);
+      const size = Math.ceil(serialized.length / 3);
+      for (let i = 0; i < serialized.length; i += size) {
+        const chunk = serialized.slice(i, i + size);
+        input.onDelta?.({ kind: 'tool_args', delta: chunk, toolCallId: surfaceCall.id, toolName: 'surface' });
+        await delay(Math.max(1, 5 * this.timeScale), undefined, { signal });
+      }
+    }
+    return { content: '', reasoning: 'Reviewing the available evidence. ', toolCalls: calls };
   }
 }

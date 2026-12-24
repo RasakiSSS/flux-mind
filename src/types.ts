@@ -13,6 +13,10 @@ export type BlackboardEntryType =
   | 'conclusion';
 
 export type AssetKind = 'image' | 'audio' | 'file';
+export type LLMProtocol = 'openai-chat' | 'openai-responses' | 'anthropic' | 'gemini';
+export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+export interface LLMStreamDelta { kind: 'text' | 'reasoning' | 'tool_args'; delta: string; toolCallIndex?: number; toolCallId?: string; toolName?: string }
+export interface FiberStreamEvent { thoughtId: string; parentId: string | null; role?: string; epoch: number; step: number; kind: 'text' | 'reasoning' | 'surface_preview' | 'done'; delta: string }
 
 export interface AssetRef {
   id: string;
@@ -183,7 +187,7 @@ export interface LLMToolCall {
 export type ChatMessage =
   | { role: 'system'; content: string }
   | { role: 'user'; content: string | ContentPart[] }
-  | { role: 'assistant'; content: string; toolCalls?: LLMToolCall[] }
+  | { role: 'assistant'; content: string; reasoning?: string; toolCalls?: LLMToolCall[]; providerState?: Record<string, unknown> }
   | { role: 'tool'; toolCallId: string; name: string; content: string };
 
 export interface LLMInferInput {
@@ -192,11 +196,14 @@ export interface LLMInferInput {
   maxSteps: number;
   messages: readonly ChatMessage[];
   tools: ToolDescriptor[];
+  onDelta?: (delta: LLMStreamDelta) => void;
 }
 
 export interface LLMInferOutput {
   content: string;
   toolCalls: LLMToolCall[];
+  reasoning?: string;
+  providerState?: Record<string, unknown>;
 }
 
 export interface LLMProvider {
@@ -214,6 +221,7 @@ export interface SurfaceRequest {
   supersedesPrevious?: boolean;
   urgency?: SurfaceUrgency;
   assets?: AssetRef[];
+  reasoning?: string;
 }
 
 export interface SurfaceOutput {
@@ -230,6 +238,7 @@ export interface SurfaceOutput {
   breakoutReason?: string;
   timestamp: number;
   assets?: AssetRef[];
+  reasoning?: string;
 }
 
 export type SurfaceBlockReason = 'stale_epoch' | 'duplicate_window' | 'empty_message';
@@ -344,6 +353,10 @@ export type WsClientMessage =
       unlimitedEnergy?: boolean;
       timeScale?: number;
       parts?: ContentPart[];
+      protocol?: LLMProtocol;
+      model?: string;
+      reasoningEffort?: ReasoningEffort;
+      stream?: boolean;
     }
   | { type: 'impulse'; text: string; energy?: number; parts?: ContentPart[] }
   | { type: 'stop'; reason?: string }
@@ -359,6 +372,7 @@ export interface StopEngineResult {
 }
 
 export type WsServerMessage =
+  | { type: 'stream_delta'; event: FiberStreamEvent }
   | { type: 'trace'; event: TraceEvent }
   | { type: 'surface'; output: SurfaceOutput }
   | { type: 'state_snapshot'; snapshot: EngineSnapshot }

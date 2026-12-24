@@ -54,8 +54,14 @@ const el = {
   timescaleWrap: document.getElementById('timescale-wrap'),
   timescaleSlider: document.getElementById('timescale-slider'),
   timescaleValue: document.getElementById('timescale-value'),
+  protocolWrap: document.getElementById('protocol-wrap'),
+  protocolSelect: document.getElementById('protocol-select'),
+  reasoningWrap: document.getElementById('reasoning-wrap'),
+  reasoningSelect: document.getElementById('reasoning-select'),
   budgetWrap: document.getElementById('budget-wrap'),
   budgetSelect: document.getElementById('budget-select'),
+  streamWrap: document.getElementById('stream-wrap'),
+  toggleStream: document.getElementById('toggle-stream'),
   epochBadge: document.getElementById('epoch-badge'),
   epochValue: document.getElementById('epoch-value'),
   engineStatePill: document.getElementById('engine-state-pill'),
@@ -121,12 +127,18 @@ const state = {
   reconnectDelayMs: 1000,
   config: {
     liveAvailable: false,
+    defaultProtocol: 'openai-chat',
     defaultModel: 'gpt-4o-mini',
+    defaultReasoningEffort: '',
+    defaultStream: true,
     defaultTimeScale: 6,
   },
   mode: 'mock',
   scenario: 's2',
   timeScale: 6,
+  liveProtocol: 'openai-chat',
+  liveReasoningEffort: '',
+  liveStream: true,
   liveBudget: 'unlimited',
   hasStarted: false,
   isActive: false,
@@ -141,6 +153,9 @@ const state = {
   expandedBoardIds: new Set(),
   pendingAttachments: [],
   sentMediaQueue: [],
+  activeStreams: new Map(),
+  reasoningByThought: new Map(),
+  streamRafPending: false,
   selectedNodeId: null,
   toastTimer: null,
   renderScheduled: false,
@@ -459,6 +474,8 @@ function resetSessionVisuals() {
   state.seenChatKeys.clear();
   state.expandedBoardIds.clear();
   state.sentMediaQueue = [];
+  state.activeStreams.clear();
+  state.reasoningByThought.clear();
   state.selectedNodeId = null;
   state.graph = createEmptyGraph();
   state.camera.manual = false;
@@ -485,6 +502,21 @@ async function loadServerConfig() {
     const cfg = await res.json();
     state.config.liveAvailable = Boolean(cfg.liveAvailable);
     state.config.defaultModel = cfg.defaultModel || 'gpt-4o-mini';
+    if (cfg.defaultProtocol) {
+      state.config.defaultProtocol = cfg.defaultProtocol;
+      state.liveProtocol = cfg.defaultProtocol;
+      if (el.protocolSelect) el.protocolSelect.value = cfg.defaultProtocol;
+    }
+    if (typeof cfg.defaultReasoningEffort === 'string') {
+      state.config.defaultReasoningEffort = cfg.defaultReasoningEffort;
+      state.liveReasoningEffort = cfg.defaultReasoningEffort;
+      if (el.reasoningSelect) el.reasoningSelect.value = cfg.defaultReasoningEffort;
+    }
+    if (typeof cfg.defaultStream === 'boolean') {
+      state.config.defaultStream = cfg.defaultStream;
+      state.liveStream = cfg.defaultStream;
+      if (el.toggleStream) el.toggleStream.checked = cfg.defaultStream;
+    }
     if (typeof cfg.defaultTimeScale === 'number') {
       state.timeScale = cfg.defaultTimeScale;
       el.timescaleSlider.value = String(cfg.defaultTimeScale);
@@ -492,10 +524,10 @@ async function loadServerConfig() {
     }
     if (!state.config.liveAvailable) {
       el.modeLiveBtn.classList.add('live-unavailable');
-      el.modeLiveBtn.title = '未检测到 LLM_API_KEY（请参考 .env.example 配置 .env）';
+      el.modeLiveBtn.title = '未检测到 API Key（请参考 .env.example 配置 .env）';
     } else {
       el.modeLiveBtn.classList.remove('live-unavailable');
-      el.modeLiveBtn.title = `已就绪 · 模型 ${state.config.defaultModel}`;
+      el.modeLiveBtn.title = `已就绪 · ${state.liveProtocol} · 模型 ${state.config.defaultModel}`;
     }
   } catch {
     // Non-fatal if /api/config temporarily unavailable.
@@ -562,6 +594,11 @@ function handleServerMessage(msg) {
 
   if (msg.type === 'trace' && msg.event) {
     ingestTraceEvent(msg.event);
+    return;
+  }
+
+  if (msg.type === 'stream_delta' && msg.event) {
+    ingestStreamDelta(msg.event);
     return;
   }
 
@@ -730,7 +767,131 @@ function addChatItem(key, item, deferRender = false) {
   }
 }
 
+function isChatNearBottom() {
+  const gap = el.chatStream.scrollHeight - el.chatStream.scrollTop - el.chatStream.clientHeight;
+  return gap < 96;
+}
+
+function ensureChatGroups() {
+  let historyGroup = el.chatStream.querySelector('.chat-history-group');
+  let liveGroup = el.chatStream.querySelector('.chat-live-group');
+  if (!historyGroup || !liveGroup) {
+    el.chatStream.innerHTML =
+      '<div class="chat-history-group"></div><div class="chat-live-group"></div>';
+    historyGroup = el.chatStream.querySelector('.chat-history-group');
+    liveGroup = el.chatStream.querySelector('.chat-live-group');
+  }
+  return { historyGroup, liveGroup };
+}
+
+function scheduleLiveStreamsRender() {
+  if (state.streamRafPending) return;
+  state.streamRafPending = true;
+  requestAnimationFrame(() => {
+    state.streamRafPending = false;
+    renderLiveStreamsOnly();
+  });
+}
+
+function ingestStreamDelta(ev) {
+  const id = String(ev.thoughtId ?? '');
+  if (!id) return;
+  if (ev.kind === 'done') {
+    if (state.activeStreams.delete(id)) {
+      scheduleLiveStreamsRender();
+    }
+    return;
+  }
+
+  let slot = state.activeStreams.get(id);
+  const step = Number(ev.step ?? 1);
+  if (!slot || slot.step !== step) {
+    slot = {
+      thoughtId: id,
+      parentId: ev.parentId ?? null,
+      role: ev.role || '',
+      epoch: Number(ev.epoch ?? state.epoch),
+      step,
+      text: '',
+      surfacePreview: '',
+      reasoning: '',
+    };
+    state.activeStreams.set(id, slot);
+  }
+
+  const delta = String(ev.delta ?? '');
+  if (!delta) return;
+
+  if (ev.kind === 'reasoning') {
+    slot.reasoning += delta;
+    const prevR = state.reasoningByThought.get(id) || '';
+    state.reasoningByThought.set(id, prevR + delta);
+    const node = state.graph.nodes.get(id);
+    if (node) {
+      node.reasoningText = (node.reasoningText || '') + delta;
+      if (state.selectedNodeId === id) renderInspector(id);
+    }
+  } else if (ev.kind === 'text') {
+    slot.text += delta;
+  } else if (ev.kind === 'surface_preview') {
+    slot.surfacePreview = slot.surfacePreview + delta;
+  }
+
+  // Only render live chat stream cards for user-facing outputs or mainline fibers
+  if (slot.parentId === null || slot.surfacePreview.length > 0) {
+    scheduleLiveStreamsRender();
+  }
+}
+
+function buildLiveStreamsHtml() {
+  const cards = [];
+  for (const slot of state.activeStreams.values()) {
+    const bodyText = slot.surfacePreview || (slot.parentId === null ? slot.text : '');
+    const showInChat = bodyText.length > 0 || (slot.parentId === null && slot.reasoning.length > 0);
+    if (!showInChat) continue;
+
+    const reasoningHtml = slot.reasoning
+      ? `<details class="msg-reasoning" open>
+           <summary>💭 正在深度思考… (${slot.reasoning.length} 字)</summary>
+           <div class="msg-reasoning-body">${escapeHtml(slot.reasoning)}</div>
+         </details>`
+      : '';
+    const mdHtml = bodyText
+      ? `<div class="msg-body md-body">${renderMarkdown(bodyText)}<span class="stream-cursor"></span></div>`
+      : `<div class="msg-footnote">💭 正在推理并构思动作 (Step ${slot.step})…<span class="stream-cursor"></span></div>`;
+
+    cards.push(`
+      <div class="msg-card stream-live" data-stream-id="${escapeHtml(slot.thoughtId)}">
+        <div class="msg-meta">
+          <span class="pill-tag cyan">⚡ STREAMING 实时生成</span>
+          <span>${escapeHtml(slot.thoughtId)}${slot.role ? ` · ${escapeHtml(slot.role)}` : ''} · Step ${slot.step} · E${slot.epoch}</span>
+        </div>
+        ${reasoningHtml}
+        ${mdHtml}
+      </div>
+    `);
+  }
+  return cards.join('');
+}
+
+function renderLiveStreamsOnly() {
+  if (state.chatItems.length === 0 && state.activeStreams.size === 0) return;
+  const stickToBottom = isChatNearBottom();
+  const { liveGroup } = ensureChatGroups();
+  liveGroup.innerHTML = buildLiveStreamsHtml();
+  if (stickToBottom) {
+    el.chatStream.scrollTop = el.chatStream.scrollHeight;
+  }
+}
+
 function ingestSurfaceOutput(output, deferRender = false) {
+  if (output.thoughtId) {
+    state.activeStreams.delete(output.thoughtId);
+    if (!output.reasoning && state.reasoningByThought.has(output.thoughtId)) {
+      output.reasoning = state.reasoningByThought.get(output.thoughtId);
+    }
+    state.reasoningByThought.delete(output.thoughtId);
+  }
   addChatItem(
     `surf_pass_${output.id}`,
     {
@@ -743,6 +904,9 @@ function ingestSurfaceOutput(output, deferRender = false) {
 }
 
 function ingestBlockedRecord(record, deferRender = false) {
+  if (record.thoughtId) {
+    state.activeStreams.delete(record.thoughtId);
+  }
   const key = `surf_block_${record.thoughtId}_${record.timestamp}_${record.reason}`;
   addChatItem(
     key,
@@ -761,7 +925,7 @@ function renderChatStream() {
   const showGhosts = el.toggleGhostSurfaces.checked;
   const visible = state.chatItems.filter((item) => showGhosts || item.kind !== 'surface_blocked');
 
-  if (visible.length === 0) {
+  if (visible.length === 0 && state.activeStreams.size === 0) {
     if (!state.hasStarted) {
       el.chatStream.innerHTML = `
         <div class="empty-hint">
@@ -822,6 +986,12 @@ function renderChatStream() {
         const breakoutFoot = out.breakoutReason
           ? `<div class="msg-footnote">突破去重原因: ${escapeHtml(out.breakoutReason)}</div>`
           : '';
+        const reasoningDrawer = out.reasoning
+          ? `<details class="msg-reasoning">
+               <summary>💭 推理思考链 (${out.reasoning.length} 字)</summary>
+               <div class="msg-reasoning-body">${escapeHtml(out.reasoning)}</div>
+             </details>`
+          : '';
         return `
           <div class="msg-card surface-pass urgency-${escapeHtml(urgency)}">
             <div class="msg-meta">
@@ -829,6 +999,7 @@ function renderChatStream() {
               ${upgradeBadge}
               <span>${escapeHtml(out.id)} · ${escapeHtml(out.thoughtId)} · E${out.epoch}</span>
             </div>
+            ${reasoningDrawer}
             ${renderMediaStripHtml(null, out.assets)}
             <div class="msg-body md-body">${renderMarkdown(out.message)}</div>
             ${breakoutFoot}
@@ -873,8 +1044,13 @@ function renderChatStream() {
     })
     .join('');
 
-  el.chatStream.innerHTML = html;
-  el.chatStream.scrollTop = el.chatStream.scrollHeight;
+  const stickToBottom = isChatNearBottom();
+  const { historyGroup, liveGroup } = ensureChatGroups();
+  historyGroup.innerHTML = html;
+  liveGroup.innerHTML = buildLiveStreamsHtml();
+  if (stickToBottom) {
+    el.chatStream.scrollTop = el.chatStream.scrollHeight;
+  }
 }
 
 // ==================== Trace Ingestion & Incremental DAG ====================
@@ -1021,6 +1197,8 @@ function ingestTraceEvent(event, deferRender = false) {
   } else if (event.type === 'ENGINE_STOPPED') {
     state.isActive = false;
     state.isStopped = true;
+    state.activeStreams.clear();
+    scheduleLiveStreamsRender();
     updateSendButtonAppearance();
     addChatItem(
       `engine_stop_${event.elapsedMs}_E${event.epoch}`,
@@ -1349,6 +1527,9 @@ function applyTraceToGraph(event) {
   if (event.type === 'THOUGHT_DIE') {
     const id = String(event.thoughtId ?? '');
     if (!id) return;
+    if (state.activeStreams.delete(id)) {
+      scheduleLiveStreamsRender();
+    }
     const node = g.nodes.get(id);
     if (node) {
       node.status = 'dead';
@@ -2354,6 +2535,11 @@ function renderInspector(nodeId) {
       <div class="inspector-kv">
         <span>能量收支: <strong>${escapeHtml(energyFlow)}</strong></span>
       </div>
+      ${
+        node.reasoningText
+          ? `<details class="msg-reasoning"><summary>💭 节点推理思考链 (${node.reasoningText.length} 字)</summary><div class="msg-reasoning-body">${escapeHtml(node.reasoningText)}</div></details>`
+          : ''
+      }
       <div class="inspector-prompt">${escapeHtml(node.focusPrompt || '(无 focusPrompt)')}</div>
     `;
   } else if (node.kind === 'tool' || node.kind === 'tool_blocked') {
@@ -2714,6 +2900,13 @@ function startNewSession(promptText) {
     ...(parts ? { parts } : {}),
     mode: state.mode,
     scenario: state.scenario,
+    ...(state.mode === 'live'
+      ? {
+          protocol: state.liveProtocol,
+          ...(state.liveReasoningEffort ? { reasoningEffort: state.liveReasoningEffort } : {}),
+          stream: state.liveStream,
+        }
+      : {}),
     unlimitedEnergy: isUnlimited,
     ...(isUnlimited
       ? {}
@@ -2773,20 +2966,28 @@ function applyModePresets(mode) {
 
 function bindUiEvents() {
   // Mode toggle
+  const setLiveHudControlsVisible = (visible) => {
+    const disp = visible ? 'inline-flex' : 'none';
+    if (el.protocolWrap) el.protocolWrap.style.display = disp;
+    if (el.reasoningWrap) el.reasoningWrap.style.display = disp;
+    if (el.budgetWrap) el.budgetWrap.style.display = disp;
+    if (el.streamWrap) el.streamWrap.style.display = disp;
+  };
+
   el.modeMockBtn.addEventListener('click', () => {
     state.mode = 'mock';
     el.modeMockBtn.classList.add('active');
     el.modeLiveBtn.classList.remove('active');
     el.scenarioWrap.style.display = 'inline-flex';
     el.timescaleWrap.style.display = 'inline-flex';
-    if (el.budgetWrap) el.budgetWrap.style.display = 'none';
+    setLiveHudControlsVisible(false);
     applyModePresets('mock');
   });
 
   el.modeLiveBtn.addEventListener('click', () => {
     if (!state.config.liveAvailable) {
       showToast(
-        '服务端未配置 LLM_API_KEY（请参考 .env.example 配置 .env 后重启 npm run server），当前保留 Mock 模式。',
+        '服务端未配置 API Key（请参考 .env.example 配置 .env 后重启 npm run server），当前保留 Mock 模式。',
         4500
       );
       return;
@@ -2796,10 +2997,30 @@ function bindUiEvents() {
     el.modeMockBtn.classList.remove('active');
     el.scenarioWrap.style.display = 'none';
     el.timescaleWrap.style.display = 'none';
-    if (el.budgetWrap) el.budgetWrap.style.display = 'inline-flex';
+    setLiveHudControlsVisible(true);
     applyModePresets('live');
     const budgetLabel = state.liveBudget === 'unlimited' ? '∞ 无限能量' : `预算 ${state.liveBudget}`;
-    showToast(`已切换至 Live 弹性 Fiber 模式（模型：${state.config.defaultModel} · ${budgetLabel} · 随时可点 ⏹ 掐断）`, 2800);
+    const effortLabel = state.liveReasoningEffort ? ` · 思考:${state.liveReasoningEffort}` : '';
+    showToast(
+      `已切换至 Live 模式（协议：${state.liveProtocol} · 模型：${state.config.defaultModel}${effortLabel} · ${budgetLabel}）`,
+      2800
+    );
+  });
+
+  el.protocolSelect?.addEventListener('change', () => {
+    state.liveProtocol = el.protocolSelect.value || 'openai-chat';
+    showToast(`Live 接口协议已设为 ${state.liveProtocol}（将在「新一轮」启动会话时生效）`, 2400);
+  });
+
+  el.reasoningSelect?.addEventListener('change', () => {
+    state.liveReasoningEffort = el.reasoningSelect.value || '';
+    const label = state.liveReasoningEffort || '默认 (由模型决定)';
+    showToast(`Live 推理思考强度已设为 ${label}（将在「新一轮」启动会话时生效）`, 2400);
+  });
+
+  el.toggleStream?.addEventListener('change', () => {
+    state.liveStream = Boolean(el.toggleStream.checked);
+    showToast(`SSE 实时流式传输已${state.liveStream ? '开启' : '关闭'}（将在「新一轮」启动会话时生效）`, 2200);
   });
 
   el.budgetSelect?.addEventListener('change', () => {

@@ -8,9 +8,9 @@ import { WebSocket } from 'ws';
 import { FluxEngine } from './engine.js';
 import { Blackboard } from './blackboard.js';
 import { ToolRegistry } from './tools.js';
-import { OpenAICompatProvider } from './llm.js';
+import { OpenAICompatProvider, OpenAIResponsesProvider, AnthropicMessagesProvider, GeminiProvider, createLLMProvider } from './llm.js';
 import { createFluxServer, loadDotEnv } from './server.js';
-import type { ContentPart, LLMInferInput, LLMInferOutput, LLMProvider } from './types.js';
+import type { FiberStreamEvent, LLMStreamDelta, ContentPart, LLMInferInput, LLMInferOutput, LLMProvider } from './types.js';
 
 class ScriptedProvider implements LLMProvider {
   readonly name = 'ScriptedProvider';
@@ -328,8 +328,11 @@ ttlEngine.startIntent('ttl test');
 await ttlEngine.waitForQuiescence(2000);
 check('ToolRunner TTL cache reuses read result', readCount === 1 && ttlEngine.getTraceEvents().some(e => e.type === 'TOOL_DEDUP' && e.data?.kind === 'dedup_cache'));
 
-const compiledSdk = await import('../dist/index.js');
-check('compiled dist ESM entry exports the engine SDK', typeof compiledSdk.FluxEngine === 'function' && typeof compiledSdk.createFluxServer === 'function');
+const distEntry = new URL('../dist/index.js', import.meta.url);
+const hasBuild = fs.existsSync(distEntry);
+const sdk = hasBuild ? await import(distEntry.href) : await import('./index.js');
+check((hasBuild ? 'compiled dist' : 'source') + ' ESM entry exports the engine SDK',
+  typeof sdk.FluxEngine === 'function' && typeof sdk.createFluxServer === 'function');
 
 const largeImage = 'data:image/png;base64,' + 'A'.repeat(100_000);
 const multimodalInputs: LLMInferInput[] = [];
@@ -415,6 +418,220 @@ check('Studio WebSocket accepts image-only start and impulse', wsMediaInputs.som
 wsMediaSocket.terminate();
 await wsMediaServer.close();
 
-check('all verification checks completed', checks === 48);
+// Exercise the real HTTP transport, including fragmented UTF-8 and multi-line SSE.
+const captured: { url: string; headers: http.IncomingHttpHeaders; body: any }[] = [];
+let reply: (res: http.ServerResponse) => void;
+const fixture = http.createServer(async (req, res) => {
+  let raw = '';
+  req.setEncoding('utf8');
+  for await (const chunk of req) raw += chunk;
+  captured.push({ url: req.url!, headers: req.headers, body: JSON.parse(raw) });
+  reply(res);
+});
+fixture.listen(0, '127.0.0.1');
+await once(fixture, 'listening');
+const address = fixture.address();
+assert(address && typeof address !== 'string');
+const options = { baseUrl: 'http://127.0.0.1:' + address.port, apiKey: 'offline', stream: true, retryBaseDelayMs: 20 };
+const lastRequest = () => captured.at(-1)!;
+const jsonReply = (value: unknown) => (res: http.ServerResponse) => {
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(value));
+};
+const eventsReply = (...events: unknown[]) => (res: http.ServerResponse) => {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+  const data = events.map(event => 'data: ' + JSON.stringify(event).replace('{', '{\r\ndata: ') + '\r\n\r\n').join('');
+  const bytes = Buffer.from(data + 'data: [DONE]\n\ndata: invalid\n\n');
+  const split = bytes.indexOf('思') + 1 || bytes.indexOf(13) + 1;
+  res.write(bytes.subarray(0, split));
+  setTimeout(() => res.end(bytes.subarray(split)), 5);
+};
+const deltas: LLMStreamDelta[] = [];
+const imagePart: ContentPart = { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA', detail: 'low' } };
+const sample: LLMInferInput = {
+  packet: { id: 'test', observedEpoch: 1, step: 1, maxSteps: 2, status: 'running', parentId: null,
+    rootIntentId: 'test', enqueuedEpoch: 1, baseEpoch: 1, energy: 100, focusPrompt: 'test', contextTags: [] },
+  step: 1, maxSteps: 2, messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }, imagePart] }],
+  tools: [{ name: 'surface', effect: 'write', description: 'reply', parametersSchema: {
+    type: 'object', additionalProperties: false, properties: { nested: { type: 'object', additionalProperties: false } },
+  } }],
+  onDelta: d => deltas.push(d),
+};
+function followUp(result: LLMInferOutput): LLMInferInput {
+  return { ...sample, step: 2, messages: [...sample.messages, { role: 'assistant', ...result },
+    ...result.toolCalls.map(t => ({ role: 'tool' as const, toolCallId: t.id, name: t.name, content: 'ok' })),
+    { role: 'user', content: [imagePart] }] };
+}
+const chatEvent = (delta: unknown) => ({ choices: [{ delta }] });
+const chatReply = eventsReply(chatEvent({ reasoning_content: '思考' }), chatEvent({ content: 'intro' }),
+  chatEvent({ tool_calls: [{ index: 0, id: 'c1', function: { name: 'surface', arguments: '{"message":"hi\\u4' } }] }),
+  chatEvent({ tool_calls: [{ index: 0, function: { arguments: 'e16\\n\\"ok\\""}' } },
+    { index: 1, id: 'c2', function: { name: 'die', arguments: '{}' } }] }));
+try {
+  check('SDK routes all four protocols', createLLMProvider({ protocol: 'openai-chat' }) instanceof OpenAICompatProvider &&
+    createLLMProvider({ protocol: 'openai-responses' }) instanceof OpenAIResponsesProvider &&
+    createLLMProvider({ protocol: 'anthropic' }) instanceof AnthropicMessagesProvider &&
+    createLLMProvider({ protocol: 'gemini' }) instanceof GeminiProvider);
+  reply = chatReply;
+  const chat = new OpenAICompatProvider({ ...options, reasoningEffort: 'high' });
+  const first = await chat.inferStep(sample);
+  const req = lastRequest();
+  const message = 'hi世\n"ok"';
+  check('Chat SSE reassembles split UTF-8 and tool arguments with reasoning effort', req.url === '/chat/completions' &&
+    req.body.stream && req.body.reasoning_effort === 'high' && !('temperature' in req.body) &&
+    first.reasoning === '思考' && first.content === 'intro' && first.toolCalls[0]?.args.message === message &&
+    deltas.filter(d => d.toolName === 'surface').length === 2);
+
+  const responses = new OpenAIResponsesProvider({ ...options, reasoningEffort: 'medium' });
+  const item = { type: 'function_call', id: 'item', call_id: 'call', name: 'surface' };
+  deltas.length = 0;
+  reply = eventsReply({ type: 'response.reasoning_summary_text.delta', delta: 'summary' },
+    { type: 'response.output_text.delta', delta: 'reply' },
+    { type: 'response.output_item.added', output_index: 2, item },
+    { type: 'response.function_call_arguments.delta', item_id: 'item', delta: '{"message":"yes"}' },
+    { type: 'response.output_item.done', output_index: 2, item },
+    { type: 'response.completed', response: { output: [{ type: 'message', content: [{ text: 'reply' }] }] } });
+  const result = await responses.inferStep(followUp(first));
+  const { url, body, headers } = lastRequest();
+  check('Responses maps media and calls and correlates SSE arguments by item ID', url === '/responses' &&
+    headers.authorization === 'Bearer offline' && body.instructions && body.input[0].content[0].type === 'input_text' &&
+    body.input[0].content[1].type === 'input_image' && body.input[2].type === 'function_call' &&
+    body.input[4].type === 'function_call_output' && body.input[4].call_id === 'c1' &&
+    body.tools[0].name === 'surface' && body.tools[0].parameters && !body.tools[0].function &&
+    body.reasoning.effort === 'medium' && body.reasoning.summary === 'auto' && !('temperature' in body) &&
+    result.reasoning === 'summary' && result.content === 'reply' && result.toolCalls[0]?.args.message === 'yes' &&
+    deltas.map(d => d.kind).join() === 'reasoning,text,tool_args' && deltas[2]?.toolCallId === 'call');
+
+  let attempts = 0;
+  const output = [{ type: 'reasoning', summary: [{ text: 'why' }] }, { ...item, arguments: '{}' }];
+  reply = res => {
+    if (++attempts === 1) res.writeHead(429).end('retry');
+    else eventsReply({ type: 'response.completed', response: { output, output_text: 'complete' } })(res);
+  };
+  const completed = await responses.inferStep(sample);
+  reply = jsonReply({ output, output_text: 'complete' });
+  const fallback = await responses.inferStep(sample);
+  assert.deepEqual(completed, fallback);
+  check('Responses retries 429 and backfills completed events like JSON fallback', attempts === 2 &&
+    completed.content === 'complete' && completed.reasoning === 'why' && completed.toolCalls[0]?.id === 'call');
+
+  const start = (index: number, content_block: unknown) => ({ type: 'content_block_start', index, content_block });
+  const part = (index: number, delta: unknown) => ({ type: 'content_block_delta', index, delta });
+  const redacted = { type: 'redacted_thinking', data: 'opaque' };
+  reply = eventsReply(start(0, { type: 'thinking', thinking: '' }), part(0, { type: 'thinking_delta', thinking: 'why' }),
+    part(0, { type: 'signature_delta', signature: 'sign' }), part(0, { type: 'signature_delta', signature: 'ed' }),
+    start(1, redacted), start(2, { type: 'text', text: '' }), part(2, { type: 'text_delta', text: 'answer' }),
+    start(3, { type: 'tool_use', name: 'surface', id: 'a', input: {} }),
+    part(3, { type: 'input_json_delta', partial_json: '{"message":"ok"}' }));
+  const anthropic = new AnthropicMessagesProvider({ ...options, reasoningEffort: 'high', maxTokens: 512, temperature: 0.5 });
+  deltas.length = 0;
+  const signed = await anthropic.inferStep(sample);
+  assert.deepEqual(deltas.map(d => d.kind), ['reasoning', 'text', 'tool_args']);
+  reply = jsonReply({ content: [{ type: 'thinking', thinking: 'next', signature: 'sig' }, { type: 'text', text: 'ok' }] });
+  const next = await anthropic.inferStep(followUp(signed));
+  const a = lastRequest();
+  assert.deepEqual(a.body.messages[1].content.slice(0, 2), [{ type: 'thinking', thinking: 'why', signature: 'signed' }, redacted]);
+  check('Anthropic echoes signed and redacted blocks and merges results before images', a.url === '/v1/messages' &&
+    a.headers['x-api-key'] === 'offline' && a.headers['anthropic-version'] === '2023-06-01' &&
+    a.body.thinking.budget_tokens === 8192 && a.body.max_tokens === 12288 && !('temperature' in a.body) &&
+    signed.reasoning === 'why' && signed.content === 'answer' && signed.toolCalls[0]?.args.message === 'ok' &&
+    a.body.messages.length === 3 && a.body.messages[2].content[0].type === 'tool_result' &&
+    a.body.messages[2].content[1].source.data === 'AAAA' && next.reasoning === 'next');
+
+  const parts = [{ thought: true, text: 'thinking' }, { text: 'reply' },
+    { functionCall: { name: 'surface', args: { message: 'ok' } }, thoughtSignature: 'preserve' },
+    { functionCall: { name: 'die', args: {} } }];
+  reply = eventsReply(...parts.map(p => ({ candidates: [{ content: { parts: [p] } }] })));
+  deltas.length = 0;
+  const gemini = await new GeminiProvider({ ...options, model: 'gemini-2.5-flash', reasoningEffort: 'medium' }).inferStep(sample);
+  const g = lastRequest();
+  assert.deepEqual(gemini.providerState?.geminiModelParts, parts);
+  assert.deepEqual(deltas.map(d => d.kind), ['reasoning', 'text', 'tool_args', 'tool_args']);
+  reply = jsonReply({ candidates: [{ content: { parts: [{ text: 'next' }] } }] });
+  const g3 = await new GeminiProvider({ ...options, model: 'gemini-3-pro', reasoningEffort: 'high', stream: false })
+    .inferStep(followUp(gemini));
+  const follow = lastRequest();
+  assert.deepEqual(follow.body.contents[1].parts, parts);
+  check('Gemini preserves signed SSE parts across calls and maps both thinking modes', g.headers['x-goog-api-key'] === 'offline' &&
+    g.url === '/models/gemini-2.5-flash:streamGenerateContent?alt=sse' && !JSON.stringify(g.body.tools).includes('additionalProperties') &&
+    g.body.generationConfig.thinkingConfig.thinkingBudget === 8192 && gemini.reasoning === 'thinking' &&
+    follow.url === '/models/gemini-3-pro:generateContent' && follow.body.generationConfig.thinkingConfig.thinkingLevel === 'HIGH' &&
+    follow.body.contents.length === 3 && follow.body.contents[2].parts[1].functionResponse.name === 'die' &&
+    follow.body.contents[2].parts[2].inlineData.data === 'AAAA' && g3.content === 'next');
+
+  reply = chatReply;
+  const local: FiberStreamEvent[] = [];
+  const live = new FluxEngine({ traceFilePath: null, quiet: true, provider: chat, onStream: event => local.push(event) });
+  const bridge = createFluxServer({ traceFilePath: null, port: 0, engine: live, quiet: true });
+  const port = await bridge.start();
+  const ws = new WebSocket('ws://127.0.0.1:' + port + '/ws');
+  try {
+    const remote: FiberStreamEvent[] = [];
+    let surfaceReasoning = '';
+    const received = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Missing WS completion')), 3000);
+      ws.on('message', raw => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'surface') surfaceReasoning = msg.output.reasoning;
+        if (msg.type === 'stream_delta') {
+          remote.push(msg.event);
+          if (msg.event.kind === 'done') { clearTimeout(timer); resolve(); }
+        }
+      });
+    });
+    await once(ws, 'open');
+    live.startIntent('stream');
+    await received;
+    assert.deepEqual(remote, local);
+    check('HTTP SSE reaches Studio with incremental Unicode previews, reasoning and one completion',
+      remote.map(e => e.kind).join() === 'reasoning,text,surface_preview,surface_preview,done' &&
+      remote[2]?.delta === 'hi' && remote.slice(2, 4).map(e => e.delta).join('') === message && surfaceReasoning === '思考');
+  } finally {
+    ws.terminate();
+    await bridge.close();
+    live.dispose();
+  }
+
+  const hanging = (res: http.ServerResponse) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: ' + JSON.stringify(chatEvent({ content: 'partial' })) + '\n\n');
+  };
+  let closed!: () => void;
+  const disconnected = new Promise<void>(resolve => { closed = resolve; });
+  reply = res => { res.once('close', closed); hanging(res); };
+  const stopped: string[] = [];
+  const interrupted = new FluxEngine({ traceFilePath: null, quiet: true, provider: chat });
+  interrupted.onStream(e => {
+    stopped.push(e.kind);
+    if (e.kind === 'text') interrupted.stop();
+  });
+  interrupted.startIntent('stop');
+  await Promise.race([disconnected, new Promise((_, reject) =>
+    setTimeout(() => reject(new Error('Reader did not disconnect')), 2000).unref())]);
+  check('Stop immediately closes the active HTTP stream and terminates once',
+    stopped.join() === 'text,done' && interrupted.isQuiescent() && !interrupted.gate.getPassedOutputs().length);
+  interrupted.dispose();
+
+  reply = res => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    let ticks = 0;
+    const heartbeat = setInterval(() => {
+      if (++ticks === 6) res.end('data: ' + JSON.stringify(chatEvent({ content: 'alive' })) + '\n\n');
+      else res.write(': keepalive\n\n');
+    }, 50);
+    res.on('close', () => clearInterval(heartbeat));
+  };
+  const timed = new OpenAICompatProvider({ ...options, timeoutMs: 200, timeoutRetries: 1 });
+  const alive = await timed.inferStep(sample);
+  reply = hanging;
+  const before = captured.length;
+  await assert.rejects(timed.inferStep(sample), /timed out/);
+  check('Heartbeats reset inactivity timeout and partial streams never replay', alive.content === 'alive' && captured.length === before + 1);
+} finally {
+  fixture.closeAllConnections();
+  fixture.close();
+}
+
+check('all verification checks completed', checks === 57);
 
 engine.dispose(); forkEngine.dispose(); compactEngine.dispose(); relayEngine.dispose(); steerEngine.dispose(); joinEngine.dispose(); fanInEngine.dispose(); immediateJoinEngine.dispose(); staleEngine.dispose(); reviewEngine.dispose(); stopEngine.dispose(); restored.dispose(); hydrated.dispose(); historyEngine.dispose(); prefixEngine.dispose(); compactContextEngine.dispose(); ttlEngine.dispose(); multimodalEngine.dispose(); imageOnlyEngine.dispose(); mediaEngine.dispose();

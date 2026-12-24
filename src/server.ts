@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { FluxEngine } from './engine.js';
-import { MockScenarioProvider, OpenAICompatProvider, installMockImpulses } from './llm.js';
+import { MockScenarioProvider, createLLMProvider, resolveLLMConfigFromEnv, parseReasoningEffort, installMockImpulses } from './llm.js';
 import { createProdSlowQueryResonanceRule } from './resonance.js';
 import { clampTimeScale, createDefaultTools, ToolRegistry } from './tools.js';
 import type {
@@ -15,6 +15,8 @@ import type {
   WsServerMessage,
   AssetRef,
   ContentPart,
+  LLMProtocol,
+  ReasoningEffort,
 } from './types.js';
 
 export function loadDotEnv(filePath?: string): boolean {
@@ -79,6 +81,12 @@ const MIME_TYPES: Record<string, string> = {
   '.ico': 'image/x-icon',
 };
 
+const protocols: LLMProtocol[] = ['openai-chat', 'openai-responses', 'anthropic', 'gemini'];
+
+function hasLiveApiKey(protocol?: LLMProtocol): boolean {
+  return (protocol ? [protocol] : protocols).some(p => !!resolveLLMConfigFromEnv(p).apiKey.trim());
+}
+
 export interface CreateEngineParams {
   prompt: string;
   mode: 'mock' | 'live';
@@ -86,6 +94,10 @@ export interface CreateEngineParams {
   timeScale: number;
   unlimitedEnergy: boolean;
   initialEnergy: number;
+  protocol?: LLMProtocol;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  stream?: boolean;
 }
 
 function sanitizeContentParts(value: unknown): ContentPart[] {
@@ -277,12 +289,15 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
     }
 
     if (req.method === 'GET' && reqUrl.pathname === '/api/config') {
-      const liveAvailable = Boolean(process.env.LLM_API_KEY && process.env.LLM_API_KEY.trim().length > 0);
-      const defaultModel = (process.env.LLM_MODEL ?? 'gpt-4o-mini').trim();
+      const defaults = resolveLLMConfigFromEnv();
       const envTimeout = Number(process.env.LLM_TIMEOUT_MS ?? 90000);
       const payload = {
-        liveAvailable,
-        defaultModel,
+        liveAvailable: hasLiveApiKey(),
+        defaultProtocol: defaults.protocol,
+        defaultReasoningEffort: defaults.reasoningEffort ?? '',
+        defaultStream: defaults.stream,
+        protocols,
+        defaultModel: defaults.model.trim(),
         defaultTimeScale: 6,
         timeScaleRange: { min: 0.5, max: 10 },
         liveTools: options.tools?.listDescriptors().map(t => t.name) ?? [],
@@ -366,24 +381,16 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
     }
   };
 
-  const createProvider = (
-    mode: 'mock' | 'live',
-    timeScale: number
-  ): LLMProvider => {
-    if (mode === 'live') {
-      if (!process.env.LLM_API_KEY || !process.env.LLM_API_KEY.trim()) {
-        throw new Error('LLM_API_KEY is required when mode="live".');
-      }
-      return new OpenAICompatProvider();
-    }
-
-    return new MockScenarioProvider({ timeScale });
+  const createProvider = (params: CreateEngineParams): LLMProvider => {
+    if (params.mode === 'mock') return new MockScenarioProvider({ timeScale: params.timeScale });
+    const { protocol = resolveLLMConfigFromEnv().protocol, model, reasoningEffort, stream } = params;
+    if (!hasLiveApiKey(protocol)) throw new Error('Missing API key for ' + protocol);
+    return createLLMProvider({ protocol, model, reasoningEffort, stream });
   };
 
-  const createDefaultEngine = ({
-    mode, timeScale, unlimitedEnergy,
-  }: CreateEngineParams): FluxEngine => {
-    const provider = createProvider(mode, timeScale);
+  const createDefaultEngine = (params: CreateEngineParams): FluxEngine => {
+    const { mode, timeScale, unlimitedEnergy } = params;
+    const provider = createProvider(params);
     const toolDedupTtlMs =
       mode === 'live' ? 60_000 : Math.max(5000, Math.round(5000 * timeScale));
     const scaledSurfaceDedupWindow = Math.max(8000, Math.round(8000 * timeScale));
@@ -443,9 +450,11 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
     const unsubSurface = engine.onSurface((output) => {
       if (myGen === sessionGeneration) broadcast({ type: 'surface', output });
     });
+    const unsubStream = engine.onStream((event) => { if (myGen === sessionGeneration) broadcast({ type: 'stream_delta', event }); });
     detachCurrentListeners = () => {
       unsubTrace();
       unsubSurface();
+      unsubStream();
     };
     if (wss.clients.size > 0) scheduleSnapshotBroadcast(true);
   };
@@ -492,7 +501,18 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
           ? msg.energy
           : 100;
 
-      const params: CreateEngineParams = { prompt, mode, scenario, timeScale, unlimitedEnergy, initialEnergy };
+      if ((msg.protocol !== undefined && !protocols.includes(msg.protocol)) ||
+          (msg.model !== undefined && typeof msg.model !== 'string') ||
+          (msg.reasoningEffort !== undefined && !parseReasoningEffort(msg.reasoningEffort)) ||
+          (msg.stream !== undefined && typeof msg.stream !== 'boolean')) {
+        sendTo(ws, { type: 'error', message: 'Invalid protocol, model, reasoningEffort or stream.' });
+        return;
+      }
+      const params: CreateEngineParams = {
+        prompt, mode, scenario, timeScale, unlimitedEnergy, initialEnergy,
+        protocol: msg.protocol, model: msg.model?.trim() || undefined,
+        reasoningEffort: msg.reasoningEffort, stream: msg.stream,
+      };
       try {
         const engine = (options.createEngine ?? createDefaultEngine)(params);
         currentScenario = scenario;

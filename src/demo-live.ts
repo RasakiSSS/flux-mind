@@ -1,10 +1,10 @@
 import { createInterface } from 'node:readline';
-import { FluxEngine, OpenAICompatProvider, ToolRegistry, loadDotEnv } from './index.js';
+import { FluxEngine, createLLMProvider, ToolRegistry, loadDotEnv } from './index.js';
 
 loadDotEnv();
 
-if (!process.env.LLM_API_KEY?.trim()) {
-  console.error('Set LLM_API_KEY in your process environment before running demo:live.');
+if (![process.env.LLM_API_KEY, process.env.OPENAI_API_KEY, process.env.ANTHROPIC_API_KEY, process.env.GEMINI_API_KEY, process.env.GOOGLE_API_KEY].some(key => !!key?.trim())) {
+  console.error('Set a supported provider API key before running demo:live.');
   process.exit(1);
 }
 
@@ -15,20 +15,31 @@ function positive(value: string | undefined, fallback: number) {
 
 const initial = process.env.INITIAL_ENERGY ?? process.env.FLUX_INITIAL_ENERGY;
 function createEngine() {
+  const streamed = new Set<string>();
   return new FluxEngine({
-    provider: new OpenAICompatProvider(), tools: new ToolRegistry(),
+    provider: createLLMProvider(), tools: new ToolRegistry(),
     unlimitedEnergy: process.env.UNLIMITED_ENERGY?.toLowerCase() === 'true' ||
       (process.env.UNLIMITED_ENERGY === undefined && initial === undefined),
     maxConcurrency: positive(process.env.FLUX_MAX_CONCURRENCY, 4),
     defaultImpulseEnergy: positive(process.env.FLUX_IMPULSE_ENERGY, 60),
     autoReplenishOnIdle: true, enableQuiescenceGuard: true, quiet: true, traceFilePath: null,
-    onSurface: output => console.log(output.message),
+    onSurface: output => {
+      if (!streamed.delete(output.thoughtId)) console.log(output.message);
+      else process.stdout.write('\n');
+    },
+    onStream: event => {
+      if (event.parentId !== null) return;
+      if (event.kind === 'text' || event.kind === 'surface_preview') {
+        process.stdout.write(event.delta);
+        streamed.add(event.thoughtId);
+      } else if (event.kind === 'done' && streamed.delete(event.thoughtId)) process.stdout.write('\n');
+    },
     onTrace: event => { if (event.type === 'THOUGHT_ERROR') console.error(event.summary); },
   });
 }
 
 let engine = createEngine();
-console.log('flux-mind v2.0.0   /status  /board  /stop  /new  /exit');
+console.log('flux-mind v2.1.0   /status  /board  /stop  /new  /exit');
 const rl = createInterface({ input: process.stdin, output: process.stdout });
 try {
   for await (const line of rl) {

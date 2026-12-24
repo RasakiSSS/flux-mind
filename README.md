@@ -1,6 +1,6 @@
 # flux-mind
 
-> 弹性生命周期（1~N 步即完即释 · 非阻塞父子同跑 · 冻结快照按需 `fork`）、代谢黑板与认知层全双工可打断的 Agent 运行时微内核（TypeScript / Node.js，v2.0.0）
+> 弹性生命周期（1~N 步即完即释 · 非阻塞父子同跑 · 冻结快照按需 `fork`）、四协议原生流式推理与认知层全双工可打断的 Agent 运行时微内核（TypeScript / Node.js，v2.1.0）
 
 `flux-mind` 是一套纯粹的领域无关 Agent 认知运行时微内核（不内置任何文件系统或业务工具，外部工具生态全权交由上层 Agent 框架按需注入），附带零打包依赖的可挂载可视化调试台 **Flux-Mind Studio DevTools**。
 
@@ -30,7 +30,16 @@
    - **全双工热转向与过时写拦截**：用户随时插话触发 `epoch++` 而不打断在途推理；若步间检测到 `observedEpoch < currentEpoch`，任何 `effect: "write"` 外部副作用工具均被内核硬拦截（`TOOL_BLOCKED_STALE_WRITE`）并热注入最新指令，让 Fiber 无需重开即可带着已有草稿丝滑拐弯。
 5. **双轨能量控制、非破坏性手动掐断（`engine.stop()`）与零依赖多模态协议透传**
    - Live 默认开启 `unlimitedEnergy` 无限能量模式（亦可选有限预算防分叉炸弹）；`engine.stop()`（或 Studio `⏹ 掐断`）基于 `runGeneration` 世代锁毫秒级中止在途推理、在途工具与待汇聚触发器，同时 100% 保留黑板记忆、归档快照与已交付对话，随时可发话原地续跑。
-   - **零依赖多模态协议槽（`ContentPart[]` + `AssetRef`）**：微内核不内置任何编解码库，支持将图像/音频片段或 `asset://id` 句柄（配合 `OpenAICompatProvider.resolveAsset`）直通注入 Fiber 私有草稿箱，而公共 `Blackboard` 强制剥离原始 Base64 仅保留轻量 `AssetRef` 指针；配合 `die({ keepSnapshot: false })` 可在一次性视觉探针结束后当场 100% 回收视觉 Token。
+   - **零依赖多模态协议槽（`ContentPart[]` + `AssetRef`）**：微内核不内置任何编解码库，支持将图像/音频片段或 `asset://id` 句柄（配合 `resolveAsset`）直通注入 Fiber 私有草稿箱，而公共 `Blackboard` 强制剥离原始 Base64 仅保留轻量 `AssetRef` 指针；配合 `die({ keepSnapshot: false })` 可在一次性视觉探针结束后当场 100% 回收视觉 Token。
+6. **四大原生大模型协议、`reasoning_effort` 统一思考映射与全双工 SSE 认知流**
+   - **零 SDK 依赖直连四大主流接口**（纯原生 `fetch` + `ReadableStream` SSE 解析）：
+     - `OpenAICompatProvider`（`openai-chat`：`/chat/completions`）
+     - `OpenAIResponsesProvider`（`openai-responses`：`/responses`）
+     - `AnthropicMessagesProvider`（`anthropic`：`/v1/messages`，自动合并连续 `tool_result` 并无损回传 `thinking` + `signature` 块）
+     - `GeminiProvider`（`gemini`：`:generateContent` / `:streamGenerateContent?alt=sse`，自动清洗 Schema 并无损回传 `thoughtSignature`）
+     - 以及统一工厂 `createLLMProvider({ protocol, reasoningEffort, stream })`。
+   - **跨协议 `reasoningEffort`（`none | minimal | low | medium | high | xhigh`）**：自动映射为 OpenAI `reasoning_effort`、Responses `reasoning.effort`、Anthropic `thinking.budget_tokens`（自动抬升 `max_tokens` 并规避 `temperature` 冲突）及 Gemini 2.5 `thinkingBudget` / Gemini 3 `thinkingLevel`。
+   - **全双工认知流式传输（`engine.onStream`）**：不仅实时透传 `reasoning` 思考链与直接回复 `text` Token，还能从流式 `surface` 工具 JSON 参数中增量解码 `surface_preview` 实时上屏，点击 `⏹ 掐断` 毫秒级截断在途流。
 
 ---
 
@@ -70,7 +79,7 @@ npm run server
 
 打开 `http://localhost:3210/`：
 - **Mock 全景慢放（零 API Key）**：直接点击启动，实时观测主控 Fiber 派生并行子探针并采集指标后**即刻释放让槽（`📦 快照可Fork`）**、子探针多步单飞查证、中途点击胶囊触发 `Epoch++` 步间写操作拦截与热转向、以及子探针全部完结后内核自动 **`🧬 汇聚 Fork`** 克隆主控冻结前缀收拢交付。
-- **Live 纯血意识流 Chatbox**：复制 `.env.example` 为 `.env` 配置任意支持 `tool_calls` 的 OpenAI 兼容接口（`LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`），重启 `npm run server` 切换至 `Live`（默认 `∞ 无限能量`，内置零依赖 GFM Markdown 渲染，支持 `Ctrl+V` 粘贴/拖拽图片多模态对话，运转中随时可插话或点 `⏹ 掐断`），或运行 `npm run demo:live` 体验终端全双工交互。
+- **Live 纯血意识流 Chatbox**：复制 `.env.example` 为 `.env` 配置任意协议接口（`LLM_PROTOCOL` 支持 `openai-chat` / `openai-responses` / `anthropic` / `gemini`，配齐 `LLM_API_KEY` / `LLM_MODEL` / 可选 `LLM_REASONING_EFFORT`），启动 `npm run server` 切换至 `Live`（可在顶栏即时切换协议、思考强度与流式开关，内置零依赖 GFM Markdown 实时流式渲染与折叠思考链，支持 `Ctrl+V` 贴图多模态对话，运转中随时可插话或点 `⏹ 掐断`），或运行 `npm run demo:live` 体验终端流式全双工交互。
 
 ### 一键构建与全套确定性验证（零外网消耗）
 
@@ -78,7 +87,7 @@ npm run server
 npm test
 ```
 
-串行执行 ESM SDK 编译（`dist/`）、TypeScript 类型检查、`public/app.js` 语法检查、`demo:mock` 全景剧本（10/10）与 `test:v2` 核心验证集（49/49），共 **59/59 项检查**。
+串行执行 ESM SDK 编译（`dist/`）、TypeScript 类型检查、`public/app.js` 语法检查、`demo:mock` 全景剧本（10/10）与 `test:v2` 核心验证集（58/58），共 **68/68 项检查**。
 
 ---
 
@@ -87,7 +96,7 @@ npm test
 微内核本身不捆绑任何具体业务工具；上层 Agent 框架仓库可通过 `npm install ../flux-mind` 或 `npm install github:RasakiSSS/flux-mind` 引入（`prepare` 自动构建 `dist/*.js` 与 `.d.ts`），注入自有工具生态（文件系统、Shell、MCP 等）并一键挂载 Studio DevTools：
 
 ```ts
-import { FluxEngine, OpenAICompatProvider, ToolRegistry } from 'flux-mind';
+import { FluxEngine, ToolRegistry, createLLMProvider } from 'flux-mind';
 import { createFluxServer } from 'flux-mind/devtools';
 
 const tools = new ToolRegistry();
@@ -105,11 +114,21 @@ tools.register({
   },
 });
 
-const provider = new OpenAICompatProvider({
+const provider = createLLMProvider({
+  protocol: 'openai-responses', // 或 'openai-chat' | 'anthropic' | 'gemini'
+  reasoningEffort: 'medium',
+  stream: true,
   instructions: '你是上层框架注入的领域专家 Agent，复杂任务可并行 spawn 子 Fiber 协同。',
 });
 
-const engine = new FluxEngine({ provider, tools, unlimitedEnergy: true });
+const engine = new FluxEngine({
+  provider,
+  tools,
+  unlimitedEnergy: true,
+  onStream: (ev) => {
+    if (ev.kind === 'text' || ev.kind === 'surface_preview') process.stdout.write(ev.delta);
+  },
+});
 const devtools = createFluxServer({ port: 3210 });
 await devtools.start();
 const detach = devtools.attachEngine(engine);
@@ -132,7 +151,7 @@ await devtools.close(); // 关闭 DevTools 不会销毁外部挂载的 engine
 - `src/engine.ts`：`FluxEngine` 弹性生命周期调度器（5 大内核系统调用、非阻塞并行 `spawn`、限量冻结快照池与四大时机 `fork`、增量尾注、`ToolRunner` 单飞与步间 `Epoch` 写护栏）。
 - `src/blackboard.ts`：带 `writeSeq` 增量游标、半衰期衰减、`plan_anchor` 永驻与快照导入导出的代谢黑板。
 - `src/gate.ts` / `src/resonance.ts` / `src/tools.ts`：`SurfaceGate` 表层意识闸门、`ResonanceEngine` 联想唤醒引擎与抽象 `ToolRegistry`。
-- `src/llm.ts`：领域无关的原生 `tool_calls` `OpenAICompatProvider`（含脏参数 JSON 修复与自定义 `instructions` 插槽）及 `v2.0` 全景 Mock 模拟器。
+- `src/llm.ts`：零外部依赖的四大原生协议适配器（`OpenAICompatProvider`、`OpenAIResponsesProvider`、`AnthropicMessagesProvider`、`GeminiProvider`、`createLLMProvider` 工厂与 SSE 流解析器）及全景流式 Mock 模拟器。
 - `src/server.ts`：可独立运行或作为 `flux-mind/devtools` 挂载外部引擎的实时遥测 WebSocket 服务。
 - `src/demo-mock.ts` / `src/demo-live.ts` / `src/test-v2.ts`：全景慢放剧本、终端全双工入口与 `v2.0` 零外网自动化测试套件。
 - `public/`：零打包依赖的 Flux-Mind Studio 三栏控制台（全双工对话与急停 / 多步与快照 Fork SVG 拓扑图 / 黑板记忆手术与 Trace 面板）。

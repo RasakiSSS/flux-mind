@@ -1,6 +1,6 @@
 {
   "name": "flux-mind",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Elastic-lifespan Fiber microkernel with parallel delegation and interruptible tool calls",
   "license": "LicenseRef-MITNC-1.0",
   "type": "module",

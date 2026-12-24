@@ -28,6 +28,8 @@ import type {
   ContentPart,
   ToolExecutionResult,
   UserInputOptions,
+  FiberStreamEvent,
+  LLMStreamDelta,
 } from './types.js';
 
 const ANSI = {
@@ -365,6 +367,7 @@ export interface FluxEngineOptions {
   quiet?: boolean;
   onSurface?: (output: SurfaceOutput) => void;
   onTrace?: (event: TraceEvent) => void;
+  onStream?: (event: FiberStreamEvent) => void;
   onLogLine?: (formattedLine: string, event: TraceEvent) => void;
 }
 
@@ -383,6 +386,7 @@ interface FiberRuntimeState {
   joinFibers?: string[];
   forkPrompt?: string;
   initialMediaParts?: ContentPart[];
+  finishStream?: () => void;
 }
 
 interface ArchivedFiberRecord extends ArchivedFiberInfo {
@@ -405,6 +409,37 @@ function numberOr(value: unknown, fallback: number): number {
 
 function str(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+export function extractStreamingJsonStringField(partialJson: string, fieldName: string): string {
+  const key = `"${fieldName}"`;
+  const keyAt = partialJson.indexOf(key);
+  if (keyAt < 0) return '';
+  let i = keyAt + key.length;
+  while (i < partialJson.length && /\s/.test(partialJson[i]!)) i++;
+  if (partialJson[i++] !== ':') return '';
+  while (i < partialJson.length && /\s/.test(partialJson[i]!)) i++;
+  if (partialJson[i++] !== '"') return '';
+  let out = '';
+  while (i < partialJson.length) {
+    const ch = partialJson[i++]!;
+    if (ch === '"') break;
+    if (ch !== '\\') { out += ch; continue; }
+    if (i >= partialJson.length) break;
+    const esc = partialJson[i++]!;
+    if (esc === '"' || esc === '\\' || esc === '/') out += esc;
+    else if (esc === 'n') out += '\n';
+    else if (esc === 'r') out += '\r';
+    else if (esc === 't') out += '\t';
+    else if (esc === 'b') out += '\b';
+    else if (esc === 'f') out += '\f';
+    else if (esc === 'u') {
+      const hex = partialJson.slice(i, i + 4);
+      if (hex.length < 4 || !/^[0-9a-f]{4}$/i.test(hex)) break;
+      out += String.fromCharCode(parseInt(hex, 16)); i += 4;
+    } else break;
+  }
+  return out;
 }
 
 function strings(value: unknown): string[] {
@@ -469,6 +504,7 @@ export class FluxEngine {
   private readonly quiet: boolean;
   private readonly traceListeners = new Set<(event: TraceEvent) => void>();
   private readonly surfaceListeners = new Set<(output: SurfaceOutput) => void>();
+  private readonly streamListeners = new Set<(event: FiberStreamEvent) => void>();
   private readonly onLogLine?: (formattedLine: string, event: TraceEvent) => void;
 
   private readonly startedAt = Date.now();
@@ -563,6 +599,7 @@ export class FluxEngine {
     this.quiet = options.quiet === true;
     if (options.onTrace) this.onTrace(options.onTrace);
     if (options.onSurface) this.onSurface(options.onSurface);
+    if (options.onStream) this.onStream(options.onStream);
     this.onLogLine = options.onLogLine;
 
     this.blackboard = new Blackboard({
@@ -607,6 +644,7 @@ export class FluxEngine {
     if (this.disposed) return;
     this.traceListeners.clear();
     this.surfaceListeners.clear();
+    this.streamListeners.clear();
     this.stop('dispose');
     this.disposed = true;
     this.runAbortController.abort(new Error('FluxEngine disposed'));
@@ -624,6 +662,16 @@ export class FluxEngine {
   onSurface(listener: (output: SurfaceOutput) => void): () => void {
     if (!this.disposed) this.surfaceListeners.add(listener);
     return () => this.surfaceListeners.delete(listener);
+  }
+
+  onStream(listener: (event: FiberStreamEvent) => void): () => void {
+    if (!this.disposed) this.streamListeners.add(listener);
+    return () => this.streamListeners.delete(listener);
+  }
+
+  private emitStream(event: FiberStreamEvent): void {
+    if (this.disposed) return;
+    for (const listener of this.streamListeners) { try { listener(event); } catch { /* isolate listeners */ } }
   }
 
   exportBlackboard(): BlackboardSerializedState {
@@ -670,6 +718,7 @@ export class FluxEngine {
     this.stopped = true;
     this.stoppedEpochs.add(epoch);
     for (const f of [...this.queue, ...this.active.values()]) {
+      f.finishStream?.();
       f.packet.status = 'stopped';
       f.messages.length = 0;
     }
@@ -1507,17 +1556,42 @@ export class FluxEngine {
       f.stepsExecuted++;
       const thinkCost = this.unlimitedEnergy ? 0 : this.cThink;
       f.remainingEnergy = Math.max(0, f.remainingEnergy - thinkCost);
-      const { content, toolCalls } = await this.provider.inferStep({
+      const previews = new Map<string | number, { buffer: string; sent: number }>();
+      const meta = { thoughtId: p.id, parentId: p.parentId, role: p.role, epoch: p.observedEpoch, step: p.step };
+      const finishStream = () => {
+        if (f.finishStream !== finishStream) return;
+        f.finishStream = undefined;
+        this.emitStream({ ...meta, kind: 'done', delta: '' });
+      };
+      f.finishStream = finishStream;
+      const { content, toolCalls, reasoning, providerState } = await this.provider.inferStep({
         packet: structuredClone(p), step: p.step, maxSteps: p.maxSteps, messages: structuredClone(f.messages),
         tools: structuredClone([...syscalls, ...this.tools.listDescriptors().filter(t => !syscalls.some(s => s.name === t.name))]),
+        onDelta: (delta: LLMStreamDelta) => {
+          if (!current() || f.finishStream !== finishStream) return;
+          if (delta.kind !== 'tool_args') {
+            this.emitStream({ ...meta, kind: delta.kind, delta: delta.delta });
+            return;
+          }
+          if (delta.toolName !== 'surface' || p.observedEpoch !== this.blackboard.getEpoch()) return;
+          const key = delta.toolCallIndex ?? delta.toolCallId ?? 0;
+          const preview = previews.get(key) ?? { buffer: '', sent: 0 };
+          previews.set(key, preview);
+          preview.buffer += delta.delta;
+          const text = extractStreamingJsonStringField(preview.buffer, 'message');
+          if (text.length > preview.sent) {
+            this.emitStream({ ...meta, kind: 'surface_preview', delta: text.slice(preview.sent) });
+            preview.sent = text.length;
+          }
+        },
       }, this.runAbortController.signal);
       if (!current()) return;
-      f.messages.push({ role: 'assistant', content, ...(toolCalls.length ? { toolCalls } : {}) });
+      f.messages.push({ role: 'assistant', content, ...(reasoning ? { reasoning } : {}), ...(toolCalls.length ? { toolCalls } : {}), ...(providerState ? { providerState } : {}) });
       let die = !toolCalls.length;
       let wrote = false;
       let blocked = false;
       if (die && content.trim()) {
-        if (p.parentId === null) this.surface(p, { message: content.trim(), urgency: 'final' });
+        if (p.parentId === null) this.surface(p, { message: content.trim(), urgency: 'final', reasoning });
         else this.writeBoard(p, { entryType: 'fact', content, tags: p.contextTags });
       }
 
@@ -1530,7 +1604,7 @@ export class FluxEngine {
             wrote ||= result.startsWith('Wrote ');
             return result;
           }
-          case 'surface': return this.surface(p, args);
+          case 'surface': return this.surface(p, { ...args, reasoning });
           case 'spawn': return this.spawn(f, args);
           case 'fork': return this.fork(f, args);
           case 'die':
@@ -1576,6 +1650,9 @@ export class FluxEngine {
           }
         }));
       }
+      if (!current()) return;
+      finishStream();
+      if (!current()) return;
       if (pending.length) {
         queueMicrotask(() => this.pump());
         await Promise.all(pending);
@@ -1620,6 +1697,8 @@ export class FluxEngine {
     } catch (error) {
       if (!current()) return;
       this.totalThoughtErrors++;
+      f.finishStream?.();
+      if (!current()) return;
       const message = error instanceof Error ? error.message : String(error);
       this.trace(p, 'THOUGHT_ERROR', message, { error: message });
       this.recordThoughtErrorToBoard(p, p.observedEpoch, message);
@@ -1855,6 +1934,7 @@ export class FluxEngine {
     const assets = sanitizeAssets(Array.isArray(args.assets) ? args.assets as AssetRef[] : undefined);
     const decision = this.gate.evaluate({
       thoughtId: p.id, baseEpoch: p.observedEpoch, currentEpoch, message: str(args.message),
+      reasoning: typeof args.reasoning === 'string' ? args.reasoning : undefined,
       urgency: args.urgency === 'milestone' || args.urgency === 'stream_chunk' ? args.urgency : 'final',
       tags: strings(args.tags), confidence: numberOr(args.confidence, 0.9), assets,
       supersedesPrevious: args.supersedesPrevious === true,

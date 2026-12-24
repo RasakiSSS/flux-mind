@@ -204,6 +204,7 @@ export class SurfaceGate {
       supersedesPrevious,
       ...(upgradedFrom ? { upgradedFrom } : {}),
       ...(breakoutReason ? { breakoutReason } : {}),
+      ...(req.reasoning ? { reasoning: req.reasoning } : {}),
       timestamp: now,
     };
 

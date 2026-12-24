@@ -3,7 +3,7 @@ export { Blackboard } from './blackboard.js';
 export { SurfaceGate, bigramDiceSimilarity } from './gate.js';
 export { ResonanceEngine } from './resonance.js';
 export { ToolRegistry, canonicalizeArgs, clampTimeScale } from './tools.js';
-export { OpenAICompatProvider, MockScenarioProvider } from './llm.js';
+export { OpenAICompatProvider, OpenAIResponsesProvider, AnthropicMessagesProvider, GeminiProvider, createLLMProvider, resolveLLMConfigFromEnv, MockScenarioProvider } from './llm.js';
 export { createFluxServer, loadDotEnv } from './server.js';
 export type * from './types.js';
 export type { AssetKind, AssetRef, ContentPart, ToolExecutionResult, UserInputOptions } from './types.js';
