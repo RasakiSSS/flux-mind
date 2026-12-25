@@ -6,7 +6,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { FluxEngine } from './engine.js';
 import { MockScenarioProvider, createLLMProvider, resolveLLMConfigFromEnv, parseReasoningEffort, installMockImpulses } from './llm.js';
 import { createProdSlowQueryResonanceRule } from './resonance.js';
-import { clampTimeScale, createDefaultTools, ToolRegistry } from './tools.js';
+import { clampTimeScale, createDefaultTools, createLiveDemoTools, type InMemoryWorkspace, ToolRegistry } from './tools.js';
 import type {
   EngineSnapshot,
   LLMProvider,
@@ -88,6 +88,7 @@ function hasLiveApiKey(protocol?: LLMProtocol): boolean {
 }
 
 export interface CreateEngineParams {
+  sandboxTools?: boolean;
   prompt: string;
   mode: 'mock' | 'live';
   scenario: 's1' | 's2';
@@ -156,6 +157,7 @@ function createIdleSnapshot(): EngineSnapshot {
   return {
     timestamp: Date.now(),
     mode: 'idle',
+    workspaceDocs: [],
     epoch: 1,
     rootIntentId: null,
     isQuiescent: true,
@@ -207,6 +209,7 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
   let boundPort = requestedPort;
   let sessionGeneration = 0;
   let currentEngine: FluxEngine | null = null;
+  let currentWorkspace: InMemoryWorkspace | null = null;
   let currentEngineOwned = false;
   let detachCurrentListeners: (() => void) | null = null;
   let currentMode: 'mock' | 'live' | 'idle' = 'idle';
@@ -300,7 +303,8 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
         defaultModel: defaults.model.trim(),
         defaultTimeScale: 6,
         timeScaleRange: { min: 0.5, max: 10 },
-        liveTools: options.tools?.listDescriptors().map(t => t.name) ?? [],
+        defaultSandboxTools: true,
+        liveTools: (options.tools ?? createLiveDemoTools().tools).listDescriptors().map(t => t.name),
         liveDefaults: {
           timeoutMs: Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : 90000,
           toolDedupTtlMs: 60_000,
@@ -341,12 +345,9 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
   };
 
   const buildSnapshot = (): EngineSnapshot => {
-    return currentEngine
-      ? currentEngine.getSnapshot(currentMode, 120, {
-          scenario: currentScenario,
-          timeScale: currentTimeScale,
-        })
-      : createIdleSnapshot();
+    if (!currentEngine) return createIdleSnapshot();
+    const snapshot = currentEngine.getSnapshot(currentMode, 120, { scenario: currentScenario, timeScale: currentTimeScale });
+    return { ...snapshot, workspaceDocs: currentWorkspace?.list() ?? snapshot.workspaceDocs ?? [] };
   };
 
   const clearPendingSnapshot = (): void => {
@@ -388,16 +389,14 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
     return createLLMProvider({ protocol, model, reasoningEffort, stream });
   };
 
-  const createDefaultEngine = (params: CreateEngineParams): FluxEngine => {
+  const createDefaultEngine = (params: CreateEngineParams) => {
     const { mode, timeScale, unlimitedEnergy } = params;
     const provider = createProvider(params);
     const toolDedupTtlMs =
       mode === 'live' ? 60_000 : Math.max(5000, Math.round(5000 * timeScale));
     const scaledSurfaceDedupWindow = Math.max(8000, Math.round(8000 * timeScale));
-    const tools =
-      mode === 'live'
-        ? options.tools ?? new ToolRegistry()
-        : createDefaultTools({ timeScale });
+    const sandbox = mode === 'live' && !options.tools && params.sandboxTools !== false ? createLiveDemoTools() : null;
+    const tools = mode === 'mock' ? createDefaultTools({ timeScale }) : options.tools ?? sandbox?.tools ?? new ToolRegistry();
     const resonanceRules =
       mode === 'mock' ? [createProdSlowQueryResonanceRule({ triggerEnergy: 30 })] : [];
 
@@ -416,7 +415,7 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
       quiet,
     });
     if (mode === 'mock') installMockImpulses(engine);
-    return engine;
+    return { engine, workspace: sandbox?.workspace ?? null };
   };
 
   const releaseEngine = (): void => {
@@ -425,15 +424,17 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
     detachCurrentListeners = null;
     if (currentEngine && currentEngineOwned) currentEngine.dispose();
     currentEngine = null;
+    currentWorkspace = null;
     currentEngineOwned = false;
     currentMode = 'idle';
   };
 
-  const bindEngine = (engine: FluxEngine, owned: boolean, mode: 'mock' | 'live'): void => {
+  const bindEngine = (engine: FluxEngine, owned: boolean, mode: 'mock' | 'live', workspace: InMemoryWorkspace | null = null): void => {
     sessionGeneration += 1;
     const myGen = sessionGeneration;
     releaseEngine();
     currentEngine = engine;
+    currentWorkspace = workspace;
     currentEngineOwned = owned;
     currentMode = mode;
     lastSnapshotSentAt = 0;
@@ -504,20 +505,23 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
       if ((msg.protocol !== undefined && !protocols.includes(msg.protocol)) ||
           (msg.model !== undefined && typeof msg.model !== 'string') ||
           (msg.reasoningEffort !== undefined && !parseReasoningEffort(msg.reasoningEffort)) ||
+          (msg.sandboxTools !== undefined && typeof msg.sandboxTools !== 'boolean') ||
           (msg.stream !== undefined && typeof msg.stream !== 'boolean')) {
-        sendTo(ws, { type: 'error', message: 'Invalid protocol, model, reasoningEffort or stream.' });
+        sendTo(ws, { type: 'error', message: 'Invalid protocol, model, reasoningEffort, sandboxTools or stream.' });
         return;
       }
       const params: CreateEngineParams = {
         prompt, mode, scenario, timeScale, unlimitedEnergy, initialEnergy,
         protocol: msg.protocol, model: msg.model?.trim() || undefined,
-        reasoningEffort: msg.reasoningEffort, stream: msg.stream,
+        reasoningEffort: msg.reasoningEffort, stream: msg.stream, sandboxTools: msg.sandboxTools,
       };
       try {
-        const engine = (options.createEngine ?? createDefaultEngine)(params);
+        const { engine, workspace } = options.createEngine
+          ? { engine: options.createEngine(params), workspace: null }
+          : createDefaultEngine(params);
         currentScenario = scenario;
         currentTimeScale = timeScale;
-        bindEngine(engine, true, mode);
+        bindEngine(engine, true, mode, workspace);
         if (!engine.getStatus().rootIntentId) engine.startIntent(prompt, parts.length ? { energy: initialEnergy, parts } : initialEnergy);
         scheduleSnapshotBroadcast(true);
       } catch (err) {

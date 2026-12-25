@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline';
-import { FluxEngine, createLLMProvider, ToolRegistry, loadDotEnv } from './index.js';
+import { FluxEngine, createLLMProvider, createLiveDemoTools, loadDotEnv } from './index.js';
 
 loadDotEnv();
 
@@ -14,10 +14,12 @@ function positive(value: string | undefined, fallback: number) {
 }
 
 const initial = process.env.INITIAL_ENERGY ?? process.env.FLUX_INITIAL_ENERGY;
+let sandbox: ReturnType<typeof createLiveDemoTools> | undefined;
 function createEngine() {
+  sandbox = process.env.FLUX_SANDBOX_TOOLS?.toLowerCase() === 'false' ? undefined : createLiveDemoTools();
   const streamed = new Set<string>();
   return new FluxEngine({
-    provider: createLLMProvider(), tools: new ToolRegistry(),
+    provider: createLLMProvider(), tools: sandbox?.tools,
     unlimitedEnergy: process.env.UNLIMITED_ENERGY?.toLowerCase() === 'true' ||
       (process.env.UNLIMITED_ENERGY === undefined && initial === undefined),
     maxConcurrency: positive(process.env.FLUX_MAX_CONCURRENCY, 4),
@@ -39,7 +41,7 @@ function createEngine() {
 }
 
 let engine = createEngine();
-console.log('flux-mind v2.1.0   /status  /board  /stop  /new  /exit');
+console.log('flux-mind v2.2.0   /status  /board  /docs  /stop  /new  /exit');
 const rl = createInterface({ input: process.stdin, output: process.stdout });
 try {
   for await (const line of rl) {
@@ -47,6 +49,7 @@ try {
     if (!text) continue;
     if (text === '/exit') break;
     if (text === '/status') console.log(engine.getStatus());
+    else if (text === '/docs') console.table(sandbox?.workspace.list().map(({ content, ...meta }) => meta) ?? []);
     else if (text === '/board') console.table(engine.blackboard.getActiveEntries());
     else if (text === '/stop') console.log(engine.stop());
     else if (text === '/new') {

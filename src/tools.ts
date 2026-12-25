@@ -1,4 +1,9 @@
-import type { ToolDefinition, ToolDescriptor } from './types.js';
+import { lookup } from 'node:dns';
+import { get as httpGet } from 'node:http';
+import { get as httpsGet } from 'node:https';
+import { isIP, BlockList } from 'node:net';
+import { Readable } from 'node:stream';
+import type { ToolDefinition, ToolDescriptor, WorkspaceDocInfo } from './types.js';
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -224,4 +229,200 @@ export function createDefaultTools(options: DefaultToolsOptions = {}): ToolRegis
   });
 
   return registry;
+}
+
+function workspacePath(value: string): string {
+  if (typeof value !== 'string') throw new Error('Workspace path required');
+  const path = value.trim().replace(/\\/g, '/').replace(/^\/+/, '').trim();
+  if (!path || path.length > 2048 || path.split('/').some(part => part.trim() === '..')) {
+    throw new Error('Invalid workspace path');
+  }
+  return path;
+}
+
+export class InMemoryWorkspace {
+  private readonly docs = new Map<string, WorkspaceDocInfo>();
+  private revision = 0;
+  get version(): number { return this.revision; }
+
+  list(): WorkspaceDocInfo[] {
+    return Array.from(this.docs.values(), doc => ({ ...doc }));
+  }
+
+  read(docPath: string): WorkspaceDocInfo | undefined {
+    const doc = this.docs.get(workspacePath(docPath));
+    return doc && { ...doc };
+  }
+
+  write(input: { path: string; title?: string; content: string; mode?: 'overwrite' | 'append'; updatedBy?: string }): WorkspaceDocInfo {
+    const path = workspacePath(input.path);
+    const old = this.docs.get(path);
+    if (!old && this.docs.size >= 32) throw new Error('Workspace limit of 32 documents reached');
+    if (typeof input.content !== 'string') throw new Error('Document content must be a string');
+    if (input.mode !== undefined && input.mode !== 'append' && input.mode !== 'overwrite') throw new Error('Invalid write mode');
+    const prefix = input.mode === 'append' ? old?.content ?? '' : '';
+    if (prefix.length + input.content.length > 200_000) throw new Error('Document exceeds 200000 characters');
+    const content = prefix + input.content;
+    const title = input.title?.trim() || old?.title || path.split('/').at(-1) || path;
+    if (title.length > 2048) throw new Error('Document title too long');
+    const doc = { path, title, content, chars: content.length, version: (old?.version ?? 0) + 1,
+      updatedAt: Date.now(), updatedBy: input.updatedBy };
+    this.docs.set(path, doc);
+    this.revision++;
+    return { ...doc };
+  }
+
+  clear(): void {
+    this.docs.clear();
+    this.revision++;
+  }
+}
+
+export interface LiveDemoToolsOptions {
+  workspace?: InMemoryWorkspace;
+  fetchImpl?: typeof fetch;
+  allowNetworkFetch?: boolean;
+  fetchTimeoutMs?: number;
+}
+
+const reserved = new BlockList();
+for (const [network, bits] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
+  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24],
+  ['192.88.99.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['198.51.100.0', 24],
+  ['203.0.113.0', 24], ['224.0.0.0', 3],
+] as const) reserved.addSubnet(network, bits);
+reserved.addSubnet('2001::', 23, 'ipv6');
+reserved.addSubnet('2001:db8::', 32, 'ipv6');
+reserved.addSubnet('2002::', 16, 'ipv6');
+
+function publicAddress(address: string): boolean {
+  if (isIP(address) === 4) return !reserved.check(address);
+  // Only global IPv6 unicast. Exclude mapped, local and transition addresses.
+  return isIP(address) === 6 && /^[23][0-9a-f]{3}:/i.test(address) && !reserved.check(address, 'ipv6');
+}
+
+function publicUrl(raw: unknown): URL {
+  if (typeof raw !== 'string') throw new Error('URL required');
+  const url = new URL(raw);
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || !host ||
+      /(^|\.)(localhost|local|internal)$/.test(host) || (isIP(host) && !publicAddress(host))) {
+    throw new Error('SSRF protection blocked URL');
+  }
+  return url;
+}
+
+// Validate the address used by the socket itself. No second DNS lookup or automatic redirects.
+function requestPublic(url: URL, signal: AbortSignal): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const get = url.protocol === 'https:' ? httpsGet : httpGet;
+    get(url, {
+      signal, agent: false,
+      lookup(host, options, done) {
+        lookup(host, { all: true }, (err, addresses) => {
+          if (err) return done(err, '', 0);
+          if (!addresses.length || addresses.some(item => !publicAddress(item.address))) {
+            return done(new Error('SSRF protection blocked DNS address'), '', 0);
+          }
+          const first = addresses[0]!;
+          if (options.all) done(null, addresses);
+          else done(null, first.address, first.family);
+        });
+      },
+    }, res => {
+      const status = res.statusCode ?? 0;
+      if (status < 200 || status >= 300) {
+        res.destroy();
+        reject(new Error('HTTP ' + status));
+        return;
+      }
+      resolve(new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>,
+        { headers: { 'content-type': res.headers['content-type'] ?? '' } }));
+    }).on('error', reject);
+  });
+}
+
+async function excerpt(response: Response, limit: number, signal: AbortSignal): Promise<string> {
+  if (!response.ok || response.redirected) {
+    await response.body?.cancel();
+    throw new Error('Unexpected HTTP response ' + response.status);
+  }
+  const reader = response.body?.getReader();
+  if (!reader) return '';
+  const decoder = new TextDecoder();
+  let remaining = 256 * 1024;
+  let text = '';
+  try {
+    while (remaining > 0) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value.subarray(0, remaining);
+      text += decoder.decode(chunk, { stream: true });
+      remaining -= chunk.length;
+    }
+    text += decoder.decode();
+  } finally {
+    await reader.cancel();
+  }
+  if (/html/i.test(response.headers.get('content-type') ?? '') || /<(?:html|body|script|style|p|div)\b/i.test(text)) {
+    const entities: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", nbsp: ' ' };
+    text = text.replace(/<(script|style)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, ' ')
+      .replace(/<[^<>]*>/g, ' ')
+      .replace(/&(amp|lt|gt|quot|#39|nbsp);/gi, (_, key: string) => entities[key.toLowerCase()]!);
+  }
+  return text.replace(/\s+/g, ' ').trim().slice(0, limit);
+}
+
+export function createLiveDemoTools(options: LiveDemoToolsOptions = {}): { tools: ToolRegistry; workspace: InMemoryWorkspace } {
+  const workspace = options.workspace ?? new InMemoryWorkspace();
+  const tools = new ToolRegistry();
+  const cacheVersion = () => workspace.version;
+  const path = { type: 'string' };
+  tools.register({
+    name: 'list_workspace_docs', effect: 'read', cacheVersion, description: '列出本会话内存画布文档的元数据。',
+    parametersSchema: { type: 'object', properties: {} },
+    async execute() {
+      return JSON.stringify(workspace.list().map(({ content, updatedBy, ...meta }) => meta));
+    },
+  });
+  tools.register({
+    name: 'read_workspace_doc', effect: 'read', cacheVersion, description: '读取内存画布中指定路径的文档全文。',
+    parametersSchema: { type: 'object', properties: { path }, required: ['path'] },
+    async execute(args) {
+      const doc = workspace.read(args.path as string);
+      if (!doc) throw new Error('Workspace document not found');
+      return doc.content;
+    },
+  });
+  tools.register({
+    name: 'write_workspace_doc', effect: 'write', description: '覆盖或追加 Markdown、代码或大纲。仅保留在本会话内存中。',
+    parametersSchema: { type: 'object', properties: { path, title: { type: 'string' }, content: { type: 'string' },
+      mode: { type: 'string', enum: ['overwrite', 'append'] } }, required: ['path', 'content'] },
+    async execute(args) {
+      const { content, ...meta } = workspace.write({ path: args.path as string, content: args.content as string,
+        title: args.title as string | undefined, mode: args.mode as 'overwrite' | 'append' | undefined });
+      return JSON.stringify(meta);
+    },
+  });
+  tools.register({
+    name: 'fetch_url_excerpt', effect: 'read', description: '提取公网 HTTP(S) 页面正文摘要，禁止内网地址和重定向。',
+    parametersSchema: { type: 'object', properties: { url: { type: 'string' },
+      maxChars: { type: 'integer', minimum: 1, maximum: 20000 } }, required: ['url'] },
+    async execute(args, parent) {
+      if (options.allowNetworkFetch === false) throw new Error('Network fetch disabled');
+      const url = publicUrl(args.url);
+      const limit = typeof args.maxChars === 'number' && Number.isFinite(args.maxChars)
+        ? Math.max(1, Math.min(20000, Math.floor(args.maxChars))) : 6000;
+      const timeout = AbortSignal.timeout(options.fetchTimeoutMs ?? 8000);
+      const signal = parent ? AbortSignal.any([parent, timeout]) : timeout;
+      signal.throwIfAborted();
+      const response = options.fetchImpl
+        ? await options.fetchImpl(url.href, { signal, redirect: 'error' })
+        : await requestPublic(url, signal);
+      return excerpt(response, limit, signal);
+    },
+  });
+  return { tools, workspace };
 }

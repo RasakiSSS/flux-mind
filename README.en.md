@@ -1,10 +1,10 @@
 # flux-mind
 
-[![Version](https://img.shields.io/badge/version-2.1.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-68%2F68_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
+[![Version](https://img.shields.io/badge/version-2.2.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-86%2F86_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
 
 [简体中文](./README.md) | **English**
 
-> An agent runtime microkernel for TypeScript and Node.js (v2.1.0). Fibers run for 1..N steps, execute concurrently with their children, and release their slots on completion. The engine can fork frozen snapshots on demand, stream reasoning over four native protocols, and accept input or stop a run while inference is in flight.
+> An agent runtime microkernel for TypeScript and Node.js (v2.2.0). Fibers run for 1..N steps, execute concurrently with their children, and release their slots on completion. The engine can fork frozen snapshots on demand, stream reasoning over four native protocols, and accept input or stop a run while inference is in flight.
 
 `flux-mind` is domain-agnostic. The host agent framework supplies all external tools, including filesystem access and application-specific operations. **Flux-Mind Studio DevTools** is a visual debugger that attaches to a running engine and requires no bundler.
 
@@ -14,13 +14,14 @@
 
 A long-lived agent loop can block input while the parent awaits a child. As logs accumulate, they crowd useful context out of the prompt. Discarding the entire history after each step breaks Prefix KV Cache reuse and loses the reasoning that connects a tool result to the next decision.
 
-`flux-mind v2.1` uses a single execution model for both one-shot probes and multi-step work. Each **elastic-lifespan Fiber** runs on the model's native `messages[]` and `tool_calls`.
+`flux-mind v2.2` uses a single execution model for both one-shot probes and multi-step work. Each **elastic-lifespan Fiber** runs on the model's native `messages[]` and `tool_calls`.
 
 1. **Elastic lifetimes (`1..N` steps) and local scratchpad GC**
    - **One step for probes, short answers, and routing.** A Fiber can reply directly or call `die` in its first turn. The scheduler releases it immediately, leaving no resident worker.
    - **Multiple steps for deeper reasoning.** A worker can issue successive `tool_calls` from a private `messages[]` scratchpad. The entire history prefix stays unchanged across steps so the provider can reuse the full cached prefix. When the worker finishes its subgoal and calls `die` or reaches `maxSteps`, the engine releases the live scratchpad for garbage collection. Only distilled findings go on the shared Blackboard.
 2. **Non-blocking `spawn` (0ms wait)**
    - `spawn` returns immediately. The parent keeps its slot and continues its own work while the child runs alongside it in the same concurrency pool. Neither branch has to finish before the other can make progress.
+   - **Speaker and control-plane isolation.** Only mainline coordinator Fibers (plus transient `steering` acknowledgments and single-step quiescence synthesis) hold `surface` speaking rights and `plan_anchor` ownership. Background worker Fibers focus on evidence gathering and write results to the Blackboard or virtual workspace, eliminating out-of-order multi-worker chat races and sub-plan overwrites. Single-step `final` replies release immediately while preserving the mainline snapshot.
 3. **Zero suspended state, a bounded LRU snapshot archive, and on-demand `fork`**
    - A Fiber is either running or released. Eliminating `sleep` and `wake` prevents parents from tying up every slot while waiting for children. Idle workers cannot keep the engine from reaching quiescence, and there are no wake-up timers or background supervisors to accumulate.
    - On release, the engine archives the frozen `messages[]` prefix in `releasedPool`. This bounded archive evicts the least recently used snapshots. Snapshots consume no execution slots and need no timers. One-shot probes can opt out with `die({ keepSnapshot: false })`.
@@ -84,7 +85,7 @@ npm run server
 Open [Flux-Mind Studio](http://localhost:3210/) and choose a mode.
 
 - **Mock mode (slow-motion walkthrough, no API key required).** Click Start to watch the coordinator spawn parallel probes, collect metrics, and immediately free its slot (`📦 快照可Fork`). The probes continue independently, using single-flight tool calls to verify findings over multiple steps. Click a prompt chip mid-run to increment the epoch and see the engine block stale writes between steps and redirect the probes. Once all probes finish, the engine clones the coordinator's frozen prefix (`🧬 汇聚 Fork`) to synthesize and deliver the results.
-- **Live mode (streaming chat).** Copy `.env.example` to `.env`. Set `LLM_PROTOCOL` to `openai-chat`, `openai-responses`, `anthropic`, or `gemini`. Configure `LLM_API_KEY` and `LLM_MODEL`, and optionally set `LLM_REASONING_EFFORT`. Run `npm run server` and select `Live`. The top bar lets you switch protocols, adjust reasoning effort, and toggle streaming. Studio renders GitHub Flavored Markdown as it streams, with no rendering dependencies, and lets you collapse reasoning output. Paste images with `Ctrl+V`, send follow-up instructions during a run, or click `⏹ 掐断` to stop. For full-duplex streaming in the terminal, run `npm run demo:live`.
+- **Live mode (streaming chat & zero-disk sandbox workspace).** Copy `.env.example` to `.env`. Set `LLM_PROTOCOL` to `openai-chat`, `openai-responses`, `anthropic`, or `gemini`. Configure `LLM_API_KEY` and `LLM_MODEL`, and optionally set `LLM_REASONING_EFFORT`. Run `npm run server` and select `Live`. The top bar lets you switch protocols, adjust reasoning effort, toggle streaming, and toggle the **Sandbox Tools** suite (`list/read/write_workspace_doc` in-memory virtual canvas + SSRF-hardened `fetch_url_excerpt`, rendered live in the right-hand **Virtual Canvas** GFM Markdown tab without touching your disk). Paste images with `Ctrl+V`, send mid-flight steering instructions to see `Epoch` stale-write guards block obsolete `write_workspace_doc` calls live, or click `⏹ 掐断` to stop. For full-duplex streaming in the terminal, run `npm run demo:live` (includes `/docs`).
 
 ### Build and run the deterministic suite offline
 
@@ -92,7 +93,7 @@ Open [Flux-Mind Studio](http://localhost:3210/) and choose a mode.
 npm test
 ```
 
-The command builds the ESM SDK in `dist/`, runs the TypeScript type checker, checks the syntax of `public/app.js`, then runs the `demo:mock` walkthrough (10/10) and the `test:v2` core suite (58/58) in sequence. Together the two suites cover **68/68 checks** without external network calls.
+The command builds the ESM SDK in `dist/`, runs the TypeScript type checker, checks the syntax of `public/app.js`, then runs the `demo:mock` walkthrough (10/10) and the `test:v2` core suite (76/76) in sequence. Together the two suites cover **86/86 checks** without external network calls.
 
 ---
 
@@ -157,11 +158,11 @@ await devtools.close(); // Closing DevTools leaves the host engine intact.
 - `src/types.ts` defines the contracts for elastic Fibers, native `ChatMessage` and `LLMToolCall` objects, Blackboard snapshots, trace events, and the WebSocket protocol.
 - `src/engine.ts` implements the `FluxEngine` scheduler and its five system calls. It handles non-blocking `spawn`, the bounded snapshot archive, all four `fork` triggers, tail deltas, single-flight execution in `ToolRunner`, and the between-step `Epoch` write guard.
 - `src/blackboard.ts` implements the metabolic Blackboard, including the `writeSeq` cursor, half-life decay, persistent `plan_anchor` entries, and snapshot import and export.
-- `src/gate.ts`, `src/resonance.ts`, and `src/tools.ts` implement the `SurfaceGate` output filter, the `ResonanceEngine` for triggering related work, and the `ToolRegistry` abstraction.
+- `src/gate.ts`, `src/resonance.ts`, and `src/tools.ts` implement the `SurfaceGate` output filter, the `ResonanceEngine` for triggering related work, the `ToolRegistry` abstraction, and the standalone Live in-memory sandbox tools (`InMemoryWorkspace` and `createLiveDemoTools`).
 - `src/llm.ts` contains the four dependency-free wire adapters (`OpenAICompatProvider`, `OpenAIResponsesProvider`, `AnthropicMessagesProvider`, and `GeminiProvider`), the `createLLMProvider` factory, the SSE parser, and the streaming mock simulator.
 - `src/server.ts` provides the real-time WebSocket telemetry server. It can run standalone or attach to a host engine through `flux-mind/devtools`.
 - `src/demo-mock.ts`, `src/demo-live.ts`, and `src/test-v2.ts` provide the slow-motion walkthrough, the full-duplex terminal client, and the offline automated test suite, respectively.
-- `public/` contains the three-pane Flux-Mind Studio console, which requires no bundler. It combines full-duplex chat and a stop control, an SVG graph of multi-step execution and snapshot forks, and a Blackboard editor with a trace panel.
+- `public/` contains the three-pane Flux-Mind Studio console, which requires no bundler. It combines full-duplex chat and a stop control, an SVG graph of multi-step execution and snapshot forks, and a right-hand Blackboard editor, Virtual Canvas viewer, and live trace panel.
 
 ---
 

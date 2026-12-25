@@ -1,7 +1,7 @@
-﻿import { setTimeout as delay } from 'node:timers/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { clampTimeScale } from './tools.js';
 import type { FluxEngine } from './engine.js';
-import type { AssetRef, ContentPart, LLMInferInput, LLMInferOutput, LLMProvider, LLMToolCall, ToolDescriptor, LLMProtocol, ReasoningEffort } from './types.js';
+import type { ThoughtPacket, AssetRef, ContentPart, LLMInferInput, LLMInferOutput, LLMProvider, LLMToolCall, ToolDescriptor, LLMProtocol, ReasoningEffort } from './types.js';
 
 export type { LLMProvider };
 
@@ -248,17 +248,29 @@ abstract class HttpProvider implements LLMProvider {
     return this.timeoutRetries;
   }
 
-  previewSystemPrompt(tools: ToolDescriptor[] = [], unlimitedEnergy = false): string {
-    return this.buildSystemPrompt(tools, unlimitedEnergy);
+  previewSystemPrompt(tools: ToolDescriptor[] = [], unlimitedEnergy = false, packet?: ThoughtPacket): string {
+    return this.buildSystemPrompt(tools, unlimitedEnergy, packet);
   }
 
-  protected buildSystemPrompt(_tools: ToolDescriptor[], unlimitedEnergy: boolean): string {
+  protected buildSystemPrompt(_tools: ToolDescriptor[], unlimitedEnergy: boolean, packet?: ThoughtPacket): string {
+    let role: string;
+    if (packet && packet.parentId !== null && packet.parentId !== 'resonance:quiescence_synthesis') {
+      role = '你是后台并行工作纤程，无 surface 权限，禁止覆盖全局 plan_anchor。用外部工具取证，通过 write_board 写入真实完整的 fact、conclusion 或 decision，严禁省略占位符。完成时在同一步调用 die，一次性探针可用 die({ keepSnapshot: false })。若 boardDelta 中新 Epoch 的 user_impulse 否定当前方向，立即停止并 die。';
+    } else if (packet?.role === 'steering') {
+      role = "你是 1 步瞬时转向纤程。同一步用 surface({ urgency: 'milestone' }) 简短确认新指令，按需用 write_board 记录 steering_summary 或 decision，随即 die({ keepSnapshot: false })。禁止派生分支或长篇总结。";
+    } else if (packet?.parentId === 'resonance:quiescence_synthesis') {
+      role = "你负责静默兜底汇聚。仅有一步，基于最新证据直接 surface({ urgency: 'final', supersedesPrevious: true }) 并 die()。禁止调用外部工具或派生分支。";
+    } else {
+      role = [
+        "你是主干协调纤程。简单问答或单步指令直接在同一步 surface({ urgency: 'final' }) + die()。主干严禁传 keepSnapshot: false，须保留多轮 Prefix KV Cache 快照。",
+        '长期计划用 plan_anchor 维护。需用户补充时用 surface 提问并 die()，待 user_continuation 续接。',
+        '仅对真正互不依赖的多路调查、多源检索、分模块取证或沙箱工作区草稿使用 spawn 并行分工，再 die({ joinFibers })。子纤程无权 surface，由你在 join_completed 后统一汇总交付。fork 可从已释放快照派生分支。',
+        "多章小说或连贯长文须保持单一声线，严禁并行拆写章节。沿主线按序逐章交付，中间章节用 urgency: 'milestone'，终章用 urgency: 'final'。",
+      ].join('\n');
+    }
     return [
-      'Use write_board, surface, spawn, fork, and die. Batch independent tool calls in one step, such as write_board + surface + die.',
-      'Never wait for human input. Write a plan_anchor, surface the request, then die. The kernel forks your frozen context when the user replies.',
-      'For parallel work, spawn children, then die with joinFibers to release your slot. The kernel forks a continuation after every listed child completes.',
-      'Use fork({ fromFiberId, focusPrompt }) to branch from a released snapshot. Disposable probes should call die({ keepSnapshot: false }). A steering fiber acknowledges the impulse and dies immediately without a final summary.',
-      'Keep a long-horizon blueprint in plan_anchor. Read surface_log for continuity and avoid repeating prior answers. Treat tool outputs as evidence. Newer Epoch user_impulse instructions override stale plans. Reassess before any write.',
+      role,
+      '以最新 Epoch 的 user_impulse 为准，写入前核对新指令。工具输出仅作证据。surface_log 中的 [KERNEL_LOG_EXCERPT_OMITTED_*] 表示内核仅截短存储索引，用户已收到全文，切勿重复补发。',
       unlimitedEnergy ? 'Energy is unlimited. Respect maxSteps.' : 'Budget each inference and child allocation using energy, cThink and eMin. Respect maxSteps.',
       this.instructions,
     ].filter(Boolean).join('\n\n');
@@ -355,7 +367,7 @@ export class OpenAICompatProvider extends HttpProvider {
   async inferStep(input: LLMInferInput, signal?: AbortSignal) {
     const messages: Wire[] = [];
     if (input.messages[0]?.role !== 'system') {
-      messages.push({ role: 'system', content: this.buildSystemPrompt(input.tools, !!input.packet.unlimitedEnergy) });
+      messages.push({ role: 'system', content: this.buildSystemPrompt(input.tools, !!input.packet.unlimitedEnergy, input.packet) });
     }
     for (const m of input.messages) {
       if (m.role === 'tool') messages.push({ role: 'tool', tool_call_id: m.toolCallId, content: m.content });
@@ -434,7 +446,7 @@ export class OpenAIResponsesProvider extends HttpProvider {
     }
     const endpoint = this.baseUrl.endsWith('/responses') ? this.baseUrl : this.baseUrl + '/responses';
     return this.request(input, signal, endpoint, {
-      model: this.model, instructions: this.buildSystemPrompt(input.tools, !!input.packet.unlimitedEnergy),
+      model: this.model, instructions: this.buildSystemPrompt(input.tools, !!input.packet.unlimitedEnergy, input.packet),
       stream: this.stream, input: items, ...this.sampling,
       tools: input.tools.map(t => ({ type: 'function', name: t.name, description: t.description, parameters: t.parametersSchema })),
       reasoning: this.reasoningEffort ? { effort: this.reasoningEffort, summary: 'auto' } : undefined,
@@ -540,7 +552,7 @@ export class AnthropicMessagesProvider extends HttpProvider {
     const endpoint = this.baseUrl.endsWith('/messages') ? this.baseUrl :
       this.baseUrl + (this.baseUrl.endsWith('/v1') ? '/messages' : '/v1/messages');
     return this.request(input, signal, endpoint, {
-      model: this.model, system: this.buildSystemPrompt(input.tools, !!input.packet.unlimitedEnergy),
+      model: this.model, system: this.buildSystemPrompt(input.tools, !!input.packet.unlimitedEnergy, input.packet),
       messages, stream: this.stream,
       tools: input.tools.map(t => ({ name: t.name, description: t.description, input_schema: t.parametersSchema })),
       max_tokens: budget ? Math.max(this.maxTokens, budget + 4096) : this.maxTokens,
@@ -640,7 +652,7 @@ export class GeminiProvider extends HttpProvider {
       : this.baseUrl + '/models/' + encodeURIComponent(this.model);
     const endpoint = base + (this.stream ? ':streamGenerateContent?alt=sse' : ':generateContent');
     return this.request(input, signal, endpoint, {
-      systemInstruction: { parts: [{ text: this.buildSystemPrompt(input.tools, !!input.packet.unlimitedEnergy) }] },
+      systemInstruction: { parts: [{ text: this.buildSystemPrompt(input.tools, !!input.packet.unlimitedEnergy, input.packet) }] },
       contents, generationConfig: { ...this.sampling, thinkingConfig },
       tools: input.tools.length ? [{ functionDeclarations: input.tools.map(t => ({
         name: t.name, description: t.description, parameters: sanitizeGeminiSchema(t.parametersSchema),

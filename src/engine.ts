@@ -527,6 +527,9 @@ export class FluxEngine {
     Array<{ thoughtId: string; normalized: string; raw: string }>
   >();
   private readonly entryWriteSeq = new Map<string, number>();
+  private readonly dieSummaryEntryIds = new Set<string>();
+  private readonly surfacedThoughtsByEpoch = new Map<number, Set<string>>();
+  private readonly lastFinalSurfaceThoughtByEpoch = new Map<number, string>();
   private readonly lastSurfacePassSeqByEpoch = new Map<number, number>();
   private readonly lastSurfaceUrgencyByEpoch = new Map<number, SurfaceUrgency>();
   private readonly lastEnergyDropSeqByEpoch = new Map<number, number>();
@@ -1408,7 +1411,7 @@ export class FluxEngine {
     const state: FiberRuntimeState = {
       packet, messages: [], lastSeenBoardSeq: 0, childrenIds: [],
       stepsExecuted: 0, remainingEnergy: packet.energy, startedAt: 0,
-      isMainline: packet.role === 'coordinator', keepSnapshot: true,
+      isMainline: packet.parentId === null && packet.role === 'coordinator', keepSnapshot: true,
       ...(initialMediaParts?.length ? { initialMediaParts: structuredClone(initialMediaParts) } : {}),
     };
     this.queue.push(state);
@@ -1541,6 +1544,10 @@ export class FluxEngine {
     return entries.length;
   }
 
+  private canFiberSurface(f: FiberRuntimeState): boolean {
+    return f.isMainline === true || f.packet.parentId === null || f.packet.parentId === 'resonance:quiescence_synthesis';
+  }
+
   private async runStep(f: FiberRuntimeState, generation: number): Promise<void> {
     const p = f.packet;
     const current = () => generation === this.runGeneration && !this.disposed;
@@ -1564,10 +1571,13 @@ export class FluxEngine {
         this.emitStream({ ...meta, kind: 'done', delta: '' });
       };
       f.finishStream = finishStream;
+      const speaker = this.canFiberSurface(f);
+      const available = speaker ? syscalls : syscalls.filter(t => t.name !== 'surface');
       const { content, toolCalls, reasoning, providerState } = await this.provider.inferStep({
         packet: structuredClone(p), step: p.step, maxSteps: p.maxSteps, messages: structuredClone(f.messages),
-        tools: structuredClone([...syscalls, ...this.tools.listDescriptors().filter(t => !syscalls.some(s => s.name === t.name))]),
+        tools: structuredClone([...available, ...this.tools.listDescriptors().filter(t => !syscalls.some(s => s.name === t.name))]),
         onDelta: (delta: LLMStreamDelta) => {
+          if (!speaker && delta.kind !== 'reasoning') return;
           if (!current() || f.finishStream !== finishStream) return;
           if (delta.kind !== 'tool_args') {
             this.emitStream({ ...meta, kind: delta.kind, delta: delta.delta });
@@ -1590,8 +1600,12 @@ export class FluxEngine {
       let die = !toolCalls.length;
       let wrote = false;
       let blocked = false;
+      let surfacedAnyPass = false;
+      let surfacedFinalPass = false;
+      let spawnedOrForkedThisStep = false;
+      const synthesis = p.parentId === 'resonance:quiescence_synthesis';
       if (die && content.trim()) {
-        if (p.parentId === null) this.surface(p, { message: content.trim(), urgency: 'final', reasoning });
+        if (speaker) this.surface(p, { message: content.trim(), urgency: 'final', reasoning });
         else this.writeBoard(p, { entryType: 'fact', content, tags: p.contextTags });
       }
 
@@ -1600,13 +1614,32 @@ export class FluxEngine {
         if (!current()) return '';
         switch (name) {
           case 'write_board': {
-            const result = this.writeBoard(p, args);
+            const result = this.writeBoard(p, args, f.isMainline);
             wrote ||= result.startsWith('Wrote ');
             return result;
           }
-          case 'surface': return this.surface(p, { ...args, reasoning });
-          case 'spawn': return this.spawn(f, args);
-          case 'fork': return this.fork(f, args);
+          case 'surface': {
+            if (!speaker) {
+              const message = str(args.message);
+              if (message) {
+                const tags = strings(args.tags);
+                this.writeBoard(p, { entryType: 'fact', content: message, tags: tags.length ? tags : p.contextTags,
+                  assets: Array.isArray(args.assets) ? args.assets as AssetRef[] : undefined });
+                wrote = true;
+              }
+              return '[WORKER_SURFACE_REDIRECTED] Child worker fibers cannot message the user directly; content was saved to Blackboard as a fact for the mainline coordinator to synthesize.';
+            }
+            const result = this.surface(p, { ...args, reasoning });
+            if (result.startsWith('Surfaced ')) {
+              surfacedAnyPass = true;
+              surfacedFinalPass ||= result.endsWith('(final)');
+            }
+            return result;
+          }
+          case 'spawn':
+          case 'fork':
+            spawnedOrForkedThisStep = true;
+            return name === 'spawn' ? this.spawn(f, args) : this.fork(f, args);
           case 'die':
             die = true;
             f.keepSnapshot = args.keepSnapshot !== false;
@@ -1614,7 +1647,7 @@ export class FluxEngine {
             f.forkPrompt = str(args.forkPrompt);
             if (f.joinFibers.length) f.keepSnapshot = true;
             if (!wrote && str(args.summary)) {
-              this.writeBoard(p, { entryType: 'conclusion', content: args.summary, tags: p.contextTags });
+              this.writeBoard(p, { entryType: 'conclusion', content: args.summary, tags: p.contextTags }, f.isMainline, true);
               wrote = true;
             }
             return 'Finish requested';
@@ -1678,6 +1711,18 @@ export class FluxEngine {
           this.spawn(f, { role: 'review', focusPrompt: guardNotice + ' Review ' + p.id + ' ' + p.focusPrompt,
             energy: f.remainingEnergy, contextTags: ['user_impulse'] });
         }
+      }
+      if (synthesis) {
+        die = true;
+        f.keepSnapshot = false;
+        f.joinFibers = [];
+      } else if (surfacedAnyPass && !blocked && !external.length && !spawnedOrForkedThisStep) {
+        const hasAliveChildren = f.childrenIds.some(id =>
+          this.active.has(id) || this.queue.some(q => q.packet.id === id) || this.pendingJoins.has(id));
+        if (p.role === 'steering') {
+          die = true;
+          f.keepSnapshot = false;
+        } else if (surfacedFinalPass && !hasAliveChildren) die = true;
       }
       if (!die && p.step < p.maxSteps && !this.unlimitedEnergy && f.remainingEnergy < this.cThink) {
         this.lastEnergyDropSeqByEpoch.set(this.blackboard.getEpoch(), ++this.monotonicSeq);
@@ -1903,8 +1948,11 @@ export class FluxEngine {
     return notice;
   }
 
-  private writeBoard(p: ThoughtPacket, args: Args): string {
-    const type = str(args.entryType) as BlackboardEntryType;
+  private writeBoard(p: ThoughtPacket, args: Args, isMainline = false, dieSummary = false): string {
+    const canControlPlan = isMainline || p.parentId === null;
+    const requested = str(args.entryType) as BlackboardEntryType;
+    const downgraded = !canControlPlan && requested === 'plan_anchor';
+    const type = downgraded ? 'decision' : requested;
     const content = str(args.content);
     if (!writable.includes(type) || !content) return 'Invalid entryType or empty content';
     const stale = p.observedEpoch < this.blackboard.getEpoch();
@@ -1914,6 +1962,7 @@ export class FluxEngine {
     }
     const supersedes = strings(args.supersedes).filter(id => {
       const target = this.blackboard.getEntry(id);
+      if (!canControlPlan && target?.type === 'plan_anchor') return false;
       return target && (!stale || (target.epoch === p.observedEpoch && !CONTROL_PLANE_ENTRY_TYPES.has(target.type)));
     });
     const entry = this.blackboard.write({
@@ -1926,6 +1975,8 @@ export class FluxEngine {
     for (const entryId of entry.supersedes ?? []) {
       this.trace(p, 'BOARD_SUPERSEDE', entryId, { entryId, supersededBy: entry.id });
     }
+    if (dieSummary) this.dieSummaryEntryIds.add(entry.id);
+    if (downgraded) return 'Wrote ' + entry.id + ' [decision] (worker sub-plan; global plan_anchor preserved)';
     return 'Wrote ' + entry.id + ' [' + type + ']';
   }
 
@@ -1948,6 +1999,10 @@ export class FluxEngine {
     if (assets) out.assets = assets;
     this.lastSurfacePassSeqByEpoch.set(currentEpoch, ++this.monotonicSeq);
     this.lastSurfaceUrgencyByEpoch.set(currentEpoch, out.urgency);
+    const speakers = this.surfacedThoughtsByEpoch.get(currentEpoch) ?? new Set<string>();
+    speakers.add(p.id);
+    this.surfacedThoughtsByEpoch.set(currentEpoch, speakers);
+    if (out.urgency === 'final') this.lastFinalSurfaceThoughtByEpoch.set(currentEpoch, p.id);
     this.trace(p, 'SURFACE_PASS', truncate(out.message, 80), { ...out, surfaceId: out.id });
     this.echoSurfaceOutputToBoard(out);
     return 'Surfaced ' + out.id + ' (' + out.urgency + ')';
@@ -1955,12 +2010,14 @@ export class FluxEngine {
 
   private submitTool(p: ThoughtPacket, call: LLMToolCall): Promise<{ output: string; parts?: ContentPart[]; assets?: AssetRef[] }> {
     const { name: toolName, args } = call;
-    const effect = this.tools.get(toolName)?.effect ?? 'read';
+    const tool = this.tools.get(toolName);
+    const effect = tool?.effect ?? 'read';
+    const version = tool?.cacheVersion?.();
     const dispatchId = 'D' + ++this.dispatchSeq;
     const canonicalArgs = canonicalizeArgs(args);
     const job: ToolDispatchJob = {
       dispatchId, toolName, args, effect, canonicalArgs, signal: this.runAbortController.signal,
-      cacheKey: effect === 'read' ? toolName + ':' + canonicalArgs : dispatchId,
+      cacheKey: effect === 'read' ? toolName + ':' + canonicalArgs + (version === undefined ? '' : ':' + version) : dispatchId,
       originThoughtId: p.id, dispatchedEpoch: p.observedEpoch, rootIntentId: p.rootIntentId,
       allocatedEnergy: 0, relayFocusPrompt: p.focusPrompt, relayContextTags: p.contextTags,
     };
@@ -1998,8 +2055,7 @@ export class FluxEngine {
 
   private echoSurfaceOutputToBoard(output: SurfaceOutput): void {
     if (!this.echoSurfaceToBoard || this.disposed) return;
-    const excerpt = excerptText(output.message, 1200);
-    const content = `[已向用户输出 ${output.id} | ${output.urgency}] ${excerpt}`;
+    const content = excerptText(output, 1200);
     try {
       this.blackboard.write(
         {
@@ -2228,6 +2284,9 @@ export class FluxEngine {
       if (entry.type !== 'fact' && entry.type !== 'conclusion' && entry.type !== 'tool_result') {
         return false;
       }
+      if (this.dieSummaryEntryIds.has(entry.id) && this.surfacedThoughtsByEpoch.get(epoch)?.has(entry.createdBy)) return false;
+      if (entry.type === 'conclusion' && this.lastSurfaceUrgencyByEpoch.get(epoch) === 'final' &&
+          entry.createdBy === this.lastFinalSurfaceThoughtByEpoch.get(epoch)) return false;
       if (lastSurfaceSeq === undefined) return true;
       const writeSeq = this.entryWriteSeq.get(entry.id) ?? 0;
       return writeSeq > lastSurfaceSeq;
@@ -2263,7 +2322,8 @@ export class FluxEngine {
       contextTags: ['resonance', 'quiescence_synthesis', 'conclusion', 'fact', 'tool_result'],
     });
 
-    this.enqueue(synthesisPacket);
+    synthesisPacket.maxSteps = 1;
+    this.enqueue(synthesisPacket).keepSnapshot = false;
 
     this.recordTrace({
       type: 'RESONANCE_FIRE',
@@ -2392,10 +2452,13 @@ function truncate(text: string, maxLen: number): string {
   return `${oneLine.slice(0, maxLen - 1)}…`;
 }
 
-function excerptText(text: string, maxLen: number): string {
-  const clean = text.trim();
-  if (clean.length <= maxLen) return clean;
+function excerptText(output: SurfaceOutput, maxLen: number): string {
+  const clean = output.message.trim();
+  const prefix = `[已向用户完整交付 ${output.id} | ${output.urgency} | 全文共 ${clean.length} 字符`;
+  if (clean.length <= maxLen) return prefix + '] ' + clean;
   const headLen = Math.floor(maxLen * 0.68);
-  const tailLen = Math.max(80, maxLen - headLen - 24);
-  return `${clean.slice(0, headLen)}\n... (中间略 ${clean.length - headLen - tailLen} 字) ...\n${clean.slice(-tailLen)}`;
+  const tailLen = Math.max(80, maxLen - headLen - 40);
+  const omitted = Math.max(1, clean.length - headLen - tailLen);
+  return prefix + '（用户端已收到完整无删减全文，黑板索引仅保留首尾摘要）]\n' +
+    clean.slice(0, headLen) + `\n...[KERNEL_LOG_EXCERPT_OMITTED_${omitted}_CHARS]...\n` + clean.slice(-tailLen);
 }

@@ -175,6 +175,7 @@ export interface ToolDescriptor {
 }
 
 export interface ToolDefinition extends ToolDescriptor {
+  cacheVersion?: () => number;
   execute: (args: Record<string, unknown>, signal?: AbortSignal) => Promise<string | ToolExecutionResult>;
 }
 
@@ -291,7 +292,18 @@ export interface InFlightToolInfo {
   waiterCount: number;
 }
 
+export interface WorkspaceDocInfo {
+  path: string;
+  title: string;
+  content: string;
+  chars: number;
+  version: number;
+  updatedAt: number;
+  updatedBy?: string;
+}
+
 export interface EngineSnapshot {
+  workspaceDocs?: WorkspaceDocInfo[];
   timestamp: number;
   mode: 'mock' | 'live' | 'idle';
   scenario?: 's1' | 's2';
@@ -346,6 +358,7 @@ export interface PendingJoinInfo {
 export type WsClientMessage =
   | {
       type: 'start';
+      sandboxTools?: boolean;
       prompt: string;
       mode?: 'mock' | 'live';
       scenario?: 's1' | 's2';

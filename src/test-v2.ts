@@ -7,10 +7,10 @@ import { once } from 'node:events';
 import { WebSocket } from 'ws';
 import { FluxEngine } from './engine.js';
 import { Blackboard } from './blackboard.js';
-import { ToolRegistry } from './tools.js';
+import { ToolRegistry, createLiveDemoTools } from './tools.js';
 import { OpenAICompatProvider, OpenAIResponsesProvider, AnthropicMessagesProvider, GeminiProvider, createLLMProvider } from './llm.js';
 import { createFluxServer, loadDotEnv } from './server.js';
-import type { FiberStreamEvent, LLMStreamDelta, ContentPart, LLMInferInput, LLMInferOutput, LLMProvider } from './types.js';
+import type { EngineSnapshot, WsServerMessage, FiberStreamEvent, LLMStreamDelta, ContentPart, LLMInferInput, LLMInferOutput, LLMProvider } from './types.js';
 
 class ScriptedProvider implements LLMProvider {
   readonly name = 'ScriptedProvider';
@@ -632,6 +632,188 @@ try {
   fixture.close();
 }
 
-check('all verification checks completed', checks === 57);
+// v2.2.0 — deterministic fiber scheduling and Live sandbox coverage.
+function action(name: string, args: Record<string, unknown> = {}) {
+  return { id: 'call-' + name, name, args };
+}
+const offline = { unlimitedEnergy: true, quiet: true, traceFilePath: null, enableQuiescenceGuard: true };
+async function runScenario(script: (input: LLMInferInput) => LLMInferOutput['toolCalls']) {
+  const streams: FiberStreamEvent[] = [];
+  const inputs: LLMInferInput[] = [];
+  const subject = new FluxEngine({ ...offline, onStream: event => streams.push(event),
+    provider: { name: 'regression', async inferStep(input) {
+      inputs.push(input);
+      return { content: '', toolCalls: script(input) };
+    } } });
+  try {
+    subject.startIntent('这是一条测试');
+    await subject.waitForQuiescence(2000);
+    const trace = subject.getTraceEvents();
+    assert(!trace.some(e => e.type === 'THOUGHT_ERROR'));
+    assert(subject.isQuiescent());
+    return { inputs, streams, trace, snapshot: subject.getSnapshot(), board: subject.blackboard.getActiveEntries(),
+      passes: trace.filter(e => e.type === 'SURFACE_PASS'),
+      guards: trace.filter(e => e.type === 'RESONANCE_FIRE' && e.data?.ruleId === 'quiescence_synthesis') };
+  } finally { subject.dispose(); }
+}
+
+const anchor = action('write_board', { entryType: 'plan_anchor', content: '确认测试' });
+const finalReply = action('surface', { message: '收到测试消息', urgency: 'final' });
+const summary = action('die', { summary: '测试完成' });
+for (const calls of [[anchor, finalReply], [anchor, finalReply, summary], [finalReply, summary],
+  [finalReply, action('write_board', { entryType: 'conclusion', content: '已确认' })]]) {
+  const run = await runScenario(() => calls);
+  check('one archived final, no synthesis: ' + calls.map(c => c.name).join('+'),
+    run.inputs.length === 1 && run.snapshot.archivedFibers.some(f => f.id === 'T1' && f.stepsExecuted === 1) &&
+    run.guards.length === 0 && run.passes.length === 1);
+}
+
+const fact = action('write_board', { entryType: 'fact', content: '后台发现关键线索' });
+for (const reported of [false, true]) {
+  const run = await runScenario(({ packet }) => packet.id === 'T1'
+    ? [...(reported ? [finalReply] : []), fact, action('die')]
+    : [action('surface', { message: '新线索已汇总', supersedesPrevious: true }), action('die')]);
+  check('one-step synthesis for ' + (reported ? 'late' : 'unreported') + ' evidence',
+    run.guards.length === 1 && run.inputs.length === 2 && run.inputs[1]?.maxSteps === 1 &&
+    run.passes.length === (reported ? 2 : 1) && run.passes.at(-1)?.thoughtId === 'T2' &&
+    !run.snapshot.archivedFibers.some(f => f.id === 'T2'));
+}
+
+const draft = '子纤程长文草稿 4000 字';
+const joined = await runScenario(({ packet, onDelta }) => {
+  if (packet.id === 'T1') return [anchor, action('spawn', { focusPrompt: '编写局部草稿', role: 'coordinator' }),
+    action('die', { joinFibers: ['T2'] })];
+  if (packet.id === 'T2') {
+    onDelta?.({ kind: 'reasoning', delta: '分析' });
+    onDelta?.({ kind: 'text', delta: draft });
+    onDelta?.({ kind: 'tool_args', toolName: 'surface', delta: JSON.stringify({ message: draft }) });
+    return [action('write_board', { entryType: 'plan_anchor', supersedes: ['bb_1'], content: '局部子计划' }),
+      action('surface', { message: draft }), action('die')];
+  }
+  return [action('surface', { message: '主干交付' })];
+});
+const worker = joined.inputs.find(i => i.packet.id === 'T2');
+check('worker cannot claim coordinator tools or leak text and previews', worker && !worker.tools.some(t => t.name === 'surface') &&
+  joined.streams.filter(e => e.thoughtId === 'T2' && e.kind !== 'done').map(e => e.kind).join() === 'reasoning');
+check('global plan survives worker sub-plan', joined.board.some(e => e.id === 'bb_1' && e.type === 'plan_anchor') &&
+  joined.board.some(e => e.type === 'decision' && e.content === '局部子计划'));
+check('worker draft saved, only join continuation speaks', joined.board.some(e => e.type === 'fact' && e.content === draft && e.createdBy === 'T2') &&
+  !joined.trace.some(e => e.type === 'SURFACE_BLOCKED') && joined.inputs.at(-1)?.packet.forkReason === 'join_completed' &&
+  joined.passes.length === 1 && joined.passes[0]?.thoughtId === 'T3' && joined.inputs.length === 3);
+
+const longReply = await runScenario(() => [action('surface', { message: '字'.repeat(1500) })]);
+const log = longReply.board.find(e => e.type === 'surface_log')?.content;
+check('surface log marks storage-only omission', log?.includes('KERNEL_LOG_EXCERPT_OMITTED_340_CHARS') &&
+  log.includes('用户端已收到完整无删减全文') && !log.includes('中间略') && longReply.inputs.length === 1);
+
+let networkCalls = 0;
+const demo = createLiveDemoTools({ async fetchImpl(_url, init) {
+  networkCalls++;
+  assert.equal(init?.redirect, 'error');
+  assert(init.signal);
+  return new Response('<style>hide</style><p>A &amp; B</p><script>bad()</script>&nbsp;ok',
+    { headers: { 'Content-Type': 'text/html' } });
+} });
+const invoke = (name: string, args: Record<string, unknown> = {}) => demo.tools.get(name)!.execute(args);
+const doc = { path: 'draft/one.md' };
+await invoke('write_workspace_doc', { path: ' /draft\\one.md ', title: '草稿', content: '正文' });
+await invoke('write_workspace_doc', { ...doc, mode: 'append', content: '续写' });
+const listed = JSON.parse(String(await invoke('list_workspace_docs')));
+check('virtual workspace append, metadata and full read', listed.length === 1 && listed[0].version === 2 &&
+  listed[0].chars === 4 && !('content' in listed[0]) && await invoke('read_workspace_doc', doc) === '正文续写');
+demo.workspace.list()[0]!.content = 'tampered';
+assert.throws(() => demo.workspace.read('draft/../other'));
+assert.throws(() => demo.workspace.write({ ...doc, mode: 'append', content: 'x'.repeat(200000) }));
+check('workspace snapshots and failed writes are isolated', demo.workspace.read(doc.path)?.content === '正文续写');
+
+const guarded = new FluxEngine({ ...offline, tools: demo.tools, provider: { name: 'pivot', async inferStep(input) {
+  if (input.packet.role === 'steering') return { content: '', toolCalls: [action('surface', { message: '收到转向', urgency: 'milestone' })] };
+  if (input.step === 1) {
+    guarded.injectUserInput('停止编辑');
+    return { content: '', toolCalls: [action('write_workspace_doc', { ...doc, content: '过时' })] };
+  }
+  return { content: '', toolCalls: [action('die')] };
+} } });
+guarded.startIntent('编辑草稿');
+await guarded.waitForQuiescence(2000);
+check('Epoch guard blocks obsolete workspace write', guarded.getTraceEvents().some(e => e.type === 'TOOL_BLOCKED_STALE_WRITE') &&
+  demo.workspace.read(doc.path)?.version === 2);
+check('steering milestone releases immediately', guarded.getTraceEvents().some(e => e.type === 'THOUGHT_DIE' &&
+  e.thoughtId === 'T2' && e.data?.stepsExecuted === 1 && e.data.archived === false));
+guarded.dispose();
+
+for (const host of ['127.0.0.1', 'localhost', '192.168.1.1', '[::1]', '[::ffff:127.0.0.1]', '127.1', 'internal.local',
+  'test.internal.', '100.64.0.1', '169.254.0.1', '172.31.1.1', '10.0.0.1', '[fe80::1]', '[fd12::1]']) {
+  await assert.rejects(invoke('fetch_url_excerpt', { url: 'http://' + host + '/' }), /SSRF/);
+}
+check('private addresses blocked before transport', networkCalls === 0);
+check('public HTML excerpt strips executable content and decodes entities',
+  await invoke('fetch_url_excerpt', { url: 'https://example.org/' }) === 'A & B ok' && networkCalls === 1);
+
+const seenTools: string[][] = [];
+const mockLive = http.createServer(async (req, res) => {
+  let raw = '';
+  for await (const chunk of req) raw += chunk;
+  const body = JSON.parse(raw);
+  const names = body.tools.map((tool: { function: { name: string } }) => tool.function.name);
+  seenTools.push(names);
+  const write = names.includes('write_workspace_doc') && seenTools.length === 1;
+  const message = write ? { content: '', tool_calls: [{ id: 'doc', type: 'function', function: {
+    name: 'write_workspace_doc', arguments: JSON.stringify({ ...doc, content: 'Live document' }) } }] } : { content: 'OK' };
+  jsonReply({ choices: [{ message }] })(res);
+});
+mockLive.listen(0, '127.0.0.1');
+await once(mockLive, 'listening');
+const localAddress = mockLive.address();
+assert(localAddress && typeof localAddress !== 'string');
+const liveStudio = createFluxServer({ port: 0, host: '127.0.0.1', quiet: true, traceFilePath: null });
+const localPort = await liveStudio.start();
+const socket = new WebSocket('ws://127.0.0.1:' + localPort + '/ws');
+const previousEnv = { LLM_BASE_URL: process.env.LLM_BASE_URL, LLM_API_KEY: process.env.LLM_API_KEY };
+try {
+  process.env.LLM_BASE_URL = 'http://127.0.0.1:' + localAddress.port;
+  process.env.LLM_API_KEY = 'offline';
+  await once(socket, 'open');
+  const config = await (await fetch('http://127.0.0.1:' + localPort + '/api/config')).json() as {
+    defaultSandboxTools: boolean; liveTools: string[];
+  };
+  const defaults = demo.tools.listDescriptors().map(t => t.name);
+  check('Studio advertises sandbox defaults', config.defaultSandboxTools && config.liveTools.join() === defaults.join());
+  function liveSession(prompt: string, sandboxTools?: boolean) {
+    return new Promise<EngineSnapshot>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Missing snapshot: ' + prompt)), 4000);
+      function receive(raw: WebSocket.RawData) {
+        const msg: WsServerMessage = JSON.parse(raw.toString());
+        if (msg.type === 'error') reject(new Error(msg.message));
+        else if (msg.type === 'state_snapshot' && msg.snapshot.isQuiescent &&
+          msg.snapshot.blackboard.activeEntries.some(e => e.type === 'root_intent' && e.content === prompt)) {
+          resolve(msg.snapshot);
+        } else return;
+        clearTimeout(timer);
+        socket.off('message', receive);
+      }
+      socket.on('message', receive);
+      socket.send(JSON.stringify({ type: 'start', prompt, mode: 'live', protocol: 'openai-chat', stream: false, sandboxTools }));
+    });
+  }
+  const enabled = await liveSession('write document');
+  check('Live WS publishes workspace content', enabled.workspaceDocs?.some(d => d.path === doc.path && d.content === 'Live document') &&
+    defaults.every(name => seenTools[0]?.includes(name)));
+  const beforeDisabled = seenTools.length;
+  const disabled = await liveSession('empty workspace', false);
+  check('disabled session gets no sandbox tools or documents', disabled.workspaceDocs?.length === 0 &&
+    seenTools.length > beforeDisabled && seenTools.slice(beforeDisabled).every(names => defaults.every(name => !names.includes(name))));
+} finally {
+  for (const [key, value] of Object.entries(previousEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  socket.terminate();
+  await liveStudio.close();
+  mockLive.closeAllConnections();
+  mockLive.close();
+}
+
+check('all verification checks completed', checks === 76);
 
 engine.dispose(); forkEngine.dispose(); compactEngine.dispose(); relayEngine.dispose(); steerEngine.dispose(); joinEngine.dispose(); fanInEngine.dispose(); immediateJoinEngine.dispose(); staleEngine.dispose(); reviewEngine.dispose(); stopEngine.dispose(); restored.dispose(); hydrated.dispose(); historyEngine.dispose(); prefixEngine.dispose(); compactContextEngine.dispose(); ttlEngine.dispose(); multimodalEngine.dispose(); imageOnlyEngine.dispose(); mediaEngine.dispose();

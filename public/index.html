@@ -30,7 +30,7 @@
         <div id="scenario-wrap" class="control-select-wrap">
           <label class="ctrl-label" for="scenario-select">剧本</label>
           <select id="scenario-select" class="hud-select">
-            <option value="s2" selected>v2.0 弹性 Fiber 全景剧本</option>
+            <option value="s2" selected>v2.2 弹性 Fiber 全景剧本</option>
           </select>
         </div>
 
@@ -76,6 +76,11 @@
         <label id="stream-wrap" class="toggle-chip" style="display: none;" title="启用 SSE 流式传输（实时透传思考链与 Markdown 正文 Token）">
           <input id="toggle-stream" type="checkbox" checked />
           <span>流式</span>
+        </label>
+
+        <label id="sandbox-wrap" class="toggle-chip" style="display: none;" title="挂载零磁盘污染的内存沙箱工作区工具（list/read/write_workspace_doc + 防 SSRF fetch_url_excerpt），可演示并行取证、单飞去重与 Epoch 过时写护栏">
+          <input id="toggle-sandbox" type="checkbox" checked />
+          <span>沙箱工具</span>
         </label>
       </div>
 
@@ -298,6 +303,10 @@
               黑板记忆
               <span id="board-count-badge" class="mini-badge cyan">0</span>
             </button>
+            <button id="tab-docs" class="tab-btn" type="button" role="tab" aria-selected="false" title="零磁盘污染的内存工作区文档画布（实时 GFM Markdown 渲染）">
+              虚拟画布
+              <span id="docs-count-badge" class="mini-badge emerald">0</span>
+            </button>
             <button id="tab-trace" class="tab-btn" type="button" role="tab" aria-selected="false">
               实时 Trace
               <span id="trace-count-badge" class="mini-badge slate">0</span>
@@ -328,6 +337,22 @@
               <div id="board-working" class="board-list">
                 <div class="mini-empty">黑板空闲中</div>
               </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Virtual Workspace Canvas Tab Pane -->
+        <div id="pane-docs" class="right-pane">
+          <div class="sub-toolbar">
+            <span id="docs-stats-meta" class="sub-meta">0 篇内存文档 · 零磁盘污染</span>
+            <button id="btn-copy-doc" class="bb-supersede-btn doc-copy-btn" type="button" disabled title="复制当前选中虚拟文档的原始文本">
+              ⎘ 复制全文
+            </button>
+          </div>
+          <div id="docs-tabs" class="docs-file-bar hidden"></div>
+          <div id="docs-scroll" class="board-scroll docs-scroll">
+            <div class="mini-empty">
+              暂无虚拟画布文档。在 Live 模式开启「沙箱工具」后，Fiber 调用 <code>write_workspace_doc</code> 产出的架构方案、调研报告或草稿将实时在此渲染（中途插话可触发 <code>Epoch</code> 过时写护栏拦截）。
             </div>
           </div>
         </div>

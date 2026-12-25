@@ -22,22 +22,23 @@ const MODE_PRESETS = {
     ],
   },
   live: {
-    defaultPrompt: '并行构思一部近现代江南水乡少年冒险小说的世界观、核心人物与前三章详细大纲，主线统筹汇总',
+    defaultPrompt:
+      '并行派两个后台工作纤程分别起草「高并发订单防超卖架构方案（写入虚拟画布 specs/architecture.md）」与「故障压测演练清单（写入 specs/chaos-plan.md）」，主干汇聚后向我交付精简实施路线图',
     capsules: [
       {
-        label: '⚡ 主角团加入一位懂机关术的少女',
-        impulse: '把主角团扩充为三人组，加入一位精通风水与木工机关术的船家少女！',
-        title: '实时插话触发 Epoch++，在途多步 Fiber 步间热感知新设定',
+        label: '⚡ 禁引入 Redis Lua，改用 PG 乐观版本锁并更新画布',
+        impulse: '存储层严禁引入 Redis Lua 脚本，统一改用 PostgreSQL 行级锁 + 乐观版本号方案，请修订 specs/architecture.md！',
+        title: '实时插话触发 Epoch++，拦截过时画布写入并让工作纤程热转向',
       },
       {
-        label: '🧭 先别写正文，只输出分章冲突与伏笔表',
-        impulse: '先不要展开正文描写，收敛成结构化的分章核心冲突与暗线伏笔对照表即可',
-        title: '中途热转向收束交付目标，零浪费保留已落板的设定事实',
+        label: '🛡 压测只允许只读流量回放，严禁生产注入写故障',
+        impulse: '压测演练清单只保留只读影子流量回放，严禁在生产环境注入任何写库故障，请修订 specs/chaos-plan.md',
+        title: '中途收紧安全红线，验证写护栏与虚拟画布增量修订',
       },
       {
-        label: '✨ 延续当前黑板设定，正式写出第一章正文',
-        impulse: '非常棒！请严格承接当前黑板上的蓝图与人物设定，正式写出第一章完整正文',
-        title: '静默后无缝延续黑板记忆推进长文创作',
+        label: '✨ 读取当前两份画布文档，补写上线回滚 Runbook',
+        impulse: '读取当前虚拟画布里的两份方案，补写一份 5 分钟快速回滚 Runbook 到 specs/rollback.md 并向我总结要点',
+        title: '静默后延续主干快照与内存画布继续推进',
       },
     ],
   },
@@ -62,6 +63,8 @@ const el = {
   budgetSelect: document.getElementById('budget-select'),
   streamWrap: document.getElementById('stream-wrap'),
   toggleStream: document.getElementById('toggle-stream'),
+  sandboxWrap: document.getElementById('sandbox-wrap'),
+  toggleSandbox: document.getElementById('toggle-sandbox'),
   epochBadge: document.getElementById('epoch-badge'),
   epochValue: document.getElementById('epoch-value'),
   engineStatePill: document.getElementById('engine-state-pill'),
@@ -105,11 +108,18 @@ const el = {
   btnCloseInspector: document.getElementById('btn-close-inspector'),
 
   tabBoard: document.getElementById('tab-board'),
+  tabDocs: document.getElementById('tab-docs'),
   tabTrace: document.getElementById('tab-trace'),
   paneBoard: document.getElementById('pane-board'),
+  paneDocs: document.getElementById('pane-docs'),
   paneTrace: document.getElementById('pane-trace'),
   boardCountBadge: document.getElementById('board-count-badge'),
+  docsCountBadge: document.getElementById('docs-count-badge'),
   traceCountBadge: document.getElementById('trace-count-badge'),
+  docsStatsMeta: document.getElementById('docs-stats-meta'),
+  docsTabs: document.getElementById('docs-tabs'),
+  docsScroll: document.getElementById('docs-scroll'),
+  btnCopyDoc: document.getElementById('btn-copy-doc'),
   toggleSuperseded: document.getElementById('toggle-superseded'),
   boardStatsMeta: document.getElementById('board-stats-meta'),
   boardScroll: document.getElementById('board-scroll'),
@@ -131,6 +141,7 @@ const state = {
     defaultModel: 'gpt-4o-mini',
     defaultReasoningEffort: '',
     defaultStream: true,
+    defaultSandboxTools: true,
     defaultTimeScale: 6,
   },
   mode: 'mock',
@@ -139,7 +150,9 @@ const state = {
   liveProtocol: 'openai-chat',
   liveReasoningEffort: '',
   liveStream: true,
+  liveSandboxTools: true,
   liveBudget: 'unlimited',
+  selectedDocPath: null,
   hasStarted: false,
   isActive: false,
   isStopped: false,
@@ -476,6 +489,7 @@ function resetSessionVisuals() {
   state.sentMediaQueue = [];
   state.activeStreams.clear();
   state.reasoningByThought.clear();
+  state.selectedDocPath = null;
   state.selectedNodeId = null;
   state.graph = createEmptyGraph();
   state.camera.manual = false;
@@ -485,6 +499,17 @@ function resetSessionVisuals() {
 
   el.epochValue.textContent = 'E1';
   el.blockedCountBadge.textContent = '0';
+  if (el.docsCountBadge) el.docsCountBadge.textContent = '0';
+  if (el.docsStatsMeta) el.docsStatsMeta.textContent = '0 篇内存文档 · 零磁盘污染';
+  if (el.docsTabs) {
+    el.docsTabs.classList.add('hidden');
+    el.docsTabs.innerHTML = '';
+  }
+  if (el.btnCopyDoc) el.btnCopyDoc.disabled = true;
+  if (el.docsScroll) {
+    el.docsScroll.innerHTML =
+      '<div class="mini-empty">暂无虚拟画布文档。在 Live 模式开启「沙箱工具」后，Fiber 调用 <code>write_workspace_doc</code> 产出的架构方案、调研报告或草稿将实时在此渲染（中途插话可触发 <code>Epoch</code> 过时写护栏拦截）。</div>';
+  }
   el.traceCountBadge.textContent = '0';
   el.traceList.innerHTML = '';
   el.chatStream.innerHTML = '';
@@ -516,6 +541,11 @@ async function loadServerConfig() {
       state.config.defaultStream = cfg.defaultStream;
       state.liveStream = cfg.defaultStream;
       if (el.toggleStream) el.toggleStream.checked = cfg.defaultStream;
+    }
+    if (typeof cfg.defaultSandboxTools === 'boolean') {
+      state.config.defaultSandboxTools = cfg.defaultSandboxTools;
+      state.liveSandboxTools = cfg.defaultSandboxTools;
+      if (el.toggleSandbox) el.toggleSandbox.checked = cfg.defaultSandboxTools;
     }
     if (typeof cfg.defaultTimeScale === 'number') {
       state.timeScale = cfg.defaultTimeScale;
@@ -730,8 +760,9 @@ function applySnapshot(snapshot) {
     if (graphDirty) scheduleDagRender();
   }
 
-  // Render Blackboard
+  // Render Blackboard & Virtual Workspace Canvas
   renderBlackboard();
+  renderWorkspaceDocs();
 }
 
 function updateSendButtonAppearance() {
@@ -2723,6 +2754,65 @@ function renderBlackboard() {
       : '<div class="mini-empty">工作记忆池空闲中</div>';
 }
 
+function renderWorkspaceDocs() {
+  if (!el.docsScroll || !el.docsCountBadge) return;
+  const rawDocs = Array.isArray(state.snapshot?.workspaceDocs) ? state.snapshot.workspaceDocs : [];
+  const docs = [...rawDocs].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  el.docsCountBadge.textContent = String(docs.length);
+
+  if (docs.length === 0) {
+    state.selectedDocPath = null;
+    if (el.docsStatsMeta) el.docsStatsMeta.textContent = '0 篇内存文档 · 零磁盘污染';
+    if (el.docsTabs) {
+      el.docsTabs.classList.add('hidden');
+      el.docsTabs.innerHTML = '';
+    }
+    if (el.btnCopyDoc) el.btnCopyDoc.disabled = true;
+    el.docsScroll.innerHTML =
+      '<div class="mini-empty">暂无虚拟画布文档。在 Live 模式开启「沙箱工具」后，Fiber 调用 <code>write_workspace_doc</code> 产出的架构方案、调研报告或草稿将实时在此渲染（中途插话可触发 <code>Epoch</code> 过时写护栏拦截）。</div>';
+    return;
+  }
+
+  const totalChars = docs.reduce((sum, d) => sum + (Number(d.chars) || String(d.content ?? '').length), 0);
+  if (el.docsStatsMeta) {
+    el.docsStatsMeta.textContent = `${docs.length} 篇内存文档 · 共 ${totalChars.toLocaleString()} 字`;
+  }
+
+  if (!state.selectedDocPath || !docs.some((d) => d.path === state.selectedDocPath)) {
+    state.selectedDocPath = docs[0].path;
+  }
+  const activeDoc = docs.find((d) => d.path === state.selectedDocPath) || docs[0];
+  if (el.btnCopyDoc) el.btnCopyDoc.disabled = !activeDoc;
+
+  if (el.docsTabs) {
+    el.docsTabs.classList.remove('hidden');
+    el.docsTabs.innerHTML = docs
+      .map((doc) => {
+        const isCurrent = doc.path === activeDoc.path;
+        return `<button class="doc-file-pill ${isCurrent ? 'active' : ''}" type="button" data-doc-path="${escapeHtml(doc.path)}" title="${escapeHtml(doc.title || doc.path)} (v${doc.version ?? 1} · ${doc.chars ?? 0} 字符)">
+          <span>📄 ${escapeHtml(doc.path)}</span>
+          <span class="pill-tag ${isCurrent ? 'emerald' : 'blue'}">v${doc.version ?? 1}</span>
+        </button>`;
+      })
+      .join('');
+  }
+
+  const bodyHtml = renderMarkdown(activeDoc.content || '');
+  el.docsScroll.innerHTML = `
+    <article class="doc-viewer-card">
+      <header class="doc-viewer-header">
+        <span class="doc-viewer-path">📄 ${escapeHtml(activeDoc.path)}</span>
+        <div class="doc-viewer-meta">
+          <span class="pill-tag emerald">v${activeDoc.version ?? 1}</span>
+          <span>${(activeDoc.chars ?? String(activeDoc.content ?? '').length).toLocaleString()} 字符</span>
+          ${activeDoc.title && activeDoc.title !== activeDoc.path ? `<span>· ${escapeHtml(activeDoc.title)}</span>` : ''}
+        </div>
+      </header>
+      <div class="msg-body md-body doc-viewer-body">${bodyHtml || '<span class="sub-meta">(空文档)</span>'}</div>
+    </article>
+  `;
+}
+
 function tickBlackboardSalienceBars() {
   const halfLifeMs = state.snapshot?.blackboard?.halfLifeMs || 30_000;
   const now = Date.now();
@@ -2905,6 +2995,7 @@ function startNewSession(promptText) {
           protocol: state.liveProtocol,
           ...(state.liveReasoningEffort ? { reasoningEffort: state.liveReasoningEffort } : {}),
           stream: state.liveStream,
+          sandboxTools: state.liveSandboxTools,
         }
       : {}),
     unlimitedEnergy: isUnlimited,
@@ -2972,6 +3063,7 @@ function bindUiEvents() {
     if (el.reasoningWrap) el.reasoningWrap.style.display = disp;
     if (el.budgetWrap) el.budgetWrap.style.display = disp;
     if (el.streamWrap) el.streamWrap.style.display = disp;
+    if (el.sandboxWrap) el.sandboxWrap.style.display = disp;
   };
 
   el.modeMockBtn.addEventListener('click', () => {
@@ -3021,6 +3113,14 @@ function bindUiEvents() {
   el.toggleStream?.addEventListener('change', () => {
     state.liveStream = Boolean(el.toggleStream.checked);
     showToast(`SSE 实时流式传输已${state.liveStream ? '开启' : '关闭'}（将在「新一轮」启动会话时生效）`, 2200);
+  });
+
+  el.toggleSandbox?.addEventListener('change', () => {
+    state.liveSandboxTools = Boolean(el.toggleSandbox.checked);
+    showToast(
+      `Live 内存沙箱工具集已${state.liveSandboxTools ? '开启（启用虚拟画布与防 SSRF 网页摘要）' : '关闭（纯微内核裸聊模式）'}（将在「新一轮」启动会话时生效）`,
+      2600
+    );
   });
 
   el.budgetSelect?.addEventListener('change', () => {
@@ -3156,15 +3256,45 @@ function bindUiEvents() {
   // Right column tabs
   const activateTab = (tab) => {
     const isBoard = tab === 'board';
+    const isDocs = tab === 'docs';
+    const isTrace = tab === 'trace';
     el.tabBoard.classList.toggle('active', isBoard);
-    el.tabTrace.classList.toggle('active', !isBoard);
+    el.tabDocs?.classList.toggle('active', isDocs);
+    el.tabTrace.classList.toggle('active', isTrace);
     el.tabBoard.setAttribute('aria-selected', String(isBoard));
-    el.tabTrace.setAttribute('aria-selected', String(!isBoard));
+    el.tabDocs?.setAttribute('aria-selected', String(isDocs));
+    el.tabTrace.setAttribute('aria-selected', String(isTrace));
     el.paneBoard.classList.toggle('active', isBoard);
-    el.paneTrace.classList.toggle('active', !isBoard);
+    el.paneDocs?.classList.toggle('active', isDocs);
+    el.paneTrace.classList.toggle('active', isTrace);
   };
   el.tabBoard.addEventListener('click', () => activateTab('board'));
+  el.tabDocs?.addEventListener('click', () => activateTab('docs'));
   el.tabTrace.addEventListener('click', () => activateTab('trace'));
+
+  el.docsTabs?.addEventListener('click', (ev) => {
+    const target = ev.target;
+    if (!(target instanceof HTMLElement)) return;
+    const pill = target.closest('[data-doc-path]');
+    if (!pill) return;
+    const docPath = pill.getAttribute('data-doc-path');
+    if (docPath) {
+      state.selectedDocPath = docPath;
+      renderWorkspaceDocs();
+    }
+  });
+
+  el.btnCopyDoc?.addEventListener('click', async () => {
+    const docs = Array.isArray(state.snapshot?.workspaceDocs) ? state.snapshot.workspaceDocs : [];
+    const doc = docs.find((d) => d.path === state.selectedDocPath) || docs[0];
+    if (!doc) return;
+    try {
+      await navigator.clipboard.writeText(String(doc.content ?? ''));
+      showToast(`已复制 ${doc.path} (${doc.chars ?? 0} 字符)`, 2200);
+    } catch {
+      showToast('复制失败，请手动选中虚拟画布正文复制。', 2400);
+    }
+  });
 
   // Event delegation for Blackboard Memory Surgery (`× 废止`) & Long Content Expand/Collapse
   el.boardScroll.addEventListener('click', (ev) => {

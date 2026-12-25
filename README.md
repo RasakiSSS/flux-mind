@@ -1,10 +1,10 @@
 # flux-mind
 
-[![Version](https://img.shields.io/badge/version-2.1.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-68%2F68_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
+[![Version](https://img.shields.io/badge/version-2.2.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-86%2F86_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
 
 **简体中文** | [English](./README.en.md)
 
-> 弹性生命周期（1~N 步即完即释 · 非阻塞父子同跑 · 冻结快照按需 `fork`）、四协议原生流式推理与认知层全双工可打断的 Agent 运行时微内核（TypeScript / Node.js，v2.1.0）
+> 弹性生命周期（1~N 步即完即释 · 非阻塞父子同跑 · 冻结快照按需 `fork`）、四协议原生流式推理与认知层全双工可打断的 Agent 运行时微内核（TypeScript / Node.js，v2.2.0）
 
 `flux-mind` 是一套纯粹的领域无关 Agent 认知运行时微内核（不内置任何文件系统或业务工具，外部工具生态全权交由上层 Agent 框架按需注入），附带零打包依赖的可挂载可视化调试台 **Flux-Mind Studio DevTools**。
 
@@ -14,13 +14,14 @@
 
 传统 Agent 要么是**常驻死循环**（父 `await` 子阻塞输入、几万字废日志单调堆积导致上下文腐烂），要么是**极端一步一死**（打碎 Prefix KV Cache、丢失强因果推理细节）。
 
-`flux-mind v2.1` 将每个执行单元统一抽象为基于大模型原生 `messages[] + tool_calls` 的**弹性生命周期 Fiber**：
+`flux-mind v2.2` 将每个执行单元统一抽象为基于大模型原生 `messages[] + tool_calls` 的**弹性生命周期 Fiber**：
 
 1. **1~N 步弹性生死 + 私有草稿局部 GC**
    - **1 步即死（快探针 / 轻量问答 / 路由）**：单轮直接回复或调用 `die`，1 步完成即刻释放销毁，零常驻开销。
    - **N 步深推（攻坚工蜂）**：在私有 `messages[]` 草稿本中连续运行多步原生 `tool_calls`（全程 100% 保持历史前缀不变，满血命中 Prefix KV Cache）；一旦子目标闭环调用 `die`（或达到 `maxSteps` 寿限），**私有草稿当场清空 GC**，只把提纯后的高价值结论留在公共黑板。
 2. **非阻塞即时 `spawn`（父不释放，父子真并行）**
    - `spawn` 是 0ms 立即返回的异步系统调用：父 Fiber 派出子 Fiber 后**无需销毁释放**，可继续并行推进自身主线任务，与子 Fiber 在并发池中肩并肩同跑。
+   - **主干发言权与总蓝图控制面隔离**：仅主干 `coordinator`（及瞬时 `steering` / 终局兜底）持有对外 `surface` 发言权与全局 `plan_anchor` 锚定权；后台子 Worker 专注取证并将成果写入黑板或工作区，彻底杜绝多线程并发抢麦乱序与局部子计划篡改全局蓝图；简单问答单步 `surface(final)` 自动即完即释并保留主干快照。
 3. **零挂起态：即完即释 + 限量冻结快照池（LRU）+ 四大时机按需 `fork`**
    - 内核**彻底摒弃 `sleep / wake` 阻塞挂起态**——Fiber 只有「正在跑」与「已释放」两种纯净状态，从根源消灭线程池父等子死锁、假活跃不静默、定时诈尸与后台监工堆积。
    - 已释放的关键 Fiber 自动将冻结的 `messages[]` 前缀存入限量 LRU 快照池（`releasedPool`，一次性探针可通过 `die({ keepSnapshot: false })` 直接丢弃），零槽位占用、零定时器开销，并在四大时机按需 **`fork`（`FIBER_FORK`）**：
@@ -83,7 +84,7 @@ npm run server
 
 打开 `http://localhost:3210/`：
 - **Mock 全景慢放（零 API Key）**：直接点击启动，实时观测主控 Fiber 派生并行子探针并采集指标后**即刻释放让槽（`📦 快照可Fork`）**、子探针多步单飞查证、中途点击胶囊触发 `Epoch++` 步间写操作拦截与热转向、以及子探针全部完结后内核自动 **`🧬 汇聚 Fork`** 克隆主控冻结前缀收拢交付。
-- **Live 纯血意识流 Chatbox**：复制 `.env.example` 为 `.env` 配置任意协议接口（`LLM_PROTOCOL` 支持 `openai-chat` / `openai-responses` / `anthropic` / `gemini`，配齐 `LLM_API_KEY` / `LLM_MODEL` / 可选 `LLM_REASONING_EFFORT`），启动 `npm run server` 切换至 `Live`（可在顶栏即时切换协议、思考强度与流式开关，内置零依赖 GFM Markdown 实时流式渲染与折叠思考链，支持 `Ctrl+V` 贴图多模态对话，运转中随时可插话或点 `⏹ 掐断`），或运行 `npm run demo:live` 体验终端流式全双工交互。
+- **Live 纯血意识流与零磁盘污染沙箱画布**：复制 `.env.example` 为 `.env` 配置任意协议接口（`LLM_PROTOCOL` 支持 `openai-chat` / `openai-responses` / `anthropic` / `gemini`，配齐 `LLM_API_KEY` / `LLM_MODEL` / 可选 `LLM_REASONING_EFFORT`），启动 `npm run server` 切换至 `Live`（顶栏支持即时切换协议、思考强度、流式与「沙箱工具」开关；独立运行时默认挂载零磁盘污染的内存虚拟画布 `list/read/write_workspace_doc` 与防 SSRF 公网摘要 `fetch_url_excerpt`，右栏 **虚拟画布** 实时渲染 GFM Markdown 产出并可随时插话触发 `Epoch` 过时写护栏拦截），或运行 `npm run demo:live`（支持 `/docs` 查看内存文档）体验终端流式全双工交互。
 
 ### 一键构建与全套确定性验证（零外网消耗）
 
@@ -91,7 +92,7 @@ npm run server
 npm test
 ```
 
-串行执行 ESM SDK 编译（`dist/`）、TypeScript 类型检查、`public/app.js` 语法检查、`demo:mock` 全景剧本（10/10）与 `test:v2` 核心验证集（58/58），共 **68/68 项检查**。
+串行执行 ESM SDK 编译（`dist/`）、TypeScript 类型检查、`public/app.js` 语法检查、`demo:mock` 全景剧本（10/10）与 `test:v2` 核心验证集（76/76），共 **86/86 项检查**。
 
 ---
 
@@ -154,11 +155,11 @@ await devtools.close(); // 关闭 DevTools 不会销毁外部挂载的 engine
 - `src/types.ts`：弹性 Fiber、原生 `ChatMessage` / `LLMToolCall`、黑板快照、Trace 事件与 WS 协议类型契约。
 - `src/engine.ts`：`FluxEngine` 弹性生命周期调度器（5 大内核系统调用、非阻塞并行 `spawn`、限量冻结快照池与四大时机 `fork`、增量尾注、`ToolRunner` 单飞与步间 `Epoch` 写护栏）。
 - `src/blackboard.ts`：带 `writeSeq` 增量游标、半衰期衰减、`plan_anchor` 永驻与快照导入导出的代谢黑板。
-- `src/gate.ts` / `src/resonance.ts` / `src/tools.ts`：`SurfaceGate` 表层意识闸门、`ResonanceEngine` 联想唤醒引擎与抽象 `ToolRegistry`。
+- `src/gate.ts` / `src/resonance.ts` / `src/tools.ts`：`SurfaceGate` 表层意识闸门、`ResonanceEngine` 联想唤醒引擎、抽象 `ToolRegistry` 及独立演示用内存沙箱工具集（`InMemoryWorkspace` / `createLiveDemoTools`）。
 - `src/llm.ts`：零外部依赖的四大原生协议适配器（`OpenAICompatProvider`、`OpenAIResponsesProvider`、`AnthropicMessagesProvider`、`GeminiProvider`、`createLLMProvider` 工厂与 SSE 流解析器）及全景流式 Mock 模拟器。
 - `src/server.ts`：可独立运行或作为 `flux-mind/devtools` 挂载外部引擎的实时遥测 WebSocket 服务。
 - `src/demo-mock.ts` / `src/demo-live.ts` / `src/test-v2.ts`：全景慢放剧本、终端全双工入口与零外网自动化测试套件。
-- `public/`：零打包依赖的 Flux-Mind Studio 三栏控制台（全双工对话与急停 / 多步与快照 Fork SVG 拓扑图 / 黑板记忆手术与 Trace 面板）。
+- `public/`：零打包依赖的 Flux-Mind Studio 三栏控制台（全双工对话与急停 / 多步与快照 Fork SVG 拓扑图 / 黑板记忆手术、内存虚拟画布与实时 Trace 面板）。
 
 ---
 
