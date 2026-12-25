@@ -30,7 +30,7 @@
         <div id="scenario-wrap" class="control-select-wrap">
           <label class="ctrl-label" for="scenario-select">剧本</label>
           <select id="scenario-select" class="hud-select">
-            <option value="s2" selected>v2.2 弹性 Fiber 全景剧本</option>
+            <option value="s2" selected>v2.3 弹性 Fiber 全景剧本</option>
           </select>
         </div>
 
@@ -50,17 +50,27 @@
           </select>
         </div>
 
-        <div id="reasoning-wrap" class="control-select-wrap" style="display: none;" title="跨协议推理思考强度（自动映射 reasoning_effort / Responses reasoning / Anthropic thinking / Gemini thinkingConfig）">
+        <div id="reasoning-wrap" class="control-select-wrap" style="display: none;" title="跨协议推理思考档位（默认 off 不发送思考字段；支持 low..max 及 More reasoning... 自定义档位直通透传）">
           <label class="ctrl-label" for="reasoning-select">思考</label>
           <select id="reasoning-select" class="hud-select">
-            <option value="" selected>默认</option>
-            <option value="none">None</option>
-            <option value="minimal">Minimal</option>
-            <option value="low">Low</option>
-            <option value="medium">Medium</option>
-            <option value="high">High</option>
-            <option value="xhigh">XHigh</option>
+            <option value="off" selected>off</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
+            <option value="max">max</option>
+            <option value="__more__">More reasoning...</option>
           </select>
+          <input
+            id="reasoning-custom-input"
+            class="hud-input hidden"
+            type="text"
+            maxlength="64"
+            spellcheck="false"
+            autocomplete="off"
+            placeholder="自定义档位…"
+            title="输入自定义 reasoning_effort 档位或 Token 预算（如 minimal / ultra / 24576），不做暗箱降级"
+          />
         </div>
 
         <div id="budget-wrap" class="control-select-wrap" style="display: none;" title="Live 能量模式（默认 ∞ 无限能量直跑到底；也可选有限预算档位做能量守恒压测）">

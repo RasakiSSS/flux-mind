@@ -276,6 +276,24 @@ body {
   padding: 3px 6px;
 }
 
+.hud-input {
+  width: 112px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 4px 7px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  outline: none;
+}
+.hud-input:focus {
+  border-color: var(--cyan);
+}
+.hud-input.hidden {
+  display: none;
+}
+
 .control-slider-wrap input[type="range"] {
   width: 82px;
   accent-color: var(--cyan);

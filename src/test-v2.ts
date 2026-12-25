@@ -18,9 +18,9 @@ class ScriptedProvider implements LLMProvider {
   async inferStep(input: LLMInferInput): Promise<LLMInferOutput> {
     this.calls++;
     const make = (name: string, args: Record<string, unknown> = {}) => ({ id: `${input.packet.id}_${input.step}_${name}`, name, args });
-    if (input.packet.forkReason === 'step_limit_relay' || input.packet.focusPrompt.includes('relay-job')) {
-      if (input.packet.relayDepth) return { content: '', toolCalls: [make('die')] };
-      return { content: '', toolCalls: [make('write_board', { entryType: 'fact', content: 'relay step ' + input.step })] };
+    if (input.packet.focusPrompt.includes('relay-job')) {
+      if ((input.packet.relayDepth ?? 0) >= 2) return { content: '', toolCalls: [make('fork', { focusPrompt: 'relay-job continued' }), make('die')] };
+      return { content: '', toolCalls: [make('fork', { focusPrompt: 'relay-job continued' })] };
     }
     if (input.packet.forkedFromId && input.packet.forkReason === 'explicit_fork') return { content: '', toolCalls: [make('die')] };
     if (input.packet.forkedFromId && input.packet.forkReason === 'user_continuation') return { content: '', toolCalls: [make('surface', { message: 'continued', urgency: 'final' }), make('die')] };
@@ -83,8 +83,9 @@ const relayEngine = new FluxEngine({ provider: relayProvider, unlimitedEnergy: t
 await new Promise(resolve => setTimeout(resolve, 2));
 relayEngine.startIntent('relay-job');
 await relayEngine.waitForQuiescence(2000);
-check('step limit auto-relays', relayEngine.getTraceEvents().some(e => e.type === 'FIBER_FORK' && e.data?.forkReason === 'step_limit_relay'));
-check('relay depth is bounded', relayEngine.getTraceEvents().filter(e => e.type === 'FIBER_FORK' && e.data?.forkReason === 'step_limit_relay').length <= 2);
+check('active self-fork emits self_fork', relayEngine.getTraceEvents().some(e => e.type === 'FIBER_FORK' && e.data?.forkReason === 'self_fork'));
+check('self-fork depth remains bounded', relayEngine.getTraceEvents().filter(e => e.type === 'FIBER_FORK' && e.data?.forkReason === 'self_fork').length <= 2);
+check('fiber releases at limit without passive relay', !relayEngine.getTraceEvents().some(e => e.data?.forkReason === 'step_limit_relay'));
 
 const steerProvider = new ScriptedProvider();
 const steerEngine = new FluxEngine({ provider: steerProvider, unlimitedEnergy: true, quiet: true, traceFilePath: null });
@@ -136,7 +137,8 @@ let activeForkRejected = false;
 const staleEngine = new FluxEngine({ tools: staleTools, provider: { name: 'stale', async inferStep(input) {
   const make = (name: string, args: Record<string, unknown> = {}) => ({ id: `${input.packet.id}_${input.step}_${name}`, name, args });
   if (input.packet.role === 'steering') return { content: '', toolCalls: [make('die', { keepSnapshot: false })] };
-  if (input.step === 1) return { content: '', toolCalls: [make('fork', { fromFiberId: 'T1', focusPrompt: 'active fork' }), make('write_board', { entryType: 'fact', content: 'first' })] };
+  if (input.packet.id === 'T2') return { content: '', toolCalls: [make('die')] };
+  if (input.packet.id === 'T1' && input.step === 1) return { content: '', toolCalls: [make('spawn', { focusPrompt: 'active fork target', role: 'active-child' }), make('fork', { fromFiberId: 'T2', focusPrompt: 'active fork' }), make('write_board', { entryType: 'fact', content: 'first' })] };
   if (input.step === 2) { activeForkRejected = input.messages.some(m => m.role === 'tool' && m.content.includes('[FORK_REJECTED]')); staleEngine.injectUserInput('pivot stale'); return { content: '', toolCalls: [make('die', { joinFibers: ['T99'] }), make('external_write')] }; }
   return { content: 'revised', toolCalls: [] };
 }, }, unlimitedEnergy: true, quiet: true, traceFilePath: null, defaultMaxSteps: 4 });
@@ -157,7 +159,7 @@ const reviewEngine = new FluxEngine({ tools: reviewTools, provider: { name: 'rev
 await new Promise(resolve => setTimeout(resolve, 2));
 reviewEngine.startIntent('review last step', 10);
 await reviewEngine.waitForQuiescence(2000);
-check('last-step stale write starts funded review fiber', reviewEngine.getTraceEvents().some(e => e.type === 'THOUGHT_START' && e.data?.role === 'review') && reviewEngine.blackboard.getActiveEntries().some(e => e.content === 'review completed safely'));
+check('last-step stale write starts funded review fiber', reviewEngine.getTraceEvents().some(e => e.type === 'THOUGHT_START' && e.data?.role === 'review') && reviewEngine.getTraceEvents().some(e => e.type === 'SURFACE_PASS' && e.data?.message === 'review completed safely'));
 
 const stopEngine = new FluxEngine({ provider: { name: 'stop-join', async inferStep(input) {
   const make = (name: string, args: Record<string, unknown> = {}) => ({ id: `${input.packet.id}_${input.step}_${name}`, name, args });
@@ -559,6 +561,53 @@ try {
     follow.body.contents.length === 3 && follow.body.contents[2].parts[1].functionResponse.name === 'die' &&
     follow.body.contents[2].parts[2].inlineData.data === 'AAAA' && g3.content === 'next');
 
+  const offBodies: Record<string, any>[] = [];
+  reply = jsonReply({ choices: [{ message: { content: 'ok' } }] });
+  await new OpenAICompatProvider({ ...options, reasoningEffort: 'off' }).inferStep(sample);
+  offBodies.push(lastRequest().body);
+  reply = jsonReply({ output: [], output_text: 'ok' });
+  await new OpenAIResponsesProvider({ ...options, reasoningEffort: 'off' }).inferStep(sample);
+  offBodies.push(lastRequest().body);
+  reply = jsonReply({ content: [{ type: 'text', text: 'ok' }] });
+  await new AnthropicMessagesProvider({ ...options, reasoningEffort: 'off' }).inferStep(sample);
+  offBodies.push(lastRequest().body);
+  reply = jsonReply({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] });
+  await new GeminiProvider({ ...options, reasoningEffort: 'off' }).inferStep(sample);
+  offBodies.push(lastRequest().body);
+  check('off omits reasoning fields across all four protocols', !('reasoning_effort' in offBodies[0]!) && !('reasoning' in offBodies[1]!) &&
+    !('thinking' in offBodies[2]!) && !('thinkingConfig' in offBodies[3]!.generationConfig));
+
+  reply = jsonReply({ choices: [{ message: { content: 'ok' } }] });
+  await new OpenAICompatProvider({ ...options, reasoningEffort: 'max' }).inferStep(sample);
+  const chatMax = lastRequest().body;
+  reply = jsonReply({ output: [], output_text: 'ok' });
+  await new OpenAIResponsesProvider({ ...options, reasoningEffort: 'max' }).inferStep(sample);
+  const responsesMax = lastRequest().body;
+  reply = jsonReply({ content: [{ type: 'text', text: 'ok' }] });
+  await new AnthropicMessagesProvider({ ...options, reasoningEffort: 'max' }).inferStep(sample);
+  const anthropicMax = lastRequest().body;
+  reply = jsonReply({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] });
+  await new GeminiProvider({ ...options, reasoningEffort: 'max' }).inferStep(sample);
+  const geminiMax = lastRequest().body;
+  check('max maps directly to each protocol maximum', chatMax.reasoning_effort === 'max' && responsesMax.reasoning.effort === 'max' &&
+    anthropicMax.thinking.budget_tokens === 32000 && geminiMax.generationConfig.thinkingConfig.thinkingBudget === 32768);
+
+  reply = jsonReply({ content: [{ type: 'text', text: 'ok' }] });
+  await new AnthropicMessagesProvider({ ...options, reasoningEffort: '12000' }).inferStep(sample);
+  const anthropicCustom = lastRequest().body;
+  reply = jsonReply({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] });
+  await new GeminiProvider({ ...options, reasoningEffort: '12000' }).inferStep(sample);
+  const geminiCustom = lastRequest().body;
+  reply = jsonReply({ choices: [{ message: { content: 'ok' } }] });
+  await new OpenAICompatProvider({ ...options, reasoningEffort: 'ultra_custom' }).inferStep(sample);
+  const chatCustom = lastRequest().body;
+  let anthropicRejected = false, geminiRejected = false;
+  try { await new AnthropicMessagesProvider({ ...options, reasoningEffort: 'ultra_custom' }).inferStep(sample); } catch (error) { anthropicRejected = String(error).includes('Unsupported Anthropic'); }
+  try { await new GeminiProvider({ ...options, reasoningEffort: 'ultra_custom' }).inferStep(sample); } catch (error) { geminiRejected = String(error).includes('Unsupported Gemini'); }
+  check('custom budget passes through while unsupported protocol values fail explicitly',
+    chatCustom.reasoning_effort === 'ultra_custom' && anthropicCustom.thinking.budget_tokens === 12000 &&
+    geminiCustom.generationConfig.thinkingConfig.thinkingBudget === 12000 && anthropicRejected && geminiRejected);
+
   reply = chatReply;
   const local: FiberStreamEvent[] = [];
   const live = new FluxEngine({ traceFilePath: null, quiet: true, provider: chat, onStream: event => local.push(event) });
@@ -803,6 +852,61 @@ try {
   const disabled = await liveSession('empty workspace', false);
   check('disabled session gets no sandbox tools or documents', disabled.workspaceDocs?.length === 0 &&
     seenTools.length > beforeDisabled && seenTools.slice(beforeDisabled).every(names => defaults.every(name => !names.includes(name))));
+
+const selfForkInputs: LLMInferInput[] = [];
+const selfForkTools = new ToolRegistry();
+selfForkTools.register({ name: 'handoff_read', description: 'read', effect: 'read', parametersSchema: { type: 'object' }, async execute() { return 'preserved tool output'; } });
+const selfForkEngine = new FluxEngine({ tools: selfForkTools, quiet: true, traceFilePath: null, maxConcurrency: 2, provider: { name: 'joined-self-fork', async inferStep(input) {
+  selfForkInputs.push(input);
+  const c = (name: string, args: Record<string, unknown> = {}) => ({ id: `${input.packet.id}-${input.step}-${name}`, name, args });
+  if (input.packet.id === 'T1') return { content: '', toolCalls: [c('spawn', { focusPrompt: 'child with self-fork', maxSteps: 2 }), c('die', { joinFibers: ['T2'] })] };
+  if (input.packet.id === 'T2' && input.step === 1) return { content: '', toolCalls: [c('handoff_read')] };
+  if (input.packet.id === 'T2') return { content: '', toolCalls: [c('handoff_read'), c('fork', { focusPrompt: 'read and continue' })] };
+  return { content: '', toolCalls: [c('die')] };
+} } });
+await new Promise(resolve => setTimeout(resolve, 2));
+selfForkEngine.startIntent('self-fork join handoff');
+await selfForkEngine.waitForQuiescence(3000);
+const fork3 = selfForkInputs.find(input => input.packet.id === 'T3');
+const selfForkTrace = selfForkEngine.getTraceEvents();
+const t3DieIndex = selfForkTrace.findIndex(event => event.type === 'THOUGHT_DIE' && event.thoughtId === 'T3');
+const joinIndex = selfForkTrace.findIndex(event => event.type === 'FIBER_FORK' && event.data?.forkReason === 'join_completed');
+check('tool results survive self-fork and parent join waits for successor', !!fork3?.messages.some(message => message.role === 'tool' && message.content === 'preserved tool output') &&
+  t3DieIndex >= 0 && joinIndex > t3DieIndex);
+
+const oneShotInputs: LLMInferInput[] = [];
+const oneShotTools = new ToolRegistry();
+oneShotTools.register({ name: 'single_read', description: 'read', effect: 'read', parametersSchema: { type: 'object' }, async execute() { return 'read-result'; } });
+const oneShotEngine = new FluxEngine({ tools: oneShotTools, quiet: true, traceFilePath: null, provider: { name: 'one-shot', async inferStep(input) {
+  oneShotInputs.push(input);
+  return input.step === 1 ? { content: '', toolCalls: [{ id: 'read-once', name: 'single_read', args: {} }] }
+    : { content: '', toolCalls: [{ id: 'finish-once', name: 'die', args: {} }] };
+} } });
+await new Promise(resolve => setTimeout(resolve, 2));
+oneShotEngine.startIntent('one tool call fallback');
+await oneShotEngine.waitForQuiescence(2000);
+const advertised = JSON.parse(String(oneShotInputs[0]?.messages[0]?.content));
+check('default advertises one step then reads tool result in fallback and releases', advertised.maxSteps === 1 &&
+  oneShotInputs.length === 2 && oneShotInputs[1]?.messages.some(m => m.role === 'tool' && m.content === 'read-result') &&
+  oneShotEngine.getTraceEvents().filter(e => e.type === 'THOUGHT_START').length === 1);
+
+const peerEngine = new FluxEngine({ quiet: true, traceFilePath: null, provider: { name: 'peer-handoff', async inferStep(input) {
+  const c = (name: string, args: Record<string, unknown> = {}) => ({ id: `${input.packet.id}-${input.step}-${name}`, name, args });
+  if (input.packet.id === 'T1') return { content: '', toolCalls: [c('spawn', { focusPrompt: 'handoff answer' }), c('die', { keepSnapshot: false })] };
+  return input.packet.forkReason === 'user_continuation'
+    ? { content: '', toolCalls: [c('die')] }
+    : { content: '', toolCalls: [c('surface', { message: 'peer answer', urgency: 'final' }), c('die')] };
+} } });
+await new Promise(resolve => setTimeout(resolve, 2));
+peerEngine.startIntent('handoff');
+await peerEngine.waitForQuiescence(2000);
+peerEngine.injectUserInput('continue peer conversation');
+await peerEngine.waitForQuiescence(2000);
+check('released child gets surface permission and last surfaced snapshot continues',
+  peerEngine.getTraceEvents().some(e => e.type === 'SURFACE_PASS' && e.thoughtId === 'T2') &&
+  peerEngine.getTraceEvents().some(e => e.type === 'FIBER_FORK' && e.data?.forkReason === 'user_continuation' && e.data?.forkedFromId === 'T2'));
+
+oneShotEngine.dispose(); peerEngine.dispose(); selfForkEngine.dispose();
 } finally {
   for (const [key, value] of Object.entries(previousEnv)) {
     if (value === undefined) delete process.env[key];
@@ -814,6 +918,6 @@ try {
   mockLive.close();
 }
 
-check('all verification checks completed', checks === 76);
+check('all verification checks completed', checks === 83);
 
 engine.dispose(); forkEngine.dispose(); compactEngine.dispose(); relayEngine.dispose(); steerEngine.dispose(); joinEngine.dispose(); fanInEngine.dispose(); immediateJoinEngine.dispose(); staleEngine.dispose(); reviewEngine.dispose(); stopEngine.dispose(); restored.dispose(); hydrated.dispose(); historyEngine.dispose(); prefixEngine.dispose(); compactContextEngine.dispose(); ttlEngine.dispose(); multimodalEngine.dispose(); imageOnlyEngine.dispose(); mediaEngine.dispose();

@@ -1,10 +1,10 @@
 # flux-mind
 
-[![Version](https://img.shields.io/badge/version-2.2.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-86%2F86_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
+[![Version](https://img.shields.io/badge/version-2.3.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-93%2F93_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
 
 **简体中文** | [English](./README.en.md)
 
-> 弹性生命周期（1~N 步即完即释 · 非阻塞父子同跑 · 冻结快照按需 `fork`）、四协议原生流式推理与认知层全双工可打断的 Agent 运行时微内核（TypeScript / Node.js，v2.2.0）
+> 无主从对等意识流（表显 1 步冲刺 + 隐式 1 步兜底 · 非阻塞父子同跑 · 主动自 `fork` 续步与洗髓传位）、四协议原生流式推理与认知层全双工可打断的 Agent 运行时微内核（TypeScript / Node.js，v2.3.0）
 
 `flux-mind` 是一套纯粹的领域无关 Agent 认知运行时微内核（不内置任何文件系统或业务工具，外部工具生态全权交由上层 Agent 框架按需注入），附带零打包依赖的可挂载可视化调试台 **Flux-Mind Studio DevTools**。
 
@@ -14,21 +14,21 @@
 
 传统 Agent 要么是**常驻死循环**（父 `await` 子阻塞输入、几万字废日志单调堆积导致上下文腐烂），要么是**极端一步一死**（打碎 Prefix KV Cache、丢失强因果推理细节）。
 
-`flux-mind v2.2` 将每个执行单元统一抽象为基于大模型原生 `messages[] + tool_calls` 的**弹性生命周期 Fiber**：
+`flux-mind v2.3` 将每个执行单元统一抽象为基于大模型原生 `messages[] + tool_calls` 的**无主从短命冲刺 Fiber**：
 
-1. **1~N 步弹性生死 + 私有草稿局部 GC**
-   - **1 步即死（快探针 / 轻量问答 / 路由）**：单轮直接回复或调用 `die`，1 步完成即刻释放销毁，零常驻开销。
-   - **N 步深推（攻坚工蜂）**：在私有 `messages[]` 草稿本中连续运行多步原生 `tool_calls`（全程 100% 保持历史前缀不变，满血命中 Prefix KV Cache）；一旦子目标闭环调用 `die`（或达到 `maxSteps` 寿限），**私有草稿当场清空 GC**，只把提纯后的高价值结论留在公共黑板。
-2. **非阻塞即时 `spawn`（父不释放，父子真并行）**
-   - `spawn` 是 0ms 立即返回的异步系统调用：父 Fiber 派出子 Fiber 后**无需销毁释放**，可继续并行推进自身主线任务，与子 Fiber 在并发池中肩并肩同跑。
-   - **主干发言权与总蓝图控制面隔离**：仅主干 `coordinator`（及瞬时 `steering` / 终局兜底）持有对外 `surface` 发言权与全局 `plan_anchor` 锚定权；后台子 Worker 专注取证并将成果写入黑板或工作区，彻底杜绝多线程并发抢麦乱序与局部子计划篡改全局蓝图；简单问答单步 `surface(final)` 自动即完即释并保留主干快照。
+1. **「表显 1 步冲刺 + 隐式 1 步兜底」与私有草稿局部 GC**
+   - **默认 One-Shot 冲刺纪律**：默认物理步数为 `2`，但首步信封向模型表显 `maxSteps: 1`，彻底根除模型首步空转清嗓子——无需外部工具时 1 步即完即释；调用 1 次外部工具时自动滑入隐式兜底步读取回执交卷，单探针在 1 个节点内闭环。父 Fiber 亦可在 `spawn({ maxSteps })` 中为重活子任务显式特批多步额度。
+   - **私有草稿即焚**：在私有 `messages[]` 草稿本中运行原生 `tool_calls`（全程 100% 保持历史前缀不变，满血命中 Prefix KV Cache）；一旦使命完结释放，**私有草稿当场清空 GC**，只把提纯结论留在公共黑板。
+2. **真·无主从对等发言权与洗髓传位**
+   - `spawn` 是 0ms 立即返回的异步系统调用：父 Fiber 派出子 Fiber 后可继续并行推进，也可直接 `die()` 退场将话筒交给后人。
+   - **无血统皇位（Peer-to-Peer）**：废除固定主从血统，仅处于活跃父节点或 `pendingJoins` 汇聚等待下的后台探针（或 `silent: true`）自动静音防乱序抢麦；一旦前任纤程释放退场（未挂 `joinFibers`），存活后继纤程自动获得完整 `surface` 发言权与 `plan_anchor` 锚定权，下一轮对话自动按**最后实际发言快照（`lastSurfacedFiberId`）**无缝续接。
 3. **零挂起态：即完即释 + 限量冻结快照池（LRU）+ 四大时机按需 `fork`**
    - 内核**彻底摒弃 `sleep / wake` 阻塞挂起态**——Fiber 只有「正在跑」与「已释放」两种纯净状态，从根源消灭线程池父等子死锁、假活跃不静默、定时诈尸与后台监工堆积。
    - 已释放的关键 Fiber 自动将冻结的 `messages[]` 前缀存入限量 LRU 快照池（`releasedPool`，一次性探针可通过 `die({ keepSnapshot: false })` 直接丢弃），零槽位占用、零定时器开销，并在四大时机按需 **`fork`（`FIBER_FORK`）**：
      - **汇聚续接（`join_completed`）**：父 Fiber 派生子分支后调用 `die({ joinFibers })` 当场释放让槽；待子分支全部完结后，内核自动克隆父快照前缀并追加子分支结果生成汇总 Fiber。
      - **多轮对话续接（`user_continuation`）**：需要人类确认/反馈时直接 `surface + die` 进入真正的 `ENGINE_QUIESCENT`；下一轮用户输入到来时自动 `fork` 上一主干快照（100% 命中 Prefix KV Cache，单主线零重复总结）。
      - **共享前缀并发分叉（`explicit_fork`）**：任意运行中 Fiber 可调用 `fork({ fromFiberId, focusPrompt })` 从已释放快照分叉出多条并行分支，共享前缀缓存且草稿彼此隔离。
-     - **步数上限自动接力与超长换血（`step_limit_relay` & Compaction）**：触及单纤程 `maxSteps` 未完结时自动派生接力 Fiber 防长任务断头；累计上下文超过水位线（`maxForkContextChars`）时自动切换为黑板轻装换血防上下文腐烂。
+     - **主动自 Fork 重置步数与超长换血（`self_fork` & Compaction）**：彻底摒弃后台盲目被动续命；当纤程在兜底步判断草稿干净、仍需继续深挖时，主动调用 `fork({ focusPrompt })`（省略 `fromFiberId` 即自 Fork 并自动释放自身，同时无缝移交父级 `pendingJoins` 等待契约）；若试错草稿已乱则 `write_board + spawn + die({ keepSnapshot: false })` 洗髓传位给满血后人；累计上下文超过水位线（`maxForkContextChars`）时自动切换黑板轻装换血。
 4. **保 KV Cache 的「黑板增量尾注」与步间 `Epoch` 写护栏**
    - **潜意识代谢黑板（`Blackboard`）**：支持指数时间半衰期衰减、免衰减长程蓝图 `plan_anchor`、`supersedes` 显式废止、`surface_log` / `system_error` 自动留痕与 `exportState / importState` 快照持久化。
    - **增量尾注（Tail Delta）**：活着的 Fiber 推进下一步前，内核通过单调 `writeSeq` 游标仅将兄弟分支新写入的黑板条目与用户新插话追加在消息末尾，绝不篡改历史前缀。
@@ -43,7 +43,7 @@
      - `AnthropicMessagesProvider`（`anthropic`：`/v1/messages`，自动合并连续 `tool_result` 并无损回传 `thinking` + `signature` 块）
      - `GeminiProvider`（`gemini`：`:generateContent` / `:streamGenerateContent?alt=sse`，自动清洗 Schema 并无损回传 `thoughtSignature`）
      - 以及统一工厂 `createLLMProvider({ protocol, reasoningEffort, stream })`。
-   - **跨协议 `reasoningEffort`（`none | minimal | low | medium | high | xhigh`）**：自动映射为 OpenAI `reasoning_effort`、Responses `reasoning.effort`、Anthropic `thinking.budget_tokens`（自动抬升 `max_tokens` 并规避 `temperature` 冲突）及 Gemini 2.5 `thinkingBudget` / Gemini 3 `thinkingLevel`。
+   - **跨协议 `reasoningEffort`（默认 `off` + `low | medium | high | xhigh | max` + `More reasoning...` 自定义透传）**：未配置或设为 `off` 时绝不暗塞推理字段；启用时原样直通 OpenAI Chat `reasoning_effort`、Responses `reasoning.effort`，并精准映射 Anthropic `thinking.budget_tokens`（`max` 达 `32000` 并支持数字预算直传）及 Gemini 2.5 `thinkingBudget`（`max` 达 `32768`）/ Gemini 3 `thinkingLevel`，不支持档位直接显式报错绝不暗箱降级。
    - **全双工认知流式传输（`engine.onStream`）**：不仅实时透传 `reasoning` 思考链与直接回复 `text` Token，还能从流式 `surface` 工具 JSON 参数中增量解码 `surface_preview` 实时上屏，点击 `⏹ 掐断` 毫秒级截断在途流。
 
 ---
@@ -92,7 +92,7 @@ npm run server
 npm test
 ```
 
-串行执行 ESM SDK 编译（`dist/`）、TypeScript 类型检查、`public/app.js` 语法检查、`demo:mock` 全景剧本（10/10）与 `test:v2` 核心验证集（76/76），共 **86/86 项检查**。
+串行执行 ESM SDK 编译（`dist/`）、TypeScript 类型检查、`public/app.js` 语法检查、`demo:mock` 全景剧本（10/10）与 `test:v2` 核心验证集（83/83），共 **93/93 项检查**。
 
 ---
 

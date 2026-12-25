@@ -4,7 +4,7 @@ export { SurfaceGate, bigramDiceSimilarity } from './gate.js';
 export { ResonanceEngine } from './resonance.js';
 export { ToolRegistry, canonicalizeArgs, clampTimeScale, InMemoryWorkspace, createLiveDemoTools } from './tools.js';
 export type { LiveDemoToolsOptions } from './tools.js';
-export { OpenAICompatProvider, OpenAIResponsesProvider, AnthropicMessagesProvider, GeminiProvider, createLLMProvider, resolveLLMConfigFromEnv, MockScenarioProvider } from './llm.js';
+export { OpenAICompatProvider, OpenAIResponsesProvider, AnthropicMessagesProvider, GeminiProvider, createLLMProvider, resolveLLMConfigFromEnv, parseReasoningEffort, PRESET_REASONING_EFFORTS, MockScenarioProvider } from './llm.js';
 export { createFluxServer, loadDotEnv } from './server.js';
 export type * from './types.js';
 export type { AssetKind, AssetRef, ContentPart, ToolExecutionResult, UserInputOptions } from './types.js';

@@ -1,10 +1,10 @@
 # flux-mind
 
-[![Version](https://img.shields.io/badge/version-2.2.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-86%2F86_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
+[![Version](https://img.shields.io/badge/version-2.3.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-93%2F93_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
 
 [简体中文](./README.md) | **English**
 
-> An agent runtime microkernel for TypeScript and Node.js (v2.2.0). Fibers run for 1..N steps, execute concurrently with their children, and release their slots on completion. The engine can fork frozen snapshots on demand, stream reasoning over four native protocols, and accept input or stop a run while inference is in flight.
+> A peer-to-peer agent runtime microkernel for TypeScript and Node.js (v2.3.0). Fibers sprint under an advertised 1-step action budget with an implicit fallback settlement step, actively self-fork or hand off cleanly on release, stream reasoning across four native protocols, and accept mid-flight steering without blocking.
 
 `flux-mind` is domain-agnostic. The host agent framework supplies all external tools, including filesystem access and application-specific operations. **Flux-Mind Studio DevTools** is a visual debugger that attaches to a running engine and requires no bundler.
 
@@ -14,14 +14,14 @@
 
 A long-lived agent loop can block input while the parent awaits a child. As logs accumulate, they crowd useful context out of the prompt. Discarding the entire history after each step breaks Prefix KV Cache reuse and loses the reasoning that connects a tool result to the next decision.
 
-`flux-mind v2.2` uses a single execution model for both one-shot probes and multi-step work. Each **elastic-lifespan Fiber** runs on the model's native `messages[]` and `tool_calls`.
+`flux-mind v2.3` uses a peer-to-peer execution model built on native `messages[]` and `tool_calls`.
 
-1. **Elastic lifetimes (`1..N` steps) and local scratchpad GC**
-   - **One step for probes, short answers, and routing.** A Fiber can reply directly or call `die` in its first turn. The scheduler releases it immediately, leaving no resident worker.
-   - **Multiple steps for deeper reasoning.** A worker can issue successive `tool_calls` from a private `messages[]` scratchpad. The entire history prefix stays unchanged across steps so the provider can reuse the full cached prefix. When the worker finishes its subgoal and calls `die` or reaches `maxSteps`, the engine releases the live scratchpad for garbage collection. Only distilled findings go on the shared Blackboard.
-2. **Non-blocking `spawn` (0ms wait)**
-   - `spawn` returns immediately. The parent keeps its slot and continues its own work while the child runs alongside it in the same concurrency pool. Neither branch has to finish before the other can make progress.
-   - **Speaker and control-plane isolation.** Only mainline coordinator Fibers (plus transient `steering` acknowledgments and single-step quiescence synthesis) hold `surface` speaking rights and `plan_anchor` ownership. Background worker Fibers focus on evidence gathering and write results to the Blackboard or virtual workspace, eliminating out-of-order multi-worker chat races and sub-plan overwrites. Single-step `final` replies release immediately while preserving the mainline snapshot.
+1. **Advertised 1-step sprint + implicit fallback step, with local scratchpad GC**
+   - **One-shot discipline by default.** The default physical limit is `2` steps, while the step-1 envelope advertises `maxSteps: 1` so models act immediately instead of wasting step 1 clearing their throat. Tool-free answers and dispatches finish in 1 step; a single external tool call automatically enters the implicit fallback settlement step to read `tool_result` and close cleanly within one node. Parents can still grant higher explicit `maxSteps` via `spawn({ maxSteps })` for heavy workers.
+   - **Private scratchpad GC.** While running, historical prefixes remain byte-identical for Prefix KV Cache reuse; upon release, the live scratchpad is cleared immediately and only distilled findings remain on the shared Blackboard.
+2. **Peer-to-peer speaking rights and clean handoff**
+   - `spawn` returns in 0ms. A parent can keep running alongside children, wait via `die({ joinFibers })`, or release immediately with `die()` to hand off the floor.
+   - **No rigid royal lineage.** Any Fiber is eligible to speak (`surface`) and anchor plans unless it is currently supervised by an active parent, awaited by an active `PendingJoin`, or spawned with `silent: true`. When a speaker releases without `joinFibers`, surviving successors naturally take over speaking rights, and subsequent user turns automatically fork the **last Fiber that actually surfaced to the user (`lastSurfacedFiberId`)**.
 3. **Zero suspended state, a bounded LRU snapshot archive, and on-demand `fork`**
    - A Fiber is either running or released. Eliminating `sleep` and `wake` prevents parents from tying up every slot while waiting for children. Idle workers cannot keep the engine from reaching quiescence, and there are no wake-up timers or background supervisors to accumulate.
    - On release, the engine archives the frozen `messages[]` prefix in `releasedPool`. This bounded archive evicts the least recently used snapshots. Snapshots consume no execution slots and need no timers. One-shot probes can opt out with `die({ keepSnapshot: false })`.
@@ -29,7 +29,7 @@ A long-lived agent loop can block input while the parent awaits a child. As logs
      - **Join completion (`join_completed`).** After spawning children, the parent calls `die({ joinFibers })` to free its slot immediately. Once all children finish, the engine clones the parent's frozen prefix and appends their results. A new Fiber synthesizes the answer.
      - **Conversation continuation (`user_continuation`).** A Fiber that needs confirmation or feedback can call `surface` followed by `die`, allowing the engine to reach `ENGINE_QUIESCENT`. The next user turn automatically forks the latest mainline snapshot. The full prefix remains eligible for KV cache reuse, and the conversation continues without repeated summaries.
      - **Parallel branches from a shared prefix (`explicit_fork`).** Any running Fiber can call `fork({ fromFiberId, focusPrompt })` to branch from a released Fiber's snapshot. Parallel branches share the cached prefix and maintain independent scratchpads.
-     - **Step-limit relay (`step_limit_relay`) and context compaction.** If a Fiber reaches `maxSteps` with work outstanding, the engine automatically starts a successor. When the accumulated context exceeds `maxForkContextChars`, the engine rebuilds a compact context from the Blackboard to keep long tasks manageable.
+     - **Active self-fork (`self_fork`) and context compaction.** Passive runaway auto-relays are removed. When a Fiber needs more steps with its clean draft, it actively calls `fork({ focusPrompt })` (omitting `fromFiberId` forks itself, resets steps, releases the old Fiber, and transfers any parent `pendingJoins` registration to the successor); if its draft is polluted, it distills lessons via `write_board` and calls `spawn + die({ keepSnapshot: false })` for a clean-slate handoff. When accumulated context exceeds `maxForkContextChars`, forks automatically compact through the Blackboard.
 4. **Prefix KV Cache preservation and the mid-flight `Epoch` write guard**
    - **Metabolic `Blackboard`.** Entries decay exponentially according to a half-life. A `plan_anchor` preserves long-term plans without decay, and `supersedes` explicitly retires earlier entries. The board automatically records `surface_log` and `system_error` entries. Use `exportState` and `importState` to persist and restore snapshots.
    - **Tail deltas.** Before each subsequent step, the engine uses a monotonic `writeSeq` cursor to identify new entries from sibling Fibers. It appends those entries and any new user input to the message tail, leaving the historical prefix intact.
@@ -43,7 +43,7 @@ A long-lived agent loop can block input while the parent awaits a child. As logs
      - `OpenAIResponsesProvider` (`openai-responses`) calls `/responses`.
      - `AnthropicMessagesProvider` (`anthropic`) calls `/v1/messages`, merges consecutive `tool_result` blocks, and round-trips `thinking` blocks and their `signature` values intact.
      - `GeminiProvider` (`gemini`) calls `:generateContent` or `:streamGenerateContent?alt=sse`, sanitizes schemas, and round-trips `thoughtSignature` unchanged.
-   - **Unified `reasoningEffort`.** The levels `none | minimal | low | medium | high | xhigh` map to OpenAI Chat `reasoning_effort`, Responses `reasoning.effort`, Anthropic `thinking.budget_tokens`, Gemini 2.5 `thinkingBudget`, or Gemini 3 `thinkingLevel`. For Anthropic, the adapter also raises `max_tokens` as needed and avoids conflicting `temperature` settings.
+   - **Unified `reasoningEffort` (`off` default + `low | medium | high | xhigh | max` + custom `More reasoning...`).** Defaults to `off` (omitting all reasoning fields on wire). Active tiers pass straight through to OpenAI Chat `reasoning_effort` and Responses `reasoning.effort`, and map to Anthropic `thinking.budget_tokens` (up to `32000` for `max`, or custom numeric budgets) and Gemini 2.5 `thinkingBudget` (`32768` for `max` or custom numeric budgets) / Gemini 3 `thinkingLevel`, failing explicitly on unsupported values without silent downgrades.
    - **Full-duplex streaming (`engine.onStream`).** The engine forwards `reasoning` and direct reply `text` deltas as they arrive. It also incrementally decodes the JSON arguments of a streaming `surface` call, emitting `surface_preview` deltas for display before the call completes. Click `⏹ 掐断` to cut off the active stream within milliseconds.
 
 ---
@@ -93,7 +93,7 @@ Open [Flux-Mind Studio](http://localhost:3210/) and choose a mode.
 npm test
 ```
 
-The command builds the ESM SDK in `dist/`, runs the TypeScript type checker, checks the syntax of `public/app.js`, then runs the `demo:mock` walkthrough (10/10) and the `test:v2` core suite (76/76) in sequence. Together the two suites cover **86/86 checks** without external network calls.
+The command builds the ESM SDK in `dist/`, runs the TypeScript type checker, checks the syntax of `public/app.js`, then runs the `demo:mock` walkthrough (10/10) and the `test:v2` core suite (83/83) in sequence. Together the two suites cover **93/93 checks** without external network calls.
 
 ---
 

@@ -14,7 +14,7 @@ export type BlackboardEntryType =
 
 export type AssetKind = 'image' | 'audio' | 'file';
 export type LLMProtocol = 'openai-chat' | 'openai-responses' | 'anthropic' | 'gemini';
-export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+export type ReasoningEffort = 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | (string & {});
 export interface LLMStreamDelta { kind: 'text' | 'reasoning' | 'tool_args'; delta: string; toolCallIndex?: number; toolCallId?: string; toolName?: string }
 export interface FiberStreamEvent { thoughtId: string; parentId: string | null; role?: string; epoch: number; step: number; kind: 'text' | 'reasoning' | 'surface_preview' | 'done'; delta: string }
 
@@ -80,7 +80,7 @@ export interface BlackboardWriteInput {
 }
 
 export type FiberStatus = 'queued' | 'running' | 'waiting_tool' | 'dead' | 'stopped' | 'evicted';
-export type ForkReason = 'join_completed' | 'user_continuation' | 'explicit_fork' | 'step_limit_relay';
+export type ForkReason = 'join_completed' | 'user_continuation' | 'explicit_fork' | 'self_fork' | 'step_limit_relay';
 
 export interface ActiveSiblingInfo {
   id: string;

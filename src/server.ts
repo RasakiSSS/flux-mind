@@ -297,7 +297,8 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
       const payload = {
         liveAvailable: hasLiveApiKey(),
         defaultProtocol: defaults.protocol,
-        defaultReasoningEffort: defaults.reasoningEffort ?? '',
+        defaultReasoningEffort: defaults.reasoningEffort ?? 'off',
+        reasoningEfforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
         defaultStream: defaults.stream,
         protocols,
         defaultModel: defaults.model.trim(),
@@ -504,7 +505,8 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
 
       if ((msg.protocol !== undefined && !protocols.includes(msg.protocol)) ||
           (msg.model !== undefined && typeof msg.model !== 'string') ||
-          (msg.reasoningEffort !== undefined && !parseReasoningEffort(msg.reasoningEffort)) ||
+          (msg.reasoningEffort !== undefined && (typeof msg.reasoningEffort !== 'string' ||
+            (msg.reasoningEffort.trim() !== '' && !parseReasoningEffort(msg.reasoningEffort)))) ||
           (msg.sandboxTools !== undefined && typeof msg.sandboxTools !== 'boolean') ||
           (msg.stream !== undefined && typeof msg.stream !== 'boolean')) {
         sendTo(ws, { type: 'error', message: 'Invalid protocol, model, reasoningEffort, sandboxTools or stream.' });

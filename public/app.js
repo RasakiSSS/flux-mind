@@ -1,4 +1,5 @@
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const PRESET_REASONING_EFFORTS = ['off', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 const MODE_PRESETS = {
   mock: {
@@ -59,6 +60,7 @@ const el = {
   protocolSelect: document.getElementById('protocol-select'),
   reasoningWrap: document.getElementById('reasoning-wrap'),
   reasoningSelect: document.getElementById('reasoning-select'),
+  reasoningCustomInput: document.getElementById('reasoning-custom-input'),
   budgetWrap: document.getElementById('budget-wrap'),
   budgetSelect: document.getElementById('budget-select'),
   streamWrap: document.getElementById('stream-wrap'),
@@ -139,7 +141,7 @@ const state = {
     liveAvailable: false,
     defaultProtocol: 'openai-chat',
     defaultModel: 'gpt-4o-mini',
-    defaultReasoningEffort: '',
+    defaultReasoningEffort: 'off',
     defaultStream: true,
     defaultSandboxTools: true,
     defaultTimeScale: 6,
@@ -148,7 +150,8 @@ const state = {
   scenario: 's2',
   timeScale: 6,
   liveProtocol: 'openai-chat',
-  liveReasoningEffort: '',
+  liveReasoningEffort: 'off',
+  customReasoningEffort: '',
   liveStream: true,
   liveSandboxTools: true,
   liveBudget: 'unlimited',
@@ -519,6 +522,24 @@ function resetSessionVisuals() {
   scheduleDagRender();
 }
 
+function syncReasoningUi(rawVal) {
+  const clean = String(rawVal ?? '').trim() || 'off';
+  const lower = clean.toLowerCase();
+  if (PRESET_REASONING_EFFORTS.includes(lower)) {
+    state.liveReasoningEffort = lower;
+    if (el.reasoningSelect) el.reasoningSelect.value = lower;
+    el.reasoningCustomInput?.classList.add('hidden');
+  } else {
+    state.liveReasoningEffort = clean;
+    state.customReasoningEffort = clean;
+    if (el.reasoningSelect) el.reasoningSelect.value = '__more__';
+    if (el.reasoningCustomInput) {
+      el.reasoningCustomInput.value = clean;
+      el.reasoningCustomInput.classList.remove('hidden');
+    }
+  }
+}
+
 // ==================== Config & WebSocket ====================
 async function loadServerConfig() {
   try {
@@ -533,9 +554,9 @@ async function loadServerConfig() {
       if (el.protocolSelect) el.protocolSelect.value = cfg.defaultProtocol;
     }
     if (typeof cfg.defaultReasoningEffort === 'string') {
-      state.config.defaultReasoningEffort = cfg.defaultReasoningEffort;
-      state.liveReasoningEffort = cfg.defaultReasoningEffort;
-      if (el.reasoningSelect) el.reasoningSelect.value = cfg.defaultReasoningEffort;
+      const normalized = cfg.defaultReasoningEffort.trim() || 'off';
+      state.config.defaultReasoningEffort = normalized;
+      syncReasoningUi(normalized);
     }
     if (typeof cfg.defaultStream === 'boolean') {
       state.config.defaultStream = cfg.defaultStream;
@@ -1155,7 +1176,8 @@ function ingestTraceEvent(event, deferRender = false) {
         join_completed: '🧬 汇聚续接 FIBER_FORK',
         user_continuation: '🧬 多轮续接 FIBER_FORK',
         explicit_fork: '🧬 共享前缀分叉 FIBER_FORK',
-        step_limit_relay: '🧬 步数上限接力 FIBER_FORK',
+        self_fork: '🧬 主动自Fork续步 FIBER_FORK',
+        step_limit_relay: '🧬 步数接力 FIBER_FORK',
       };
       addChatItem(
         `fork_${event.elapsedMs}_${childId}_${fromId}`,
@@ -1502,7 +1524,7 @@ function applyTraceToGraph(event) {
     const existing = g.nodes.get(childId);
     const minCol = srcNode ? srcNode.col + 1 : 1;
     const targetCol =
-      reason === 'join_completed' || reason === 'step_limit_relay'
+      reason === 'join_completed' || reason === 'self_fork' || reason === 'step_limit_relay'
         ? Math.max(existing?.col ?? 0, minCol, getMaxGraphCol())
         : Math.max(existing?.col ?? 0, minCol);
 
@@ -1526,6 +1548,7 @@ function applyTraceToGraph(event) {
       const forkLabelMap = {
         join_completed: compacted ? '🧬 汇聚换血' : '🧬 汇聚Fork',
         user_continuation: compacted ? '🧬 续接换血' : '🧬 续接Fork',
+        self_fork: compacted ? '🧬 自Fork换血' : '🧬 自Fork续步',
         step_limit_relay: compacted ? '🧬 接力换血' : '🧬 接力Fork',
         explicit_fork: compacted ? '🧬 分叉换血' : '🧬 前缀Fork',
       };
@@ -2536,7 +2559,8 @@ function renderInspector(nodeId) {
       join_completed: '子分支汇聚续接 (join_completed)',
       user_continuation: '静默多轮续接 (user_continuation)',
       explicit_fork: '显式共享前缀分叉 (explicit_fork)',
-      step_limit_relay: '步数上限自动接力 (step_limit_relay)',
+      self_fork: '主动自Fork重置步数 (self_fork)',
+      step_limit_relay: '步数上限接力 (step_limit_relay)',
     };
     const lineageParts = [];
     if (node.forkedFromId) {
@@ -2993,7 +3017,7 @@ function startNewSession(promptText) {
     ...(state.mode === 'live'
       ? {
           protocol: state.liveProtocol,
-          ...(state.liveReasoningEffort ? { reasoningEffort: state.liveReasoningEffort } : {}),
+          reasoningEffort: state.liveReasoningEffort || 'off',
           stream: state.liveStream,
           sandboxTools: state.liveSandboxTools,
         }
@@ -3092,7 +3116,7 @@ function bindUiEvents() {
     setLiveHudControlsVisible(true);
     applyModePresets('live');
     const budgetLabel = state.liveBudget === 'unlimited' ? '∞ 无限能量' : `预算 ${state.liveBudget}`;
-    const effortLabel = state.liveReasoningEffort ? ` · 思考:${state.liveReasoningEffort}` : '';
+    const effortLabel = ` · 思考:${state.liveReasoningEffort || 'off'}`;
     showToast(
       `已切换至 Live 模式（协议：${state.liveProtocol} · 模型：${state.config.defaultModel}${effortLabel} · ${budgetLabel}）`,
       2800
@@ -3105,10 +3129,43 @@ function bindUiEvents() {
   });
 
   el.reasoningSelect?.addEventListener('change', () => {
-    state.liveReasoningEffort = el.reasoningSelect.value || '';
-    const label = state.liveReasoningEffort || '默认 (由模型决定)';
-    showToast(`Live 推理思考强度已设为 ${label}（将在「新一轮」启动会话时生效）`, 2400);
+    const val = el.reasoningSelect.value || 'off';
+    if (val === '__more__') {
+      el.reasoningCustomInput?.classList.remove('hidden');
+      if (state.customReasoningEffort && el.reasoningCustomInput) {
+        el.reasoningCustomInput.value = state.customReasoningEffort;
+        state.liveReasoningEffort = state.customReasoningEffort;
+      } else {
+        state.liveReasoningEffort = 'off';
+      }
+      el.reasoningCustomInput?.focus();
+      showToast('请输入自定义思考档位或 Token 预算（如 minimal / ultra / 24576），将在「新一轮」生效', 2800);
+      return;
+    }
+    el.reasoningCustomInput?.classList.add('hidden');
+    state.liveReasoningEffort = val;
+    showToast(`Live 推理思考档位已设为 ${val}（将在「新一轮」启动会话时生效）`, 2400);
   });
+
+  const applyCustomReasoningInput = (notify = false) => {
+    const raw = (el.reasoningCustomInput?.value || '').trim();
+    if (!raw) {
+      state.customReasoningEffort = '';
+      state.liveReasoningEffort = 'off';
+      if (notify) showToast('自定义思考档位为空，已回退为 off', 2200);
+      return;
+    }
+    if (!/^[a-zA-Z0-9._-]{1,64}$/.test(raw)) {
+      if (notify) showToast('自定义思考档位仅允许字母、数字、点、下划线与连字符（1~64 字符）', 2800);
+      return;
+    }
+    state.customReasoningEffort = raw;
+    state.liveReasoningEffort = raw;
+    if (notify) showToast(`自定义推理思考档位已设为 ${raw}（直通透传，不做暗箱降级）`, 2400);
+  };
+
+  el.reasoningCustomInput?.addEventListener('input', () => applyCustomReasoningInput(false));
+  el.reasoningCustomInput?.addEventListener('change', () => applyCustomReasoningInput(true));
 
   el.toggleStream?.addEventListener('change', () => {
     state.liveStream = Boolean(el.toggleStream.checked);

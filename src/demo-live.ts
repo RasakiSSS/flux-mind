@@ -41,7 +41,7 @@ function createEngine() {
 }
 
 let engine = createEngine();
-console.log('flux-mind v2.2.0   /status  /board  /docs  /stop  /new  /exit');
+console.log('flux-mind v2.3.0   /status  /board  /docs  /stop  /new  /exit');
 const rl = createInterface({ input: process.stdin, output: process.stdout });
 try {
   for await (const line of rl) {

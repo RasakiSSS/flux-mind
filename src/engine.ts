@@ -381,7 +381,11 @@ interface FiberRuntimeState {
   remainingEnergy: number;
   startedAt: number;
   preseededFromArchive?: boolean;
-  isMainline?: boolean;
+  hasSurfaced?: boolean;
+  silent?: boolean;
+  releasingWithoutJoin?: boolean;
+  advertisedOneShot?: boolean;
+  pendingSelfFork?: { focusPrompt: string; role?: string; contextTags: string[]; customMaxSteps?: number; energy: number };
   keepSnapshot?: boolean;
   joinFibers?: string[];
   forkPrompt?: string;
@@ -398,7 +402,6 @@ interface ArchivedFiberRecord extends ArchivedFiberInfo {
 interface PendingJoinRecord extends PendingJoinInfo {
   packet: ThoughtPacket;
   energy: number;
-  sourceMainline: boolean;
 }
 
 type Args = Record<string, unknown>;
@@ -468,9 +471,9 @@ const syscalls = [
     supersedesPrevious: { type: 'boolean' }, confidence: numeric, tags: list, assets: assetSchema,
   }, ['message']),
   syscall('spawn', 'Launch an independent child in parallel. Returns its ID.', {
-    focusPrompt: string, role: string, contextTags: list, maxSteps: { type: 'integer' }, energy: numeric,
+    focusPrompt: string, role: string, contextTags: list, maxSteps: { type: 'integer' }, energy: numeric, silent: { type: 'boolean' },
   }, ['focusPrompt']),
-  syscall('fork', 'Fork a branch from a released fiber.', { fromFiberId: string, focusPrompt: string, role: string, contextTags: list, maxSteps: { type: 'integer' }, energy: numeric }, ['fromFiberId', 'focusPrompt']),
+  syscall('fork', 'Fork from a released fiber snapshot, or omit fromFiberId (or pass your own ID) to actively self-fork, reset steps, and release this fiber.', { fromFiberId: string, focusPrompt: string, role: string, contextTags: list, maxSteps: { type: 'integer' }, energy: numeric }, ['focusPrompt']),
   syscall('die', 'Release this fiber, optionally waiting for children through a join continuation.', { summary: string, joinFibers: list, forkPrompt: string, keepSnapshot: { type: 'boolean' } }),
 ];
 
@@ -513,12 +516,14 @@ export class FluxEngine {
   private stopped = false;
   private readonly stoppedEpochs = new Set<number>();
   private readonly defaultMaxSteps: number;
+  private readonly implicitGraceMode: boolean;
   private readonly maxArchivedFibers: number;
   private readonly maxForkContextChars: number;
   private readonly maxAutoRelays: number;
   private readonly releasedPool = new Map<string, ArchivedFiberRecord>();
   private readonly pendingJoins = new Map<string, PendingJoinRecord>();
-  private latestMainlineFiberId: string | null = null;
+  private readonly fiberSuccessors = new Map<string, string[]>();
+  private lastSurfacedFiberId: string | null = null;
   private relayDepth = 0;
   private readonly queue: FiberRuntimeState[] = [];
   private readonly active = new Map<string, FiberRuntimeState>();
@@ -574,10 +579,11 @@ export class FluxEngine {
   constructor(options: FluxEngineOptions) {
     this.provider = options.provider;
     this.tools = options.tools ?? new ToolRegistry();
-    this.defaultMaxSteps = Math.max(1, Math.floor(numberOr(options.defaultMaxSteps, 12)));
+    this.defaultMaxSteps = Math.max(1, Math.floor(numberOr(options.defaultMaxSteps, 2)));
+    this.implicitGraceMode = options.defaultMaxSteps === undefined;
     this.maxArchivedFibers = Math.max(0, Math.floor(numberOr(options.maxArchivedFibers, 16)));
     this.maxForkContextChars = Math.max(1000, Math.floor(numberOr(options.maxForkContextChars, 48000)));
-    this.maxAutoRelays = Math.max(0, Math.floor(numberOr(options.maxAutoRelays, 8)));
+    this.maxAutoRelays = Math.max(0, Math.floor(numberOr(options.maxAutoRelays, 16)));
     this.cThink = options.cThink ?? 10;
     this.eMin = options.eMin ?? 10;
     this.maxConcurrency = Math.max(1, Math.floor(numberOr(options.maxConcurrency, 4)));
@@ -823,7 +829,7 @@ export class FluxEngine {
       isStopped: this.stopped,
       activeThoughts: Array.from(this.active.values(), f => structuredClone(f.packet)),
       archivedFibers: Array.from(this.releasedPool.values(), ({ frozenMessages: _messages, packet: _packet, lastSeenBoardSeq: _seq, ...info }) => ({ ...info })),
-      pendingJoins: Array.from(this.pendingJoins.values(), ({ packet: _packet, energy: _energy, sourceMainline: _mainline, ...info }) => ({ ...info })),
+      pendingJoins: Array.from(this.pendingJoins.values(), ({ packet: _packet, energy: _energy, ...info }) => ({ ...info })),
       queuedThoughts: this.queue.map(q => structuredClone(q.packet)),
       inFlightTools: this.toolRunner.getInFlightTools(),
       energyLedger: this.getEnergyLedger(),
@@ -1169,7 +1175,9 @@ export class FluxEngine {
 
     const focusPrompt = cleanText;
     this.relayDepth = 0;
-    const archived = wasQuiescent && this.latestMainlineFiberId ? this.releasedPool.get(this.latestMainlineFiberId) : undefined;
+    const archived = wasQuiescent
+      ? (this.lastSurfacedFiberId ? this.releasedPool.get(this.lastSurfacedFiberId) : undefined) ?? [...this.releasedPool.values()].at(-1)
+      : undefined;
     const packet = this.createThoughtPacket({ role: wasQuiescent ? 'coordinator' : 'steering', parentId: null,
       rootIntentId: this.currentRootIntentId, enqueuedEpoch: newEpoch, baseEpoch: newEpoch, energy: grantedEnergy,
       focusPrompt, contextTags: wasQuiescent ? ['user_impulse', 'continuation'] : ['user_impulse', 'steering'],
@@ -1180,7 +1188,8 @@ export class FluxEngine {
     const state: FiberRuntimeState = { packet, messages: archived && !compacted ? structuredClone(archived.frozenMessages) : [],
       lastSeenBoardSeq: archived && !compacted ? archived.lastSeenBoardSeq : 0,
       preseededFromArchive: !!archived && !compacted, childrenIds: [], stepsExecuted: 0,
-      remainingEnergy: grantedEnergy, startedAt: 0, isMainline: wasQuiescent, keepSnapshot: wasQuiescent,
+      remainingEnergy: grantedEnergy, startedAt: 0, keepSnapshot: wasQuiescent,
+      advertisedOneShot: this.implicitGraceMode && packet.maxSteps === 2,
       ...(extracted.mediaParts.length ? { initialMediaParts: structuredClone(extracted.mediaParts) } : {}) };
     this.queue.push(state);
     this.recordTrace({
@@ -1411,7 +1420,8 @@ export class FluxEngine {
     const state: FiberRuntimeState = {
       packet, messages: [], lastSeenBoardSeq: 0, childrenIds: [],
       stepsExecuted: 0, remainingEnergy: packet.energy, startedAt: 0,
-      isMainline: packet.parentId === null && packet.role === 'coordinator', keepSnapshot: true,
+      keepSnapshot: true,
+      advertisedOneShot: this.implicitGraceMode && packet.maxSteps === 2,
       ...(initialMediaParts?.length ? { initialMediaParts: structuredClone(initialMediaParts) } : {}),
     };
     this.queue.push(state);
@@ -1495,7 +1505,7 @@ export class FluxEngine {
         focusPrompt: x.packet.focusPrompt, runningMs: Date.now() - x.startedAt }));
       const envelopeJson = JSON.stringify({ thoughtId: p.id, forkedFromId: p.forkedFromId,
         forkReason: p.forkReason, focusPrompt: p.focusPrompt, observedEpoch: p.observedEpoch, step: 1,
-        maxSteps: p.maxSteps, energyMode: this.unlimitedEnergy ? 'unlimited' : 'finite',
+        maxSteps: f.advertisedOneShot ? 1 : p.maxSteps, energyMode: this.unlimitedEnergy ? 'unlimited' : 'finite',
         activeSiblings: p.activeSiblings, boardDelta: entries });
       f.messages.push({ role: 'user', content: f.initialMediaParts?.length
         ? [{ type: 'text', text: envelopeJson }, ...structuredClone(f.initialMediaParts)] : envelopeJson });
@@ -1517,7 +1527,7 @@ export class FluxEngine {
       { pinnedEntryIds: p.pinnedEntryIds });
     f.lastSeenBoardSeq = this.blackboard.getLatestWriteSeq();
     const envelopeJson = JSON.stringify({
-      thoughtId: p.id, ...p, energyMode: this.unlimitedEnergy ? 'unlimited' : 'finite',
+      thoughtId: p.id, ...p, maxSteps: f.advertisedOneShot ? 1 : p.maxSteps, energyMode: this.unlimitedEnergy ? 'unlimited' : 'finite',
       cThink: this.unlimitedEnergy ? 0 : this.cThink, eMin: this.eMin, blackboard,
     });
     f.messages.push({ role: 'user', content: f.initialMediaParts?.length
@@ -1537,7 +1547,7 @@ export class FluxEngine {
     if (entries.length || epoch > p.observedEpoch || finalStep) {
       f.messages.push({ role: 'user', content: JSON.stringify({
         observedEpoch: epoch, step: p.step, maxSteps: p.maxSteps, boardDelta: entries,
-        warning: finalStep ? 'Last step. Deliver findings and finish now.' : undefined,
+        warning: finalStep ? 'Final fallback step: deliver findings and die now, or actively call fork({ focusPrompt }) to reset steps and continue (or spawn + die to hand off cleanly); otherwise this fiber releases after this step.' : undefined,
       }) });
       p.baseEpoch = p.observedEpoch = epoch;
     }
@@ -1545,7 +1555,16 @@ export class FluxEngine {
   }
 
   private canFiberSurface(f: FiberRuntimeState): boolean {
-    return f.isMainline === true || f.packet.parentId === null || f.packet.parentId === 'resonance:quiescence_synthesis';
+    return !this.isSupervisedBackgroundWorker(f);
+  }
+
+  private isSupervisedBackgroundWorker(f: FiberRuntimeState): boolean {
+    const parentId = f.packet.parentId;
+    if (parentId === null || parentId === 'resonance:quiescence_synthesis') return false;
+    if (f.silent === true) return true;
+    for (const join of this.pendingJoins.values()) if (join.remainingFibers.includes(f.packet.id)) return true;
+    const parent = this.active.get(parentId) ?? this.queue.find(q => q.packet.id === parentId);
+    return !!parent && parent.releasingWithoutJoin !== true;
   }
 
   private async runStep(f: FiberRuntimeState, generation: number): Promise<void> {
@@ -1603,6 +1622,7 @@ export class FluxEngine {
       let surfacedAnyPass = false;
       let surfacedFinalPass = false;
       let spawnedOrForkedThisStep = false;
+      const spawnedThisStepIds: string[] = [];
       const synthesis = p.parentId === 'resonance:quiescence_synthesis';
       if (die && content.trim()) {
         if (speaker) this.surface(p, { message: content.trim(), urgency: 'final', reasoning });
@@ -1614,7 +1634,7 @@ export class FluxEngine {
         if (!current()) return '';
         switch (name) {
           case 'write_board': {
-            const result = this.writeBoard(p, args, f.isMainline);
+            const result = this.writeBoard(p, args, !this.isSupervisedBackgroundWorker(f));
             wrote ||= result.startsWith('Wrote ');
             return result;
           }
@@ -1631,6 +1651,7 @@ export class FluxEngine {
             }
             const result = this.surface(p, { ...args, reasoning });
             if (result.startsWith('Surfaced ')) {
+              f.hasSurfaced = true;
               surfacedAnyPass = true;
               surfacedFinalPass ||= result.endsWith('(final)');
             }
@@ -1639,15 +1660,22 @@ export class FluxEngine {
           case 'spawn':
           case 'fork':
             spawnedOrForkedThisStep = true;
-            return name === 'spawn' ? this.spawn(f, args) : this.fork(f, args);
+            if (name === 'spawn') {
+              const before = f.childrenIds.length;
+              const result = this.spawn(f, args);
+              if (f.childrenIds.length > before) spawnedThisStepIds.push(...f.childrenIds.slice(before));
+              return result;
+            }
+            return this.fork(f, args);
           case 'die':
             die = true;
             f.keepSnapshot = args.keepSnapshot !== false;
             f.joinFibers = p.role === 'steering' || blocked ? [] : strings(args.joinFibers).filter(id => id !== p.id);
             f.forkPrompt = str(args.forkPrompt);
+            f.releasingWithoutJoin = f.joinFibers.length === 0;
             if (f.joinFibers.length) f.keepSnapshot = true;
             if (!wrote && str(args.summary)) {
-              this.writeBoard(p, { entryType: 'conclusion', content: args.summary, tags: p.contextTags }, f.isMainline, true);
+              this.writeBoard(p, { entryType: 'conclusion', content: args.summary, tags: p.contextTags }, !this.isSupervisedBackgroundWorker(f), true);
               wrote = true;
             }
             return 'Finish requested';
@@ -1731,13 +1759,16 @@ export class FluxEngine {
       }
       if (!current()) return;
       this.release(f);
-      if (die) this.finish(f);
-      else if (p.step >= p.maxSteps) {
-        const canRelay = p.role !== 'steering' && (p.relayDepth ?? 0) < this.maxAutoRelays &&
-          (this.unlimitedEnergy || f.remainingEnergy >= this.eMin);
-        this.finish(f);
-        if (canRelay) this.triggerRelay(f);
+      if (blocked) f.pendingSelfFork = undefined;
+      if (die && !f.joinFibers?.length && spawnedThisStepIds.length) {
+        this.fiberSuccessors.set(p.id, [...spawnedThisStepIds]);
+        for (const join of this.pendingJoins.values()) {
+          const index = join.remainingFibers.indexOf(p.id);
+          if (index >= 0) join.remainingFibers.splice(index, 1, ...spawnedThisStepIds);
+        }
       }
+      if (f.pendingSelfFork && !this.stopped) this.completeSelfFork(f);
+      else if (die || p.step >= p.maxSteps) this.finish(f);
       else this.resume(f);
     } catch (error) {
       if (!current()) return;
@@ -1768,9 +1799,11 @@ export class FluxEngine {
     const archived = frozen.length > 0;
     const activePendingJoin = this.pendingJoins.get(p.id);
     if (archived) {
+      if (f.hasSurfaced) this.lastSurfacedFiberId = p.id;
       const record: ArchivedFiberRecord = { id: p.id, role: p.role, parentId: p.parentId, forkedFromId: p.forkedFromId,
-        isMainline: f.isMainline === true, epoch: p.observedEpoch, stepsExecuted: f.stepsExecuted,
-        messageCount: frozen.length, contextChars, releasedAt: Date.now(), frozenMessages: frozen,
+        isMainline: p.id === this.lastSurfacedFiberId || (this.lastSurfacedFiberId === null && p.parentId === null),
+        epoch: p.observedEpoch, stepsExecuted: f.stepsExecuted, messageCount: frozen.length, contextChars,
+        releasedAt: Date.now(), frozenMessages: frozen,
         lastSeenBoardSeq: f.lastSeenBoardSeq, packet: structuredClone(p) };
       this.releasedPool.delete(p.id); this.releasedPool.set(p.id, record);
       while (this.releasedPool.size > this.maxArchivedFibers) {
@@ -1778,10 +1811,10 @@ export class FluxEngine {
         if (f.joinFibers?.length) pinned.add(p.id);
         const first = [...this.releasedPool.keys()].find(id => !pinned.has(id)) ?? this.releasedPool.keys().next().value as string;
         const old = this.releasedPool.get(first)!; old.frozenMessages.length = 0; this.releasedPool.delete(first);
+        if (this.lastSurfacedFiberId === first) this.lastSurfacedFiberId = null;
         this.recordTrace({ type: 'FIBER_ARCHIVE_EVICT', epoch: this.blackboard.getEpoch(), thoughtId: first,
           summary: `evicted ${first} from released archive`, data: { evictedFiberId: first, reason: 'lru_capacity', maxArchivedFibers: this.maxArchivedFibers } });
       }
-      if (f.isMainline && p.status === 'dead') this.latestMainlineFiberId = p.id;
     }
     if (f.joinFibers?.length && p.role !== 'steering' && !this.stopped) {
       const joinFibers = [...new Set(f.joinFibers)];
@@ -1797,9 +1830,10 @@ export class FluxEngine {
       const pending: PendingJoinRecord = { sourceFiberId: p.id, joinFibers, remainingFibers: [...joinFibers],
         forkPrompt: f.forkPrompt, reservedEnergy,
         enqueuedEpoch: this.blackboard.getEpoch(), packet: structuredClone(p), energy: reservedEnergy,
-        sourceMainline: f.isMainline === true };
+        };
       f.remainingEnergy = 0;
-      const alive = joinFibers.filter(id => this.active.has(id) || this.queue.some(q => q.packet.id === id) || this.pendingJoins.has(id));
+      const trackedTargets = [...new Set(joinFibers.flatMap(id => this.resolveFiberSuccessors(id)))];
+      const alive = trackedTargets.filter(id => this.active.has(id) || this.queue.some(q => q.packet.id === id) || this.pendingJoins.has(id));
       if (alive.length) { pending.remainingFibers = alive; this.pendingJoins.set(p.id, pending); }
       else this.triggerJoinFork(pending);
       }
@@ -1815,6 +1849,36 @@ export class FluxEngine {
     this.notifyCompleted(p.id);
   }
 
+  private completeSelfFork(f: FiberRuntimeState): void {
+    const sf = f.pendingSelfFork;
+    if (!sf) return;
+    f.pendingSelfFork = undefined;
+    const p = f.packet;
+    const childPacket = this.createThoughtPacket({ role: sf.role, parentId: p.parentId, rootIntentId: p.rootIntentId,
+      enqueuedEpoch: this.blackboard.getEpoch(), baseEpoch: this.blackboard.getEpoch(), energy: sf.energy,
+      focusPrompt: sf.focusPrompt, contextTags: sf.contextTags, forkedFromId: p.id, forkReason: 'self_fork',
+      relayDepth: (p.relayDepth ?? 0) + 1 });
+    childPacket.maxSteps = sf.customMaxSteps ?? p.maxSteps;
+    for (const join of this.pendingJoins.values()) {
+      const index = join.remainingFibers.indexOf(p.id);
+      if (index >= 0) join.remainingFibers.splice(index, 1, childPacket.id);
+    }
+    this.fiberSuccessors.set(p.id, [childPacket.id]);
+    this.finish(f);
+    const archived = this.releasedPool.get(p.id);
+    const compacted = !archived || archived.contextChars > this.maxForkContextChars;
+    childPacket.compacted = compacted;
+    const child: FiberRuntimeState = { packet: childPacket,
+      messages: archived && !compacted ? structuredClone(archived.frozenMessages) : [],
+      lastSeenBoardSeq: archived && !compacted ? archived.lastSeenBoardSeq : 0,
+      preseededFromArchive: !!archived && !compacted, childrenIds: [], stepsExecuted: 0,
+      remainingEnergy: sf.energy, startedAt: 0, keepSnapshot: true, silent: f.silent };
+    this.queue.push(child);
+    this.trace(childPacket, 'THOUGHT_SPAWN', 'self-fork continuation from ' + p.id, { childId: childPacket.id, forkedFromId: p.id });
+    this.trace(childPacket, 'FIBER_FORK', 'self-fork continuation from ' + p.id, { childId: childPacket.id,
+      forkedFromId: p.id, forkReason: 'self_fork', inheritedMessages: child.messages.length, compacted });
+  }
+
   private resume(f: FiberRuntimeState): void {
     f.packet.step++;
     f.packet.energy = f.remainingEnergy;
@@ -1822,10 +1886,18 @@ export class FluxEngine {
     this.queue.push(f);
   }
 
+  private resolveFiberSuccessors(id: string, seen = new Set<string>()): string[] {
+    if (seen.has(id)) return [];
+    seen.add(id);
+    const next = this.fiberSuccessors.get(id);
+    return next?.length ? next.flatMap(target => this.resolveFiberSuccessors(target, seen)) : [id];
+  }
+
   private notifyCompleted(id?: string): void {
     for (const [key, pending] of this.pendingJoins) {
       pending.remainingFibers = pending.remainingFibers.filter(target => target !== id &&
-        (this.active.has(target) || this.queue.some(q => q.packet.id === target) || this.pendingJoins.has(target)));
+        (this.active.has(target) || this.queue.some(q => q.packet.id === target) || this.pendingJoins.has(target) ||
+          [...this.fiberSuccessors.values()].some(successors => successors.includes(target))));
       if (pending.remainingFibers.length === 0) {
         this.pendingJoins.delete(key);
         this.triggerJoinFork(pending);
@@ -1837,7 +1909,7 @@ export class FluxEngine {
     const archived = this.releasedPool.get(join.sourceFiberId);
     const compacted = !archived || archived.contextChars > this.maxForkContextChars;
     const prompt = join.forkPrompt || `Continue the released parent task after children ${join.joinFibers.join(', ')} completed. Synthesize their blackboard results.`;
-    const packet = this.createThoughtPacket({ role: join.sourceMainline ? 'coordinator' : join.packet.role,
+    const packet = this.createThoughtPacket({ role: join.packet.role,
       parentId: join.packet.parentId, rootIntentId: join.packet.rootIntentId,
       enqueuedEpoch: this.blackboard.getEpoch(), baseEpoch: this.blackboard.getEpoch(), energy: join.energy,
       focusPrompt: prompt, contextTags: join.packet.contextTags, forkedFromId: join.sourceFiberId,
@@ -1846,41 +1918,35 @@ export class FluxEngine {
     const f: FiberRuntimeState = { packet, messages: archived && !compacted ? structuredClone(archived.frozenMessages) : [],
       lastSeenBoardSeq: archived && !compacted ? archived.lastSeenBoardSeq : 0,
       preseededFromArchive: !!archived && !compacted, childrenIds: [], stepsExecuted: 0,
-      remainingEnergy: join.energy, startedAt: 0, isMainline: join.sourceMainline, keepSnapshot: true };
+      remainingEnergy: join.energy, startedAt: 0, keepSnapshot: true };
     this.queue.push(f);
-    if (join.sourceMainline) this.latestMainlineFiberId = null;
     this.trace(packet, 'THOUGHT_SPAWN', 'join continuation from ' + join.sourceFiberId, { childId: packet.id, forkedFromId: join.sourceFiberId });
     this.trace(packet, 'FIBER_FORK', 'join completed from ' + join.sourceFiberId, { childId: packet.id,
       forkedFromId: join.sourceFiberId, forkReason: 'join_completed', inheritedMessages: f.messages.length, compacted });
     queueMicrotask(() => this.pump());
   }
 
-  private triggerRelay(source: FiberRuntimeState): void {
-    const p = source.packet, archived = this.releasedPool.get(p.id);
-    const compacted = !archived || archived.contextChars > this.maxForkContextChars;
-    const packet = this.createThoughtPacket({ role: p.role, parentId: p.parentId, rootIntentId: p.rootIntentId,
-      enqueuedEpoch: this.blackboard.getEpoch(), baseEpoch: this.blackboard.getEpoch(),
-      energy: this.unlimitedEnergy ? 100 : source.remainingEnergy, forkedFromId: p.id, forkReason: 'step_limit_relay',
-      relayDepth: (p.relayDepth ?? 0) + 1,
-      focusPrompt: `[步数接力续跑] 上一纤程 ${p.id} 已达单纤程步数上限 (${p.maxSteps} 步)，请基于已有上下文与黑板进度无缝继续未完成的任务，全部完成后调用 die。`,
-      contextTags: p.contextTags });
-    packet.maxSteps = p.maxSteps; packet.compacted = compacted;
-    const f: FiberRuntimeState = { packet, messages: archived && !compacted ? structuredClone(archived.frozenMessages) : [],
-      lastSeenBoardSeq: archived && !compacted ? archived.lastSeenBoardSeq : 0,
-      preseededFromArchive: !!archived && !compacted, childrenIds: [], stepsExecuted: 0,
-      remainingEnergy: this.unlimitedEnergy ? 100 : source.remainingEnergy, startedAt: 0,
-      isMainline: source.isMainline, keepSnapshot: true };
-    this.queue.push(f);
-    this.trace(packet, 'THOUGHT_SPAWN', 'step limit relay from ' + p.id, { childId: packet.id, forkedFromId: p.id });
-    this.trace(packet, 'FIBER_FORK', 'step limit relay from ' + p.id, { childId: packet.id,
-      forkedFromId: p.id, forkReason: 'step_limit_relay', inheritedMessages: f.messages.length, contextChars: archived?.contextChars ?? 0, compacted });
-  }
-
   private fork(parent: FiberRuntimeState, args: Args): string {
     const fromFiberId = str(args.fromFiberId), focusPrompt = str(args.focusPrompt);
-    if (!fromFiberId || !focusPrompt) return 'Missing fromFiberId or focusPrompt';
+    if (!focusPrompt) return 'Missing focusPrompt';
+    if (!fromFiberId || fromFiberId === parent.packet.id) {
+      if ((parent.packet.relayDepth ?? 0) >= this.maxAutoRelays) return '[FORK_REJECTED] Maximum self-fork depth (' + this.maxAutoRelays + ') reached; synthesize findings and die.';
+      const energy = this.unlimitedEnergy ? 100 : parent.remainingEnergy;
+      if (!this.unlimitedEnergy && energy < this.eMin) {
+        this.lastEnergyDropSeqByEpoch.set(this.blackboard.getEpoch(), ++this.monotonicSeq);
+        this.trace(parent.packet, 'ENERGY_DROP', focusPrompt, { remainingEnergy: energy });
+        return '[ENERGY_DROP] Insufficient energy to self-fork';
+      }
+      parent.pendingSelfFork = { focusPrompt, role: str(args.role) || parent.packet.role,
+        contextTags: strings(args.contextTags).length ? strings(args.contextTags) : parent.packet.contextTags,
+        customMaxSteps: args.maxSteps !== undefined ? Math.min(50, Math.max(1, Math.floor(numberOr(args.maxSteps, this.defaultMaxSteps)))) : undefined,
+        energy };
+      parent.keepSnapshot = true;
+      parent.releasingWithoutJoin = true;
+      return 'Scheduled self-fork and release after current step completes';
+    }
     if (this.active.has(fromFiberId) || this.queue.some(q => q.packet.id === fromFiberId))
-      return '[FORK_REJECTED] Fiber ' + fromFiberId + ' is still active; only released fibers can be forked. Use spawn or die({ joinFibers }) instead.';
+      return '[FORK_REJECTED] Fiber ' + fromFiberId + ' is still active; only released fibers (or yourself) can be forked.';
     const energy = this.unlimitedEnergy ? 100 : Math.min(parent.remainingEnergy, Math.floor(numberOr(args.energy, Math.max(this.eMin, parent.remainingEnergy / 2))));
     if (!this.unlimitedEnergy && energy < this.eMin) {
       this.lastEnergyDropSeqByEpoch.set(this.blackboard.getEpoch(), ++this.monotonicSeq);
@@ -1904,7 +1970,8 @@ export class FluxEngine {
     const state: FiberRuntimeState = { packet: child, messages: archived && !compacted ? structuredClone(archived.frozenMessages) : [],
       lastSeenBoardSeq: archived && !compacted ? archived.lastSeenBoardSeq : 0, preseededFromArchive: !!archived && !compacted,
       childrenIds: [], stepsExecuted: 0, remainingEnergy: energy, startedAt: 0,
-      keepSnapshot: true, isMainline: false };
+      keepSnapshot: true, silent: args.silent === true,
+      advertisedOneShot: this.implicitGraceMode && args.maxSteps === undefined && child.maxSteps === 2 };
     child.compacted = compacted; child.status = 'queued'; this.queue.push(state);
     this.trace(child, 'THOUGHT_SPAWN', 'forked from ' + fromFiberId, { childId: child.id, forkedFromId: fromFiberId, forkReason: 'explicit_fork' });
     this.trace(child, 'FIBER_FORK', 'forked from ' + fromFiberId, { childId: child.id, parentId: child.parentId,
@@ -1941,15 +2008,17 @@ export class FluxEngine {
     child.maxSteps = Math.min(50, Math.max(1, Math.floor(numberOr(args.maxSteps, this.defaultMaxSteps))));
     f.childrenIds.push(child.id);
     this.registerFocusFingerprint(epoch, child.id, focusPrompt);
-    this.enqueue(child);
+    const childState = this.enqueue(child);
+    childState.silent = args.silent === true;
+    childState.advertisedOneShot = this.implicitGraceMode && args.maxSteps === undefined && child.maxSteps === 2;
     const notice = 'Spawned child ' + child.id + (role ? ' (' + role + ')' : '') + ' running in parallel';
     this.trace(child, 'THOUGHT_SPAWN', notice, { childId: child.id, parentId: p.id, focusPrompt, allocatedEnergy: energy, role });
     queueMicrotask(() => this.pump());
     return notice;
   }
 
-  private writeBoard(p: ThoughtPacket, args: Args, isMainline = false, dieSummary = false): string {
-    const canControlPlan = isMainline || p.parentId === null;
+  private writeBoard(p: ThoughtPacket, args: Args, allowPlanControl = false, dieSummary = false): string {
+    const canControlPlan = allowPlanControl || p.parentId === null;
     const requested = str(args.entryType) as BlackboardEntryType;
     const downgraded = !canControlPlan && requested === 'plan_anchor';
     const type = downgraded ? 'decision' : requested;
@@ -1996,6 +2065,8 @@ export class FluxEngine {
       return '[SURFACE_BLOCKED:' + reason + '] ' + detail;
     }
     const out = decision.output;
+    const runtime = this.active.get(p.id) ?? this.queue.find(q => q.packet.id === p.id);
+    if (runtime) runtime.hasSurfaced = true;
     if (assets) out.assets = assets;
     this.lastSurfacePassSeqByEpoch.set(currentEpoch, ++this.monotonicSeq);
     this.lastSurfaceUrgencyByEpoch.set(currentEpoch, out.urgency);
