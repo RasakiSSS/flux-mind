@@ -63,6 +63,7 @@ const el = {
   reasoningCustomInput: document.getElementById('reasoning-custom-input'),
   budgetWrap: document.getElementById('budget-wrap'),
   budgetSelect: document.getElementById('budget-select'),
+  budgetCustomInput: document.getElementById('budget-custom-input'),
   streamWrap: document.getElementById('stream-wrap'),
   toggleStream: document.getElementById('toggle-stream'),
   sandboxWrap: document.getElementById('sandbox-wrap'),
@@ -156,7 +157,8 @@ const state = {
   customReasoningEffort: '',
   liveStream: true,
   liveSandboxTools: true,
-  liveBudget: 400,
+  liveBudget: 250,
+  customBudget: '',
   selectedDocPath: null,
   hasStarted: false,
   isActive: false,
@@ -581,10 +583,20 @@ async function loadServerConfig() {
       if (cfg.liveDefaults.unlimitedEnergy === true) {
         state.liveBudget = 'unlimited';
         if (el.budgetSelect) el.budgetSelect.value = 'unlimited';
+        el.budgetCustomInput?.classList.add('hidden');
       } else if (typeof cfg.liveDefaults.initialEnergy === 'number' && cfg.liveDefaults.initialEnergy > 0) {
         state.liveBudget = cfg.liveDefaults.initialEnergy;
-        if (el.budgetSelect && Array.from(el.budgetSelect.options).some((o) => o.value === String(state.liveBudget))) {
-          el.budgetSelect.value = String(state.liveBudget);
+        if (el.budgetSelect) {
+          if (Array.from(el.budgetSelect.options).some((o) => o.value === String(state.liveBudget))) {
+            el.budgetSelect.value = String(state.liveBudget);
+            el.budgetCustomInput?.classList.add('hidden');
+          } else {
+            el.budgetSelect.value = '__custom__';
+            if (el.budgetCustomInput) {
+              el.budgetCustomInput.value = String(state.liveBudget);
+              el.budgetCustomInput.classList.remove('hidden');
+            }
+          }
         }
       }
     }
@@ -718,17 +730,29 @@ function applySnapshot(snapshot) {
     state.isUnlimitedEnergy = Boolean(ledger.unlimitedEnergy);
     const energyHud = el.energyLedgerText.closest('.energy-hud');
     if (ledger.unlimitedEnergy) {
+      energyHud?.classList.remove('uncapped');
       el.energyLedgerText.textContent = '不限';
       el.energyBarFill.style.width = '100%';
       el.energyBarFill.classList.remove('warn', 'capped');
       el.energyBarFill.classList.add('unlimited');
       if (energyHud) {
-        energyHud.title = '无限能量模式（无单步扣减与会话预算上限）';
+        energyHud.title = '无限预算模式（仅受最大深度限制）';
       }
       el.resonancePoolText.textContent = '∞';
-    } else {
+    } else if (ledger.maxSessionEnergy === null || ledger.maxSessionEnergy === undefined) {
       const used = ledger.totalEnergyInjected ?? 0;
-      const max = Math.max(1, ledger.maxSessionEnergy ?? 500);
+      energyHud?.classList.add('uncapped');
+      el.energyLedgerText.textContent = `累计 ${used}`;
+      el.energyBarFill.style.width = '0%';
+      el.energyBarFill.classList.remove('warn', 'capped', 'unlimited');
+      if (energyHud) {
+        energyHud.title = `累计分配预算 ${used}（每次提问按所选深度独立生效，无会话总上限；C_think=${ledger.cThink ?? 10}, E_min=${ledger.eMin ?? 10}）`;
+      }
+      el.resonancePoolText.textContent = String(ledger.resonanceEnergyPool ?? 0);
+    } else {
+      energyHud?.classList.remove('uncapped');
+      const used = ledger.totalEnergyInjected ?? 0;
+      const max = Math.max(1, ledger.maxSessionEnergy);
       const pct = Math.min(100, Math.round((used / max) * 100));
       el.energyLedgerText.textContent = `${used} / ${max}`;
       el.energyBarFill.style.width = `${pct}%`;
@@ -739,7 +763,7 @@ function applySnapshot(snapshot) {
         el.energyBarFill.classList.add('warn');
       }
       if (energyHud) {
-        energyHud.title = `已分配能量 ${used} / 会话上限 ${max} (C_think=${ledger.cThink ?? 10}, E_min=${ledger.eMin ?? 10})`;
+        energyHud.title = `已分配预算 ${used} / 会话上限 ${max} (C_think=${ledger.cThink ?? 10}, E_min=${ledger.eMin ?? 10})`;
       }
       el.resonancePoolText.textContent = String(ledger.resonanceEnergyPool ?? 0);
     }
@@ -1469,16 +1493,19 @@ function applyTraceToGraph(event) {
       addEdge(impId, childId, 'impulse', `E=${eStr}`);
     } else if (parentId && g.nodes.has(parentId)) {
       col = Math.max(col, g.nodes.get(parentId).col + 1);
-      const edgeLabel = `E=${eStr}${upgraded ? ` · ↻E${baseEpoch}` : ''}${d.scaled ? '↓' : ''}`;
+      const priTag = d.priority && d.priority !== 'normal' ? ` · ${String(d.priority).toUpperCase()}` : '';
+      const edgeLabel = `E=${eStr}${priTag}${upgraded ? ` · ↻E${baseEpoch}` : ''}`;
       addEdge(parentId, childId, 'spawn', edgeLabel, { upgraded });
     }
 
     const role = d.role ? String(d.role) : existing?.role || '';
+    const priority = d.priority ? String(d.priority) : existing?.priority || '';
     const node = ensureNode(childId, {
       kind: 'thought',
       status: existing?.status === 'running' || existing?.status === 'dead' ? existing.status : 'queued',
       label: role ? `${childId} · ${truncate(role, 10)}` : childId,
       role,
+      priority,
       subtitle: truncate(focusPrompt || existing?.subtitle || '', 24),
       focusPrompt,
       parentId,
@@ -2542,6 +2569,7 @@ function renderInspector(nodeId) {
       <div class="inspector-kv">
         <span>状态: <strong>${statusLabel}</strong></span>
         ${node.role ? `<span>角色: <strong>${escapeHtml(node.role)}</strong></span>` : ''}
+        ${node.priority ? `<span>优先级: <strong>${escapeHtml(node.priority)}</strong></span>` : ''}
         <span>Epoch: <strong>E${node.observedEpoch ?? node.baseEpoch ?? 1}</strong></span>
         <span>父节点: <strong>${escapeHtml(node.parentId ?? 'root')}</strong></span>
       </div>
@@ -3009,9 +3037,9 @@ function sendImpulse(text) {
     text: clean,
     ...(parts ? { parts } : {}),
   };
-  // In finite-budget Live post-quiescence continuation, scale follow-up turn energy with selected budget tier.
-  if (state.mode === 'live' && !state.isActive && typeof state.liveBudget === 'number' && state.liveBudget > 100) {
-    payload.energy = Math.min(state.liveBudget, 200);
+  // Each Live follow-up or mid-run impulse uses the selected per-turn depth budget.
+  if (state.mode === 'live' && !state.isUnlimitedEnergy && typeof state.liveBudget === 'number' && state.liveBudget >= 20) {
+    payload.energy = state.liveBudget;
   }
   sendWs(payload);
 }
@@ -3072,10 +3100,10 @@ function bindUiEvents() {
     el.timescaleWrap.style.display = 'none';
     setLiveHudControlsVisible(true);
     applyModePresets('live');
-    const budgetLabel = state.liveBudget === 'unlimited' ? '∞ 无限能量' : `预算 ${state.liveBudget}`;
+    const budgetLabel = state.liveBudget === 'unlimited' ? '深度:不限' : `深度:${state.liveBudget}`;
     const effortLabel = ` · 思考:${state.liveReasoningEffort || 'off'}`;
     showToast(
-      `已切换至 Live 模式（协议：${state.liveProtocol} · 模型：${state.config.defaultModel}${effortLabel} · ${budgetLabel}）`,
+      `已切换至 Live 模式（${state.liveProtocol} · ${state.config.defaultModel}${effortLabel} · ${budgetLabel}）`,
       2800
     );
   });
@@ -3139,15 +3167,40 @@ function bindUiEvents() {
 
   el.budgetSelect?.addEventListener('change', () => {
     const raw = el.budgetSelect.value;
+    if (raw === '__custom__') {
+      el.budgetCustomInput?.classList.remove('hidden');
+      const existing = Number(state.customBudget || (typeof state.liveBudget === 'number' ? state.liveBudget : 250));
+      if (el.budgetCustomInput) {
+        el.budgetCustomInput.value = String(Number.isFinite(existing) && existing >= 20 ? existing : 250);
+        el.budgetCustomInput.focus();
+      }
+      showToast('请输入自定义单次深度预算（≥ 20），下次发送立即生效', 2400);
+      return;
+    }
+    el.budgetCustomInput?.classList.add('hidden');
     if (raw === 'unlimited') {
       state.liveBudget = 'unlimited';
-      showToast('能量预算已设为不限（新会话生效）', 2200);
+      showToast('深度预算已设为不限（新会话生效）', 2200);
       return;
     }
     const val = Number(raw);
-    state.liveBudget = Number.isFinite(val) && val >= 50 ? val : 400;
-    showToast(`初始能量已设为 ${state.liveBudget}（新会话生效）`, 2200);
+    state.liveBudget = Number.isFinite(val) && val >= 20 ? val : 250;
+    showToast(`单次深度预算已设为 ${state.liveBudget}（下次发送生效）`, 2200);
   });
+
+  const applyCustomBudgetInput = (notify = false) => {
+    const val = Math.floor(Number(el.budgetCustomInput?.value));
+    if (!Number.isFinite(val) || val < 20) {
+      if (notify) showToast('自定义深度预算需为 ≥ 20 的整数', 2400);
+      return;
+    }
+    state.customBudget = String(val);
+    state.liveBudget = val;
+    if (notify) showToast(`单次深度预算已设为 ${val}（下次发送生效）`, 2200);
+  };
+
+  el.budgetCustomInput?.addEventListener('input', () => applyCustomBudgetInput(false));
+  el.budgetCustomInput?.addEventListener('change', () => applyCustomBudgetInput(true));
 
   el.scenarioSelect.addEventListener('change', () => {
     state.scenario = el.scenarioSelect.value === 's1' ? 's1' : 's2';

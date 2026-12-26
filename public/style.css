@@ -293,6 +293,9 @@ body {
 .hud-input.hidden {
   display: none;
 }
+.hud-input.narrow {
+  width: 72px;
+}
 
 .control-slider-wrap input[type="range"] {
   width: 82px;
@@ -346,10 +349,21 @@ body {
   border: 1px solid var(--border-subtle);
 }
 
+.energy-hud.uncapped {
+  width: auto;
+  min-width: 102px;
+  justify-content: center;
+}
+
+.energy-hud.uncapped .energy-bar-track {
+  display: none;
+}
+
 .energy-hud-top {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
 }
 
 .energy-bar-track {

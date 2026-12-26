@@ -22,7 +22,7 @@ function createEngine() {
     provider: createLLMProvider(), tools: sandbox?.tools,
     unlimitedEnergy: process.env.UNLIMITED_ENERGY?.toLowerCase() === 'true',
     maxConcurrency: positive(process.env.FLUX_MAX_CONCURRENCY, 4),
-    defaultImpulseEnergy: positive(process.env.FLUX_IMPULSE_ENERGY, 200),
+    defaultImpulseEnergy: positive(process.env.FLUX_IMPULSE_ENERGY, 250),
     autoReplenishOnIdle: true, enableQuiescenceGuard: true, quiet: true, traceFilePath: null,
     onSurface: output => {
       if (!streamed.get(output.thoughtId)?.trimEnd().endsWith(output.message)) console.log(output.message);
@@ -63,7 +63,7 @@ try {
       engine = createEngine();
       console.log('New session');
     } else if (engine.getStatus().rootIntentId) engine.injectUserInput(text);
-    else engine.startIntent(text, positive(initial, 400));
+    else engine.startIntent(text, positive(initial, 250));
   }
 } finally {
   rl.close();

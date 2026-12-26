@@ -7,6 +7,8 @@ import type {
   BlackboardEntry,
   BlackboardEntryType,
   BlackboardSerializedState,
+  DepthPreset,
+  SpawnPriority,
   EngineEnergyLedger,
   EngineSnapshot,
   InFlightToolInfo,
@@ -26,6 +28,9 @@ import type {
   FiberStreamEvent,
   LLMStreamDelta,
 } from './types.js';
+
+export const PRIORITY_WEIGHTS: Record<SpawnPriority, number> = { high: 4, normal: 2, low: 1 };
+export const DEPTH_BUDGETS: Record<DepthPreset, number> = { quick: 30, standard: 100, deep: 250, long: 400 };
 
 const ANSI = {
   reset: '\x1b[0m',
@@ -363,7 +368,7 @@ export interface FluxEngineOptions {
   maxPinnedImpulses?: number;
   defaultImpulseEnergy?: number;
   maxAutoRelays?: number;
-  maxSessionEnergy?: number;
+  maxSessionEnergy?: number | null;
   unlimitedEnergy?: boolean;
   autoReplenishOnIdle?: boolean;
   maxReplenishedSessionEnergy?: number;
@@ -388,6 +393,7 @@ export interface FluxEngineOptions {
 
 
 interface Runtime {
+  enqueueSeq: number;
   packet: ThoughtPacket;
   messages: ChatMessage[];
   initialMediaParts?: ContentPart[];
@@ -413,31 +419,25 @@ interface ExternalCall {
   args: Args;
   effect: ToolEffect;
   focus?: string;
-  energy?: number;
 }
 
 interface Continuation {
   kind: 'spawn' | 'tool_relay' | 'review';
   target: string;
-  energy?: number;
+  priority: SpawnPriority;
   role?: string;
   tags?: string[];
 }
 
 const relayFields = {
   onResultFocus: { type: 'string', description: 'Handoff focus for the automatic successor thought woken when this tool completes.' },
-  allocatedEnergy: { type: 'number', description: 'Optional energy allocated to the post-tool relay thought; defaults to automatic conservation share.' },
 };
 
 type Args = Record<string, unknown>;
 
-function optionalEnergy(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : undefined;
-}
-
-function batchRequest(calls: ExternalCall[]): number | undefined {
-  const requests = calls.flatMap(call => call.energy === undefined ? [] : [call.energy]);
-  return requests.length ? requests.reduce((a, b) => a + b, 0) : undefined;
+function parsePriority(value: unknown): SpawnPriority {
+  const priority = str(value).toLowerCase();
+  return priority === 'high' || priority === 'low' ? priority : 'normal';
 }
 
 function numberOr(value: unknown, fallback: number): number {
@@ -505,7 +505,9 @@ const syscalls = [
     supersedesPrevious: { type: 'boolean' }, confidence: numeric, tags: list, assets: assetSchema,
   }, ['message']),
   syscall('spawn', 'Launch an independent peer thought.', {
-    focusPrompt: string, role: string, contextTags: list, energy: numeric,
+    focusPrompt: string, role: string, contextTags: list,
+    priority: { ...string, enum: ['high', 'normal', 'low'],
+      description: 'Optional relative priority when spawning multiple parallel branches (default: normal). Ignored for a sole continuation.' },
   }, ['focusPrompt']),
 ];
 
@@ -523,7 +525,7 @@ export class FluxEngine {
   private readonly maxSliceEntries: number;
   private readonly defaultImpulseEnergy: number;
   private readonly unlimitedEnergy: boolean;
-  private maxSessionEnergy: number;
+  private maxSessionEnergy: number | null;
   private readonly autoReplenishOnIdle: boolean;
   private readonly maxReplenishedSessionEnergy: number;
   private readonly thoughtDedupThreshold: number;
@@ -571,6 +573,7 @@ export class FluxEngine {
   private disposed = false;
 
   private thoughtSeq = 0;
+  private enqueueSeq = 0;
   private assetSeq = 0;
   private dispatchSeq = 0;
   private monotonicSeq = 0;
@@ -599,10 +602,11 @@ export class FluxEngine {
     this.maxSliceEntries = options.maxSliceEntries ?? 12;
     this.defaultImpulseEnergy = options.defaultImpulseEnergy ?? 200;
     this.unlimitedEnergy = options.unlimitedEnergy === true;
-    this.maxSessionEnergy = Math.max(this.eMin, options.maxSessionEnergy ?? 2000);
+    this.maxSessionEnergy = options.maxSessionEnergy && Number.isFinite(options.maxSessionEnergy) && options.maxSessionEnergy > 0
+      ? options.maxSessionEnergy : null;
     this.autoReplenishOnIdle = options.autoReplenishOnIdle === true;
     this.maxReplenishedSessionEnergy = Math.max(
-      this.maxSessionEnergy,
+      this.maxSessionEnergy ?? 0,
       options.maxReplenishedSessionEnergy ?? 20000
     );
     this.thoughtDedupThreshold = options.thoughtDedupThreshold ?? 0.85;
@@ -774,6 +778,10 @@ export class FluxEngine {
     return { stopped: true, epoch, abortedThoughts, droppedQueued, cancelledTools };
   }
 
+  private get remainingSessionBudget(): number | null {
+    return this.maxSessionEnergy === null ? null : Math.max(0, this.maxSessionEnergy - this.totalEnergyInjected);
+  }
+
   getEnergyLedger(): EngineEnergyLedger {
     return {
       unlimitedEnergy: this.unlimitedEnergy,
@@ -781,7 +789,7 @@ export class FluxEngine {
       eMin: this.eMin,
       maxSessionEnergy: this.maxSessionEnergy,
       totalEnergyInjected: this.totalEnergyInjected,
-      remainingSessionBudget: Math.max(0, this.maxSessionEnergy - this.totalEnergyInjected),
+      remainingSessionBudget: this.remainingSessionBudget,
       resonanceEnergyPool: this.resonanceEnergyPool,
       resonanceEnergyUsed: this.resonanceEnergyUsed,
     };
@@ -807,6 +815,7 @@ export class FluxEngine {
       enableQuiescenceGuard: this.enableQuiescenceGuard,
       totalEnergyInjected: this.totalEnergyInjected,
       maxSessionEnergy: this.maxSessionEnergy,
+      remainingSessionBudget: this.remainingSessionBudget,
       resonanceEnergyPool: this.resonanceEnergyPool,
       rootIntentId: this.currentRootIntentId,
     };
@@ -904,7 +913,7 @@ export class FluxEngine {
   startIntent(prompt: string, initialEnergyOrOptions: number | UserInputOptions = 100): string {
     if (this.disposed) return '';
     const options = typeof initialEnergyOrOptions === 'number' ? {} : initialEnergyOrOptions;
-    const initialEnergy = typeof initialEnergyOrOptions === 'number' ? initialEnergyOrOptions : (options.energy ?? 100);
+    const initialEnergy = typeof initialEnergyOrOptions === 'number' ? initialEnergyOrOptions : (options.energy ?? (options.depth ? DEPTH_BUDGETS[options.depth] : 100));
     const extracted = this.extractMediaAndAssets(options.parts, options.assets);
     const cleanPrompt = [prompt.trim(), ...extracted.textParts].filter(Boolean).join('\n') ||
       (extracted.mediaParts.length ? '[用户发送了多模态附件]' : '');
@@ -993,7 +1002,7 @@ export class FluxEngine {
       return { epoch: this.blackboard.getEpoch(), deduplicated: false };
     }
     const options = typeof energyOrOptions === 'number' ? {} : energyOrOptions;
-    const energy = typeof energyOrOptions === 'number' ? energyOrOptions : (options.energy ?? this.defaultImpulseEnergy);
+    const energy = typeof energyOrOptions === 'number' ? energyOrOptions : (options.energy ?? (options.depth ? DEPTH_BUDGETS[options.depth] : this.defaultImpulseEnergy));
     const extracted = this.extractMediaAndAssets(options.parts, options.assets);
     const cleanText = [text.trim(), ...extracted.textParts].filter(Boolean).join('\n') ||
       (extracted.mediaParts.length ? '[用户追加了多模态附件]' : '');
@@ -1003,12 +1012,12 @@ export class FluxEngine {
     }
 
     if (!this.currentRootIntentId) {
-      this.startIntent(text, { energy: Math.max(energy, 100), parts: options.parts, assets: options.assets });
+      this.startIntent(text, { energy, parts: options.parts, assets: options.assets });
       return { epoch: this.blackboard.getEpoch(), deduplicated: false };
     }
 
     const wasQuiescent = this.isQuiescent();
-    const isIdleFollowUp = wasQuiescent && this.autoReplenishOnIdle;
+    const isIdleFollowUp = wasQuiescent && (this.autoReplenishOnIdle || this.maxSessionEnergy === null);
     const currentEpoch = this.blackboard.getEpoch();
     const normalized = normalizePrompt(cleanText);
     const now = Date.now();
@@ -1053,7 +1062,7 @@ export class FluxEngine {
 
     this.stopped = false;
 
-    if (!this.unlimitedEnergy && isIdleFollowUp && energy >= this.eMin) {
+    if (!this.unlimitedEnergy && isIdleFollowUp && this.maxSessionEnergy !== null && energy >= this.eMin) {
       const remaining = Math.max(0, this.maxSessionEnergy - this.totalEnergyInjected);
       if (remaining < energy && this.maxSessionEnergy < this.maxReplenishedSessionEnergy) {
         this.maxSessionEnergy = Math.min(
@@ -1202,6 +1211,10 @@ export class FluxEngine {
     if (this.unlimitedEnergy) return 100;
     const cleanRequested = Math.floor(requested);
     if (!Number.isFinite(cleanRequested) || cleanRequested <= 0) return 0;
+    if (this.maxSessionEnergy === null) {
+      this.totalEnergyInjected += cleanRequested;
+      return cleanRequested;
+    }
 
     const remaining = Math.max(0, this.maxSessionEnergy - this.totalEnergyInjected);
 
@@ -1332,12 +1345,17 @@ export class FluxEngine {
 
   private enqueue(packet: ThoughtPacket, initialMediaParts?: ContentPart[]): void {
     this.hasBeenActive = true;
-    this.queue.push({ packet, initialMediaParts: structuredClone(initialMediaParts), messages: [],
+    this.queue.push({ enqueueSeq: ++this.enqueueSeq, packet, initialMediaParts: structuredClone(initialMediaParts), messages: [],
       controller: new AbortController(), startedAt: 0 });
+    this.queue.sort((a, b) =>
+      b.packet.energy - a.packet.energy ||
+      b.packet.enqueuedEpoch - a.packet.enqueuedEpoch ||
+      a.enqueueSeq - b.enqueueSeq
+    );
   }
 
   private announce(p: ThoughtPacket, origin?: ThoughtPacket, requestedEnergy = p.energy, scaled = false): void {
-    this.trace(p, 'THOUGHT_SPAWN', p.focusPrompt, { childId: p.id, parentId: p.parentId,
+    this.trace(p, 'THOUGHT_SPAWN', p.focusPrompt, { childId: p.id, parentId: p.parentId, priority: p.priority,
       role: p.role, focusPrompt: p.focusPrompt, contextTags: p.contextTags, baseEpoch: p.baseEpoch,
       enqueuedEpoch: p.enqueuedEpoch, relayDepth: p.relayDepth, requestedEnergy, allocatedEnergy: p.energy,
       scaled, inheritedFromStaleParent: !!origin && origin.observedEpoch < p.baseEpoch });
@@ -1523,10 +1541,6 @@ export class FluxEngine {
       result.focus = str(args.onResultFocus);
       delete args.onResultFocus;
     }
-    if (!Object.hasOwn(properties, 'allocatedEnergy')) {
-      result.energy = optionalEnergy(args.allocatedEnergy);
-      delete args.allocatedEnergy;
-    }
     return result;
   }
 
@@ -1567,7 +1581,7 @@ export class FluxEngine {
             parentId: p.id, focusPrompt: target, ...(matchedLiveId && { matchedThoughtId: matchedLiveId }),
           });
         } else {
-          paths.push({ kind: 'spawn', target, energy: optionalEnergy(args.energy),
+          paths.push({ kind: 'spawn', target, priority: parsePriority(args.priority),
             role: str(args.role) || undefined, tags: strings(args.contextTags) });
         }
       } else if (this.tools.has(name)) external.push(this.externalCall(call));
@@ -1577,7 +1591,7 @@ export class FluxEngine {
     if (!paths.length && !external.length && !this.queue.length && this.activeThoughts <= 1 && !this.activeTools) {
       this.gate.flushAll();
       if (!final && progress && !depthLimit && (this.unlimitedEnergy || remaining >= this.eMin)) {
-        paths.push({ kind: 'spawn', target: '[自动续接] 上一念头已立下阶段蓝图或里程碑但未派发下一跳；请对照黑板最新进度直接执行下一步工具或派生念头，若任务已全部完成请调用 surface(urgency: "final") 收尾。' });
+        paths.push({ kind: 'spawn', priority: 'normal', target: '[自动续接] 上一念头已立下阶段蓝图或里程碑但未派发下一跳；请对照黑板最新进度直接执行下一步工具或派生念头，若任务已全部完成请调用 surface(urgency: "final") 收尾。' });
       }
     }
 
@@ -1587,17 +1601,14 @@ export class FluxEngine {
       if (call.effect === 'write' && p.observedEpoch < this.blackboard.getEpoch()) blocked.push(call);
       else valid.push(call);
     }
-    if (valid.length) paths.push({ kind: 'tool_relay', target: valid.map(c => c.name).join(', '), energy: batchRequest(valid) });
-    if (blocked.length) paths.push({ kind: 'review', target: blocked.map(c => c.name).join(', '), energy: batchRequest(blocked) });
-    const specified = paths.reduce((sum, path) => sum + (path.energy ?? 0), 0);
-    const missing = paths.filter(path => path.energy === undefined).length;
-    const share = missing ? Math.floor(Math.max(0, remaining - specified) / missing) : 0;
-    const requested = specified + share * missing;
-    const scaled = !this.unlimitedEnergy && requested > remaining;
+    if (valid.length) paths.push({ kind: 'tool_relay', priority: 'normal', target: valid.map(c => c.name).join(', ') });
+    if (blocked.length) paths.push({ kind: 'review', priority: 'normal', target: blocked.map(c => c.name).join(', ') });
+    const totalWeight = paths.reduce((sum, path) => sum + PRIORITY_WEIGHTS[path.priority], 0);
+    const scaled = !this.unlimitedEnergy && paths.length > 1;
     for (const path of paths) {
       if (!this.active.has(p.id)) return allocatedEnergy;
-      const request = path.energy ?? share;
-      const parentShare = this.unlimitedEnergy ? 100 : scaled ? Math.floor(request * remaining / requested) : request;
+      const parentShare = this.unlimitedEnergy ? 100 : paths.length === 1 ? remaining
+        : Math.floor(PRIORITY_WEIGHTS[path.priority] * remaining / totalWeight);
       let energy = parentShare;
       if (path.kind === 'review' && !depthLimit && !this.unlimitedEnergy && energy < this.eMin) {
         energy += this.allocateSessionEnergy(Math.max(this.eMin, this.cThink) - energy, 'review');
@@ -1605,24 +1616,24 @@ export class FluxEngine {
       const dropped = depthLimit || (!this.unlimitedEnergy && energy < this.eMin);
       if (dropped) {
         this.trace(p, 'ENERGY_DROP', path.target, { kind: path.kind === 'review' ? 'spawn' : path.kind,
-          target: path.target, requestedEnergy: request, allocatedEnergy: energy, remainingEnergy: remaining,
+          target: path.target, priority: path.priority, requestedEnergy: parentShare, allocatedEnergy: energy, remainingEnergy: remaining,
           eMin: this.eMin, scaled, reason: depthLimit ? 'max_relay_depth' : 'below_E_min' });
       }
       if (!dropped) allocatedEnergy += parentShare;
       if (path.kind === 'review') this.review(p, blocked, energy, dropped);
-      else if (!dropped && path.kind === 'tool_relay') this.dispatch(p, valid, energy, request, scaled);
+      else if (!dropped && path.kind === 'tool_relay') this.dispatch(p, valid, energy, parentShare, scaled);
       else if (!dropped) {
-        const child = this.peer(p, energy, path.target, path.tags?.length ? path.tags : p.contextTags, path.role);
+        const child = this.peer(p, energy, path.target, path.tags?.length ? path.tags : p.contextTags, path.priority, path.role);
         this.enqueue(child);
-        this.announce(child, p, request, scaled);
+        this.announce(child, p, parentShare, scaled);
       }
     }
     return allocatedEnergy;
   }
 
-  private peer(p: ThoughtPacket, energy: number, focusPrompt: string, contextTags: string[], role?: string, id?: string) {
+  private peer(p: ThoughtPacket, energy: number, focusPrompt: string, contextTags: string[], priority: SpawnPriority, role?: string, id?: string) {
     const epoch = this.blackboard.getEpoch();
-    return this.createThoughtPacket({ parentId: p.id, rootIntentId: p.rootIntentId, energy, role,
+    return this.createThoughtPacket({ parentId: p.id, rootIntentId: p.rootIntentId, energy, priority, role,
       enqueuedEpoch: epoch, baseEpoch: epoch, relayDepth: (p.relayDepth ?? 0) + 1, focusPrompt,
       contextTags: [...new Set(contextTags)] }, id);
   }
@@ -1632,7 +1643,7 @@ export class FluxEngine {
     const details = calls.map(c => c.name + ' ' + canonicalizeArgs(c.args)).join('\n');
     const focus = 'Epoch upgraded from ' + p.observedEpoch + ' to ' + currentEpoch +
       '. Re-evaluate these blocked writes against the newest user_impulse before taking any action:\n' + details;
-    const review = dropped ? undefined : this.peer(p, energy, focus, ['user_impulse', ...p.contextTags], 'review');
+    const review = dropped ? undefined : this.peer(p, energy, focus, ['user_impulse', ...p.contextTags], 'normal', 'review');
     if (review) this.enqueue(review);
     for (const call of calls) {
       this.trace(p, 'TOOL_BLOCKED_STALE_WRITE', call.name, { originThoughtId: p.id, toolName: call.name,
@@ -1781,7 +1792,7 @@ export class FluxEngine {
     const { origin: p, energy, id, focus } = batch;
     const results = batch.outcomes.filter(Boolean);
     const next = this.peer(p, energy, focus || 'Review the completed tools on the blackboard and continue: ' + p.focusPrompt,
-      [...p.contextTags, ...results.map(r => r.job.toolName)], p.role, id);
+      [...p.contextTags, ...results.map(r => r.job.toolName)], 'normal', p.role, id);
     next.pinnedEntryIds = [...new Set(results.map(r => r.boardEntryId))];
     next.incomingRelay = {
       fromThoughtId: p.id, previousFocus: p.focusPrompt, onResultFocus: focus || undefined,
@@ -1978,7 +1989,9 @@ export class FluxEngine {
     const triggerSeq = Math.max(lastDropSeq, lastSurfaceSeq, 1);
     if ((this.energyNoticeEmittedSeqByEpoch.get(epoch) ?? 0) >= triggerSeq) return false;
 
-    const message = `⏸ 本轮能量预算已耗尽（共执行 ${this.totalThoughtsExecuted} 跳，会话累计注能 ${this.totalEnergyInjected}/${this.maxSessionEnergy}），任务已安全停驻在当前检查点（黑板蓝图与已交付记忆已完整保留）。直接发送“继续”即可补充能量无缝接力！`;
+    const message = this.remainingSessionBudget !== null && this.remainingSessionBudget < this.eMin
+      ? '会话预算已耗尽。'
+      : '本轮预算已耗尽。发送“继续”可接着执行。';
 
     const decision = this.gate.evaluate({
       thoughtId: 'engine:energy_checkpoint',
@@ -2110,7 +2123,7 @@ export class FluxEngine {
       this.recordTrace({
         type: 'ENGINE_QUIESCENT',
         epoch: this.blackboard.getEpoch(),
-        summary: `all queues empty & 0 in-flight (thoughts=${this.totalThoughtsExecuted}, tools=${this.totalToolsExecuted}, dedup=${this.totalToolsDeduped}, evicted=${this.totalThoughtsEvicted}, energy=${this.unlimitedEnergy ? 'unlimited' : `${this.totalEnergyInjected}/${this.maxSessionEnergy}`})`,
+        summary: `quiescent (thoughts=${this.totalThoughtsExecuted}, tools=${this.totalToolsExecuted}, dedup=${this.totalToolsDeduped}, evicted=${this.totalThoughtsEvicted}, injected=${this.totalEnergyInjected}, cap=${this.maxSessionEnergy ?? 'none'})`,
         data: {
           totalThoughtsExecuted: this.totalThoughtsExecuted,
           totalThoughtsDeduped: this.totalThoughtsDeduped,

@@ -39,7 +39,11 @@ export interface ToolExecutionResult {
   assets?: AssetRef[];
 }
 
+export type SpawnPriority = 'high' | 'normal' | 'low';
+export type DepthPreset = 'quick' | 'standard' | 'deep' | 'long';
+
 export interface UserInputOptions {
+  depth?: DepthPreset;
   energy?: number;
   parts?: ContentPart[];
   assets?: AssetRef[];
@@ -97,6 +101,7 @@ export interface ActiveSiblingInfo {
 }
 
 export interface ThoughtPacket {
+  priority?: SpawnPriority;
   id: string;
   role?: string;
   observedEpoch: number;
@@ -268,9 +273,9 @@ export interface EngineEnergyLedger {
   unlimitedEnergy: boolean;
   cThink: number;
   eMin: number;
-  maxSessionEnergy: number;
+  maxSessionEnergy: number | null;
   totalEnergyInjected: number;
-  remainingSessionBudget: number;
+  remainingSessionBudget: number | null;
   resonanceEnergyPool: number;
   resonanceEnergyUsed: number;
 }

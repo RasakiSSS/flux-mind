@@ -265,7 +265,7 @@ abstract class HttpProvider implements LLMProvider {
       'Use surface for milestones and final answers. Plain text without calls is a final answer. In surface_log, [KERNEL_LOG_EXCERPT_OMITTED_*] means the full text already reached the user. Do not resend it.',
       'An external tool call immediately dissolves this thought. Set onResultFocus to guide the automatic successor that receives the results and remaining energy once all concurrent I/O finishes. Never claim a tool succeeded before seeing its result.',
       'Use one spawn for a tool-free sequential continuation. Use multiple spawns only for genuinely independent parallel exploration. Never split single-voice chapters in parallel. Write one chapter at a time via sequential tool relay.',
-      'In finite mode each inference costs cThink. Spawns and the single tool relay share remainingEnergyAfterThink. Omit allocations for equal shares. Shares below eMin are dropped.',
+      'In finite mode each inference costs cThink. The kernel conserves remainingEnergyAfterThink: a sole continuation inherits 100%. For parallel spawns, optionally set priority to "high", "normal" (default), or "low" to weight budget shares and influence queue order. Branches below eMin are dropped.',
       this.instructions,
     ].filter(Boolean).join('\n\n');
   }

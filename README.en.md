@@ -1,6 +1,6 @@
 # flux-mind
 
-[![Version](https://img.shields.io/badge/version-3.0.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-179%2F179_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
+[![Version](https://img.shields.io/badge/version-3.0.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-202%2F202_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
 
 [简体中文](./README.md) | **English**
 
@@ -18,15 +18,16 @@
    - Every node runs a single stateless model call (`[system, user] -> [assistant]`) and immediately releases its concurrency slot and local message buffer. There is no coordinator/worker hierarchy: any node can update `plan_anchor`, `spawn` follow-up nodes, invoke external tools, or emit output via `surface`.
    - The kernel exposes 3 syscalls: `write_board`, `spawn`, and `surface`.
 2. **Asynchronous Tool Relays (`Tool-as-Relay`)**
-   - Registered tools are exposed as native `tool_calls` (non-invasively augmented with optional `onResultFocus` and `allocatedEnergy` fields that are stripped before `tool.execute`).
+   - Registered tools are exposed as native `tool_calls` (non-invasively augmented with optional `onResultFocus`, stripped before `tool.execute`).
    - A node exits and frees its slot as soon as it submits tool calls (`0` active node slots held during async I/O). Once `ToolRunner` (with single-flight read deduplication and TTL caching) finishes the batch and writes `tool_result` entries to the blackboard, it automatically enqueues a successor node carrying those results.
    - Because every call is a 1-turn request with an identical `system + tools` prefix, requests naturally hit provider Prefix KV Caches and avoid multi-turn `thinking` signature replay issues.
 3. **Tiered Blackboard Context**
    - Direct relay successors receive untruncated `tool_result` entries (and multimodal `ContentPart[]`) via `pinnedEntryIds`.
    - Unpinned historical `tool_result` entries are projected as bounded head/tail excerpts (default `1600` chars) and ranked with exponential half-life decay so prompt size stays bounded over long chains.
-4. **Energy Budget Conservation**
-   - Each inference deducts a fixed cost `cThink` (default `10`), leaving $E_{\text{rem}} = E_{\text{in}} - C_{\text{think}}$.
-   - All `spawn` calls and the coalesced tool relay from a step share $E_{\text{rem}}$ ($\sum E_{\text{child}} \le E_{\text{rem}}$, split equally when omitted and scaled proportionally if over-allocated). Branches below `eMin` (default `10`) are dropped. Sequential relays consume energy linearly, while wide recursive fan-out decays geometrically. Host applications can also opt into `unlimitedEnergy: true` (bounded by `maxRelayDepth`).
+4. **Per-Turn Depth Budgets & Priority Scheduling**
+   - Inside the kernel, energy acts as a decentralized compute token that unifies **queue priority** and **branch lifetime**: the scheduler dequeues highest `energy` first (breaking ties by newer `epoch`, then FIFO), so critical paths and fresh user updates naturally preempt low-priority background branches.
+   - Each inference deducts `cThink` (default `10`), and $E_{\text{rem}} = E_{\text{in}} - C_{\text{think}}$ is conserved automatically: a sole continuation inherits 100% of $E_{\text{rem}}$; for parallel branches, models only pick coarse-grained `priority` (`high | normal | low`, `4:2:1` weights, default `normal`) without mental arithmetic. Branches below `eMin` (default `10`) are pruned automatically.
+   - Budgets default to **per-turn depth presets** (`DEPTH_BUDGETS`: `quick: 30` / `standard: 100` / `deep: 250` / `long: 400`) with no artificial cross-turn session cap; host applications can still pass an optional `maxSessionEnergy` safety cap or opt into `unlimitedEnergy: true` (bounded by `maxRelayDepth`).
 5. **Mid-Run Updates (`Epoch` Concurrency) & Output Filtering (`SurfaceGate`)**
    - New user input during execution increments `epoch`, writes a high-priority `user_impulse`, and enqueues a new node without aborting in-flight work. Finishing old-epoch nodes can still record objective facts, and their spawned/relayed successors automatically adopt the latest `epoch`; stale `effect: "write"` tools are blocked (`TOOL_BLOCKED_STALE_WRITE`) and routed to a fresh-epoch review node, and stale `surface` calls are dropped (`stale_epoch`).
    - `SurfaceGate` delivers outputs in 0ms when no sibling nodes are active, and opens a `300ms` merge window during concurrent execution to deduplicate similar parallel outputs (`debounced_merged`).
@@ -68,7 +69,7 @@ npm run server
 
 Open `http://localhost:3210/`:
 - **Mock Mode**: Runs offline without an API key, demonstrating parallel probes, single-flight read deduplication, async tool relays, mid-run `Epoch` write interception, and rule-based convergence.
-- **Live Mode**: Copy `.env.example` to `.env`, configure any supported provider, and switch to `Live` (select protocol, reasoning effort, and energy budget; includes optional in-memory workspace tools `list/read/write/delete_workspace_doc` up to 256 files and SSRF-protected `fetch_url_excerpt`). Or run `npm run demo:live` for terminal interaction (`/status`, `/board`, `/docs`, `/kill <id>`, `/stop`).
+- **Live Mode**: Copy `.env.example` to `.env`, configure any supported provider, and switch to `Live` (select protocol, reasoning effort, and per-turn depth budget `30 / 100 / 250 / 400 / custom / unlimited`; includes optional in-memory workspace tools `list/read/write/delete_workspace_doc` up to 256 files and SSRF-protected `fetch_url_excerpt`). Or run `npm run demo:live` for terminal interaction (`/status`, `/board`, `/docs`, `/kill <id>`, `/stop`).
 
 ### Build & Offline Verification
 
@@ -76,7 +77,7 @@ Open `http://localhost:3210/`:
 npm test
 ```
 
-Compiles `dist/`, runs strict TypeScript typechecking, checks `public/app.js` syntax, and runs `demo:mock` (16/16) plus the offline unit test suite (163/163) — **179/179 checks** with zero network calls.
+Compiles `dist/`, runs strict TypeScript typechecking, checks `public/app.js` syntax, and runs `demo:mock` (16/16) plus the offline unit test suite (186/186) — **202/202 checks** with zero network calls.
 
 ---
 
@@ -119,7 +120,7 @@ const devtools = createFluxServer({ port: 3210 });
 await devtools.start();
 const detach = devtools.attachEngine(engine);
 
-engine.startIntent('Search core modules in parallel and summarize the architecture.', 400);
+engine.startIntent('Search core modules in parallel and summarize the architecture.', { depth: 'deep' });
 await engine.waitForQuiescence(90_000);
 
 const boardSnapshot = engine.exportBlackboard();

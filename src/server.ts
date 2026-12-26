@@ -3,7 +3,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
-import { FluxEngine } from './engine.js';
+import { DEPTH_BUDGETS, FluxEngine } from './engine.js';
 import { MockScenarioProvider, createLLMProvider, resolveLLMConfigFromEnv, parseReasoningEffort, installMockImpulses } from './llm.js';
 import { createProdSlowQueryResonanceRule } from './resonance.js';
 import { clampTimeScale, createDefaultTools, createLiveDemoTools, type InMemoryWorkspace, ToolRegistry } from './tools.js';
@@ -141,7 +141,7 @@ export interface FluxServerOptions {
   snapshotThrottleMs?: number;
   traceFilePath?: string | null;
   quiet?: boolean;
-  maxSessionEnergy?: number;
+  maxSessionEnergy?: number | null;
   resonanceEnergyPool?: number;
 }
 
@@ -169,9 +169,9 @@ function createIdleSnapshot(): EngineSnapshot {
       unlimitedEnergy: false,
       cThink: 10,
       eMin: 10,
-      maxSessionEnergy: 500,
+      maxSessionEnergy: null,
       totalEnergyInjected: 0,
-      remainingSessionBudget: 500,
+      remainingSessionBudget: null,
       resonanceEnergyPool: 120,
       resonanceEnergyUsed: 0,
     },
@@ -304,13 +304,19 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
         timeScaleRange: { min: 0.5, max: 10 },
         defaultSandboxTools: true,
         liveTools: (options.tools ?? createLiveDemoTools().tools).listDescriptors().map(t => t.name),
+        depthPresets: [
+          { id: 'quick', label: '快速', energy: DEPTH_BUDGETS.quick },
+          { id: 'standard', label: '标准', energy: DEPTH_BUDGETS.standard },
+          { id: 'deep', label: '深度', energy: DEPTH_BUDGETS.deep },
+          { id: 'long', label: '长任务', energy: DEPTH_BUDGETS.long },
+        ],
         liveDefaults: {
           timeoutMs: Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : 90000,
           toolDedupTtlMs: 60_000,
           enableQuiescenceGuard: true,
-          unlimitedEnergy: false, initialEnergy: 400, impulseEnergy: 200,
+          unlimitedEnergy: false, initialEnergy: DEPTH_BUDGETS.deep, impulseEnergy: DEPTH_BUDGETS.deep, defaultDepth: 'deep',
         },
-        scenarios: [{ id: 's2', label: 'v3.0 平权念头流全景剧本（一步即焚 + 异步工具自动接力 + 热转向写护栏 + 跨分支联想收敛）' }],
+        scenarios: [{ id: 's2', label: '订单慢查询排查（并发只读去重 + 写拦截 + 规则汇聚）' }],
       };
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(payload));
@@ -402,9 +408,10 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
     const engine = new FluxEngine({
       provider,
       tools,
-      maxSessionEnergy: options.maxSessionEnergy ?? (mode === 'live' ? 2000 : 500),
+      maxSessionEnergy: options.maxSessionEnergy ?? (mode === 'mock' ? 500 : null),
+      defaultImpulseEnergy: mode === 'live' ? DEPTH_BUDGETS.deep : undefined,
       unlimitedEnergy,
-      autoReplenishOnIdle: mode === 'live',
+      autoReplenishOnIdle: mode === 'live' && options.maxSessionEnergy == null,
       resonanceEnergyPool: options.resonanceEnergyPool ?? 120,
       resonanceRules,
       enableQuiescenceGuard: mode === 'live',
@@ -499,7 +506,7 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
       const initialEnergy =
         typeof msg.energy === 'number' && Number.isFinite(msg.energy) && msg.energy > 0
           ? msg.energy
-          : mode === 'live' ? 400 : 120;
+          : mode === 'live' ? DEPTH_BUDGETS.deep : 120;
 
       if ((msg.protocol !== undefined && !protocols.includes(msg.protocol)) ||
           (msg.model !== undefined && typeof msg.model !== 'string') ||

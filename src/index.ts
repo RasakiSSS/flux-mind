@@ -1,4 +1,4 @@
-export { FluxEngine, ToolRunner } from './engine.js';
+export { FluxEngine, ToolRunner, PRIORITY_WEIGHTS, DEPTH_BUDGETS } from './engine.js';
 export { Blackboard } from './blackboard.js';
 export { SurfaceGate, bigramDiceSimilarity } from './gate.js';
 export { ResonanceEngine } from './resonance.js';

@@ -73,14 +73,26 @@
           />
         </div>
 
-        <div id="budget-wrap" class="control-select-wrap" style="display: none;" title="单轮初始能量预算（每步消耗 C_think=10，低于 E_min=10 停止派生）">
-          <label class="ctrl-label" for="budget-select">能量</label>
+        <div id="budget-wrap" class="control-select-wrap" style="display: none;" title="单次提问的思考深度预算（每步消耗 C_think=10，低于 E_min=10 停止派生）">
+          <label class="ctrl-label" for="budget-select">深度</label>
           <select id="budget-select" class="hud-select">
-            <option value="150">150</option>
-            <option value="400" selected>400 (默认)</option>
-            <option value="1000">1000</option>
+            <option value="30">快速 (30)</option>
+            <option value="100">标准 (100)</option>
+            <option value="250" selected>深度 (250)</option>
+            <option value="400">长任务 (400)</option>
+            <option value="__custom__">自定义…</option>
             <option value="unlimited">不限</option>
           </select>
+          <input
+            id="budget-custom-input"
+            class="hud-input narrow hidden"
+            type="number"
+            min="20"
+            max="5000"
+            step="10"
+            placeholder="如 600"
+            title="输入自定义单次提问预算（≥ 20）"
+          />
         </div>
 
         <label id="stream-wrap" class="toggle-chip" style="display: none;" title="启用 SSE 流式输出">
@@ -105,10 +117,10 @@
           <span id="engine-state-text">IDLE</span>
         </div>
 
-        <div class="energy-hud" title="会话累计分配能量 / 会话上限">
+        <div class="energy-hud uncapped" title="累计分配预算（单次提问按深度档位独立生效）">
           <div class="energy-hud-top">
-            <span class="ctrl-label">能量</span>
-            <span id="energy-ledger-text" class="mono-val">0 / 500</span>
+            <span class="ctrl-label">预算</span>
+            <span id="energy-ledger-text" class="mono-val">累计 0</span>
           </div>
           <div class="energy-bar-track">
             <div id="energy-bar-fill" class="energy-bar-fill" style="width: 0%"></div>

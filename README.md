@@ -1,6 +1,6 @@
 # flux-mind
 
-[![Version](https://img.shields.io/badge/version-3.0.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-179%2F179_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
+[![Version](https://img.shields.io/badge/version-3.0.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-202%2F202_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
 
 **简体中文** | [English](./README.en.md)
 
@@ -18,15 +18,16 @@
    - 每个节点仅执行 1 次无状态模型调用（`[system, user] -> [assistant]`），完成后立即释放并发槽位与本地上下文；不存在主代理与子代理的权限区分，所有节点均可读写计划锚点（`plan_anchor`）、派生后续节点（`spawn`）、调用外部工具或输出回复（`surface`）。
    - 内核仅内置 3 个系统调用：`write_board`、`spawn`、`surface`。
 2. **异步工具接力（Tool-as-Relay）**
-   - 外部工具以原生 `tool_calls` 暴露（自动附加可选参数 `onResultFocus` 与 `allocatedEnergy`，执行前由内核剥离）。
+   - 外部工具以原生 `tool_calls` 暴露（自动附加可选参数 `onResultFocus`，执行前由内核剥离）。
    - 节点发起工具调用后立即退出并释放并发槽位，I/O 期间不占用活跃节点槽位；`ToolRunner`（内置只读单飞去重与短时缓存）完成该批工具并将 `tool_result` 写入黑板后，自动创建携带该结果的后继节点继续执行。
    - 所有节点共享完全一致的 `system + tools` 前缀，可直接复用各厂商 API 的 Prefix KV Cache，并避免多轮工具链回放时的 `thinking` 签名兼容性问题。
 3. **黑板分层上下文（Tiered Blackboard Slice）**
    - 直系接力节点通过 `pinnedEntryIds` 读取完整无损的 `tool_result` 与多模态分片。
    - 非置顶的历史长 `tool_result` 在常规黑板切片中自动截断摘要（默认上限 `1600` 字符），并按指数半衰期衰减排序，保证长链路执行时的单次上下文体积恒定。
-4. **能量预算控制（Energy Conservation）**
-   - 每次推理扣除固定开销 `cThink`（默认 `10`），可用余额 $E_{\text{rem}} = E_{\text{in}} - C_{\text{think}}$。
-   - 同一节点派生的所有 `spawn` 与工具接力共享 $E_{\text{rem}}$（$\sum E_{\text{child}} \le E_{\text{rem}}$，未指定时自动均分，超额时按比例缩放）；分配值低于 `eMin`（默认 `10`）的分支直接丢弃。串行接力呈线性消耗，过度并发分叉呈几何衰减并自动收敛。亦支持 `unlimitedEnergy: true`（由 `maxRelayDepth` 限制最大深度）。
+4. **单次深度预算与优先级调度（Priority Queue & Energy Conservation）**
+   - 能量在内核层作为去中心化算力代币，同时决定**队列调度优先级**与**分支探索深度**；调度队列按 `energy` 降序、同能量按新 `epoch` 优先出队，使核心主线与用户插话天然压倒低优旧支线。
+   - 每次推理扣除 `cThink`（默认 `10`），余额 $E_{\text{rem}} = E_{\text{in}} - C_{\text{think}}$ 由内核自动守恒切分：单路续接 100% 继承余额；多路并发时模型只需传粗粒度 `priority`（`high | normal | low`，权重 `4:2:1`，默认 `normal`），无需心算具体数字；低于 `eMin`（默认 `10`）的分支自动剪枝。
+   - 预算默认归属**单次提问/追问深度档位**（内置 `DEPTH_BUDGETS`：`quick: 30` / `standard: 100` / `deep: 250` / `long: 400`），默认不设整场会话硬上限；需要全局封顶时可显式配置可选风控参数 `maxSessionEnergy`，亦支持 `unlimitedEnergy: true`（由 `maxRelayDepth` 限深）。
 5. **运行中追加指令（Epoch 并发控制）与输出过滤（`SurfaceGate`）**
    - 运行期间输入新指令会递增全局 `epoch`、向黑板写入高权重 `user_impulse` 并启动新节点，无需中止在途任务。旧 `epoch` 节点的客观事实写入照常保留，派生的后继节点自动同步至最新 `epoch`；旧 `epoch` 的 `effect: "write"` 外部写工具会被拦截（`TOOL_BLOCKED_STALE_WRITE`）并转交新 `epoch` 节点重审，过期 `surface` 直接拦截（`stale_epoch`）。
    - `SurfaceGate` 在单节点运行时 0ms 直接输出；存在并发节点时启用 `300ms` 合并窗口过滤近似重复输出（`debounced_merged`）。
@@ -68,7 +69,7 @@ npm run server
 
 访问 `http://localhost:3210/`：
 - **Mock 模式**：无需 API Key，演示并行探测、只读工具单飞去重、异步工具接力、运行中追加约束拦截写操作以及跨分支规则触发。
-- **Live 模式**：复制 `.env.example` 为 `.env` 并配置任一协议密钥，在顶栏选择协议、思考档位与能量预算（默认 `400`），可使用内置内存工作区工具（`list/read/write/delete_workspace_doc`，上限 256 个文件，以及带 SSRF 防护的 `fetch_url_excerpt`），也可运行 `npm run demo:live` 使用命令行交互（支持 `/status`、`/board`、`/docs`、`/kill <id>`、`/stop`）。
+- **Live 模式**：复制 `.env.example` 为 `.env` 并配置任一协议密钥，在顶栏选择协议、思考档位与单次深度预算（`快速 30` / `标准 100` / `深度 250` / `长任务 400` / 自定义 / 不限），可使用内置内存工作区工具（`list/read/write/delete_workspace_doc`，上限 256 个文件，以及带 SSRF 防护的 `fetch_url_excerpt`），也可运行 `npm run demo:live` 使用命令行交互（支持 `/status`、`/board`、`/docs`、`/kill <id>`、`/stop`）。
 
 ### 构建与离线测试
 
@@ -76,7 +77,7 @@ npm run server
 npm test
 ```
 
-串行执行 ESM SDK 构建（`dist/`）、TypeScript 严格类型检查、`public/app.js` 语法检查、`demo:mock` 示例校验（16/16）与离线单测集（163/163），共 **179/179 项检查**，无外网请求。
+串行执行 ESM SDK 构建（`dist/`）、TypeScript 严格类型检查、`public/app.js` 语法检查、`demo:mock` 示例校验（16/16）与离线单测集（186/186），共 **202/202 项检查**，无外网请求。
 
 ---
 
@@ -119,7 +120,7 @@ const devtools = createFluxServer({ port: 3210 });
 await devtools.start();
 const detach = devtools.attachEngine(engine);
 
-engine.startIntent('并行检索核心模块并输出架构摘要', 400);
+engine.startIntent('并行检索核心模块并输出架构摘要', { depth: 'deep' });
 await engine.waitForQuiescence(90_000);
 
 const boardSnapshot = engine.exportBlackboard();

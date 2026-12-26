@@ -10,7 +10,7 @@ import { InMemoryWorkspace, ToolRegistry, createLiveDemoTools } from './tools.js
 import { OpenAICompatProvider, OpenAIResponsesProvider, AnthropicMessagesProvider, GeminiProvider, createLLMProvider } from './llm.js';
 import { createFluxServer } from './server.js';
 import type { FiberStreamEvent, LLMStreamDelta, ContentPart, LLMInferInput, LLMInferOutput,
-  LLMToolCall, TraceEventType, WsServerMessage } from './types.js';
+  LLMToolCall, SpawnPriority, UserInputOptions, TraceEventType, WsServerMessage } from './types.js';
 
 let checks = 0;
 function check(label: string, condition: unknown) {
@@ -25,12 +25,12 @@ function deferred<T>() {
 }
 
 const action = (name: string, args: Record<string, unknown> = {}) => ({ name, args, id: name });
-const spawn = (focusPrompt: string, energy?: number) => action('spawn', { focusPrompt, energy });
+const spawn = (focusPrompt: string, priority?: SpawnPriority) => action('spawn', priority ? { focusPrompt, priority } : { focusPrompt });
 const write = (entryType: string, content: string) => action('write_board', { entryType, content });
 const surface = (message: string, urgency = 'final') => action('surface', { message, urgency });
 const events = (engine: FluxEngine, type: TraceEventType) => engine.getTraceEvents().filter(e => e.type === type);
 type Script = (input: LLMInferInput, signal?: AbortSignal) => LLMToolCall[] | string | Promise<LLMToolCall[] | string>;
-function scenario(script: Script, energy = 100, options: Omit<FluxEngineOptions, 'provider'> = {}, parts?: ContentPart[]) {
+function scenario(script: Script, energy: number | UserInputOptions = 100, options: Omit<FluxEngineOptions, 'provider'> = {}, parts?: ContentPart[]) {
   const inputs: LLMInferInput[] = [];
   const engine = new FluxEngine({ quiet: true, traceFilePath: null, ...options,
     provider: { name: 'offline', async inferStep(input, signal) {
@@ -40,7 +40,7 @@ function scenario(script: Script, energy = 100, options: Omit<FluxEngineOptions,
         { content: '', toolCalls: result };
     } },
   });
-  engine.startIntent('test', { energy, parts });
+  engine.startIntent('test', typeof energy === 'number' ? { energy, parts } : energy);
   return { engine, inputs, async finish() {
     await engine.waitForQuiescence(2000);
     assert.equal(engine.getStatus().totalThoughtErrors, 0);
@@ -67,12 +67,12 @@ tools.register({ name: 'lookup', effect: 'read', description: 'lookup', paramete
     return String(args.key);
   } });
 const batch = scenario(({ packet }) => packet.incomingRelay ? '  finished  ' : [
-  action('lookup', { key: 'slow', onResultFocus: 'one', allocatedEnergy: 40 }),
-  action('lookup', { key: 'fast', onResultFocus: 'two', allocatedEnergy: 30 }),
+  action('lookup', { key: 'slow', onResultFocus: 'one' }),
+  action('lookup', { key: 'fast', onResultFocus: 'two' }),
 ], 100, { tools, maxConcurrency: 1, maxSliceEntries: 1 }, [imagePart]);
 await tick();
 const status = batch.engine.getStatus();
-check('finite by default', !status.unlimitedEnergy && status.maxSessionEnergy === 2000);
+check('finite by default', !status.unlimitedEnergy && status.maxSessionEnergy === null);
 check('zero held slots', status.activeThoughts === 0);
 check('both submissions in flight', status.activeTools === 2 && receivedArgs.length === 2);
 check('waiting for tools', !batch.engine.isQuiescent());
@@ -83,7 +83,9 @@ check('clean dispatch', events(batch.engine, 'TOOL_DISPATCH').every(e => Object.
 check('original schema untouched', Object.keys(schema.properties).join() === 'key');
 const first = batch.inputs[0]!;
 check('native tools', first.tools.map(t => t.name).join() === 'write_board,surface,spawn,lookup');
-check('optional relay fields', Object.keys(first.tools[3]!.parametersSchema.properties as object).length === 3);
+const spawnProps = first.tools[2]!.parametersSchema.properties as Record<string, { enum?: string[] }>;
+check('spawn priority schema', spawnProps.priority?.enum?.join() === 'high,normal,low' && !('energy' in spawnProps));
+check('only focus added to lookup', Object.keys(first.tools[3]!.parametersSchema.properties as object).sort().join() === 'key,onResultFocus');
 check('initial media', Array.isArray(first.messages[0]?.content) && first.messages[0].content.length === 2);
 check('base metabolism', envelope(first).thought.remainingEnergyAfterThink === 90);
 fast.resolve('quick');
@@ -104,7 +106,8 @@ check('two completed tools', incoming.incomingRelay.completedTools.length === 2)
 check('both results pinned', second.packet.pinnedEntryIds?.length === 2 && incoming.blackboard.length === 3);
 check('lossless tool result', incoming.blackboard[1].content === huge && incoming.blackboard[1].assets[0].id === 'img');
 check('media handoff', Array.isArray(second.messages[0]?.content) && second.messages[0].content[1]?.type === 'image_url');
-check('single ID reserved', events(batch.engine, 'TOOL_DONE').every(e => e.data?.relayThoughtId === second.packet.id && e.data?.relayEnergy === 70));
+check('relay inherits full balance', second.packet.energy === 90);
+check('single ID reserved', events(batch.engine, 'TOOL_DONE').every(e => e.data?.relayThoughtId === second.packet.id && e.data?.relayEnergy === 90));
 check('no lingering pending entries', !snapshot.blackboard.activeEntries.some(e => e.type === 'pending_tool'));
 check('plain text implicit final', snapshot.surfaces.passed[0]?.message === 'finished' && snapshot.surfaces.passed[0].reasoning === 'analysis');
 check('one quiescence', events(batch.engine, 'ENGINE_QUIESCENT').length === 1);
@@ -134,11 +137,73 @@ check('no fake synthesis', !events(peers.engine, 'RESONANCE_FIRE').length);
 const observer = scenario(i => i.packet.parentId ? 'checkpoint' : [write('decision', 'evidence')], 100, { enableQuiescenceGuard: true });
 await observer.finish();
 check('observer on silent evidence', observer.inputs.length === 2 && observer.inputs[1]?.packet.focusPrompt.includes('未完成'));
-const scaled = scenario(i => i.packet.parentId ? [] : [spawn('alpha', 80), spawn('beta', 40), spawn('alpha', 80)]);
+const scaled = scenario(i => i.packet.parentId ? [] : [spawn('core', 'high'), spawn('other', 'normal'), spawn('core', 'high')]);
 await scaled.finish();
 check('duplicate before division', events(scaled.engine, 'THOUGHT_DEDUP').length === 1);
 check('proportional scaling', scaled.inputs.slice(1).map(i => i.packet.energy).join() === '60,30');
 check('scaling trace', events(scaled.engine, 'THOUGHT_SPAWN').slice(1).every(e => e.data?.scaled));
+
+for (const [label, energy, calls, expected] of [
+  ['single low priority', 390, [spawn('ch2', 'low')], '380'],
+  ['high and low', 110, [spawn('core', 'high'), spawn('side', 'low')], '80,20'],
+  ['three priorities', 80, [spawn('main', 'high'), spawn('sub', 'normal'), spawn('guess', 'low')], '40,20,10'],
+  ['normal relay', 100, [spawn('side', 'low'), action('lookup', { key: 'parallel' })], '30,60'],
+  ['normalize priorities', 100, [action('spawn', { focusPrompt: 'a', priority: 'HIGH' }),
+    action('spawn', { focusPrompt: 'b', priority: 'invalid' })], '60,30'],
+] as const) {
+  const split = scenario(i => i.packet.parentId ? [] : [...calls], energy, { tools });
+  await split.finish();
+  check(label, split.inputs.slice(1).map(i => i.packet.energy).join() === expected);
+}
+const pruned = scenario(i => i.packet.parentId ? [] : [spawn('core', 'high'), spawn('noise', 'low')], 50);
+await pruned.finish();
+const drop = events(pruned.engine, 'ENERGY_DROP')[0]?.data;
+check('core survives', pruned.inputs.length === 2 && pruned.inputs[1]?.packet.energy === 32 &&
+  events(pruned.engine, 'THOUGHT_SPAWN')[1]?.data?.priority === 'high');
+check('noise pruned', drop?.target === 'noise' && drop.priority === 'low' &&
+  drop.allocatedEnergy === 8 && drop.reason === 'below_E_min');
+
+const ordered = scenario(i => i.packet.parentId ? [] : [spawn('low first', 'low'), spawn('high second', 'high')],
+  110, { maxConcurrency: 1 });
+await ordered.finish();
+check('highest energy runs first', ordered.inputs.slice(1).map(i => i.packet.focusPrompt).join() === 'high second,low first');
+for (const energy of [200, 45]) {
+  const pause = deferred<LLMToolCall[]>();
+  const redirect = scenario(({ packet }) => packet.id === 'T1' ? [spawn('first'), spawn('second')] :
+    packet.id === 'T2' ? pause.promise : [], 100, { maxConcurrency: 1 });
+  await tick();
+  check('FIFO for equal peers', redirect.inputs[1]?.packet.id === 'T2');
+  redirect.engine.injectUserInput('urgent redirect', energy);
+  check('queued order ' + energy, redirect.engine.getSnapshot().queuedThoughts.map(p => p.id).join() === 'T4,T3');
+  pause.resolve([]);
+  await redirect.finish();
+  check('redirect order ' + energy, redirect.inputs.map(i => i.packet.id).join() === 'T1,T2,T4,T3');
+}
+
+const quick = scenario(() => [], { depth: 'quick' });
+await quick.finish();
+check('quick depth', quick.inputs[0]?.packet.energy === 30);
+const deep = scenario(() => [], { depth: 'deep' });
+await deep.finish();
+check('deep depth', deep.inputs[0]?.packet.energy === 250);
+for (let turn = 1; turn <= 5; turn++) {
+  deep.engine.injectUserInput('follow up ' + turn, { depth: 'long' });
+  await deep.finish();
+}
+const ledger = deep.engine.getEnergyLedger();
+check('uncapped turns', ledger.totalEnergyInjected === 2250 && ledger.remainingSessionBudget === null &&
+  !events(deep.engine, 'SESSION_BUDGET_CAPPED').length);
+const capped = scenario(() => [], 100, { maxSessionEnergy: 150 });
+await capped.finish();
+capped.engine.injectUserInput('follow up', { depth: 'standard' });
+await capped.finish();
+check('explicit session cap', capped.inputs[1]?.packet.energy === 50 && capped.engine.getStatus().remainingSessionBudget === 0 &&
+  events(capped.engine, 'SESSION_BUDGET_CAPPED').length === 1);
+
+const low = scenario(() => [spawn('too little', 'low')], 16);
+await low.finish();
+const lowDrop = events(low.engine, 'ENERGY_DROP')[0]?.data;
+check('single path below minimum', low.inputs.length === 1 && lowDrop?.reason === 'below_E_min' && lowDrop.allocatedEnergy === 6);
 for (const maxConcurrency of [1, 2]) {
   const siblings = scenario(({ packet }) => {
     if (packet.id === 'T1') return [spawn('probe'), spawn('shared focus')];
@@ -153,9 +218,9 @@ for (const maxConcurrency of [1, 2]) {
     duplicates.length === 1 && duplicates[0]?.data?.parentId === 'T2' && duplicates[0].data.matchedThoughtId === 'T3' &&
     attempts.length === 2 && attempts[1]?.packet.parentId === 'T4');
 }
-const mixed = scenario(i => i.packet.parentId ? [] : [spawn('alpha', 30), spawn('beta'), action('lookup', { key: 'simple' })], 120, { tools });
+const mixed = scenario(i => i.packet.parentId ? [] : [spawn('alpha', 'low'), spawn('beta'), action('lookup', { key: 'simple' })], 120, { tools });
 await mixed.finish();
-check('leftover split', mixed.inputs.slice(1).map(i => i.packet.energy).join() === '30,40,40');
+check('default normal weights', mixed.inputs.slice(1).map(i => i.packet.energy).join() === '44,22,44');
 const tiny = scenario(() => [spawn('tiny'), action('lookup', { key: 'tiny' })], 28, { tools });
 await tiny.finish();
 check('two drops', events(tiny.engine, 'ENERGY_DROP').map(e => e.data?.kind).join() === 'spawn,tool_relay');
@@ -167,7 +232,7 @@ check('linear conservation', linear.inputs.every((i, n) => i.packet.energy === 2
 const branching = scenario(({ packet }) => Array.from({ length: 5 }, (_, n) => spawn(packet.id + ' branch ' + n)), 210);
 await branching.finish();
 check('five-way extinction', branching.inputs.length === 6 && events(branching.engine, 'ENERGY_DROP').length === 25);
-const unlimited = scenario(() => [spawn('repeat', 1)], 1, { unlimitedEnergy: true, maxAutoRelays: 4 });
+const unlimited = scenario(() => [spawn('repeat', 'low')], 1, { unlimitedEnergy: true, maxAutoRelays: 4 });
 await unlimited.finish();
 check('unlimited SDK', unlimited.inputs.length === 5 && unlimited.inputs.every(i => i.packet.energy === 100));
 check('depth safety', events(unlimited.engine, 'ENERGY_DROP')[0]?.data?.reason === 'max_relay_depth');
@@ -185,7 +250,7 @@ const pivot = deferred<LLMToolCall[]>();
 const stale = scenario(i => i.packet.id === 'T1' ? pivot.promise : [], 100, { tools });
 stale.engine.injectUserInput('new instructions');
 pivot.resolve([write('fact', 'evidence'), write('plan_anchor', 'obsolete'), write('steering_summary', 'obsolete'),
-  surface('obsolete'), spawn('fresh'), action('mutate', { allocatedEnergy: 2 }), action('lookup', { key: 'safe' })]);
+  surface('obsolete'), spawn('fresh'), action('mutate'), action('lookup', { key: 'safe' })]);
 const fresh = await stale.finish();
 check('default impulse grant', stale.inputs[1]?.packet.energy === 200);
 check('old fact allowed', fresh.blackboard.activeEntries.some(e => e.content === 'evidence' && e.epoch === 1));
@@ -193,7 +258,8 @@ check('control rejected', events(stale.engine, 'BOARD_BLOCKED_STALE_CONTROL').le
 check('surface rejected', fresh.surfaces.blocked[0]?.reason === 'stale_epoch');
 check('write never executed', writes === 0 && events(stale.engine, 'TOOL_BLOCKED_STALE_WRITE').length === 1);
 const review = stale.inputs.find(i => i.packet.role === 'review')!.packet;
-check('funded review', review.energy === 10 && fresh.energyLedger.totalEnergyInjected === 308);
+check('spawn, relay and review split equally', stale.inputs.slice(2).map(i => i.packet.energy).join() === '30,30,30' &&
+  fresh.energyLedger.totalEnergyInjected === 300);
 const death = events(stale.engine, 'THOUGHT_DIE').find(e => e.thoughtId === 'T1')?.data;
 check('death accounts for spawn, relay and review without session top-up',
   death?.initialEnergy === 100 && death.thinkCost === 10 && death.remainingEnergy === 90 && death.allocatedEnergy === 90);
@@ -204,6 +270,15 @@ check('fresh spawns', stale.inputs.slice(2).every(i => i.packet.baseEpoch === 2 
 check('stale parent marker', events(stale.engine, 'THOUGHT_SPAWN').filter(e => e.data?.inheritedFromStaleParent).length === 3);
 check('relay current epoch', events(stale.engine, 'TOOL_DONE')[0]?.data?.relayEpoch === 2);
 check('deduplicated impulse', stale.engine.injectUserInput('new instructions').deduplicated);
+
+const lowPivot = deferred<LLMToolCall[]>();
+const lowStale = scenario(i => i.packet.id === 'T1' ? lowPivot.promise : [], 12, { tools });
+lowStale.engine.injectUserInput('new instructions');
+lowPivot.resolve([action('mutate')]);
+const funded = await lowStale.finish();
+check('review borrows eight from session', writes === 0 && funded.energyLedger.totalEnergyInjected === 12 + 200 + 8 &&
+  lowStale.inputs.find(i => i.packet.role === 'review')?.packet.energy === 10);
+check('parent funds only two', events(lowStale.engine, 'THOUGHT_DIE').find(e => e.thoughtId === 'T1')?.data?.allocatedEnergy === 2);
 
 const gate = new SurfaceGate();
 const req = { thoughtId: 'a', message: 'hello there', currentEpoch: 1, baseEpoch: 1 };
