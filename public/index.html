@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Flux-Mind Studio — 众念平权 · 一步即焚实时遥测控制台</title>
+  <title>Flux-Mind Studio</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -28,19 +28,19 @@
         </div>
 
         <div id="scenario-wrap" class="control-select-wrap">
-          <label class="ctrl-label" for="scenario-select">剧本</label>
+          <label class="ctrl-label" for="scenario-select">示例</label>
           <select id="scenario-select" class="hud-select">
-            <option value="s2" selected>v3.0 平权念头流全景剧本</option>
+            <option value="s2" selected>订单慢查询排查</option>
           </select>
         </div>
 
-        <div id="timescale-wrap" class="control-slider-wrap" title="Mock 慢放倍率（放慢推理与工具延迟，方便肉眼观测与中途插话）">
-          <label class="ctrl-label" for="timescale-slider">慢放</label>
+        <div id="timescale-wrap" class="control-slider-wrap" title="Mock 延迟倍率">
+          <label class="ctrl-label" for="timescale-slider">倍率</label>
           <input id="timescale-slider" type="range" min="0.5" max="10" step="0.5" value="6" />
           <span id="timescale-value" class="mono-val">6.0x</span>
         </div>
 
-        <div id="protocol-wrap" class="control-select-wrap" style="display: none;" title="Live 原生接口协议（零外部依赖支持 OpenAI Chat / Responses / Anthropic Messages / Gemini API）">
+        <div id="protocol-wrap" class="control-select-wrap" style="display: none;" title="LLM 接口协议">
           <label class="ctrl-label" for="protocol-select">协议</label>
           <select id="protocol-select" class="hud-select">
             <option value="openai-chat" selected>OpenAI Chat</option>
@@ -50,7 +50,7 @@
           </select>
         </div>
 
-        <div id="reasoning-wrap" class="control-select-wrap" style="display: none;" title="跨协议推理思考档位（默认 off 不发送思考字段；支持 low..max 及 More reasoning... 自定义档位直通透传）">
+        <div id="reasoning-wrap" class="control-select-wrap" style="display: none;" title="推理强度（reasoning_effort）">
           <label class="ctrl-label" for="reasoning-select">思考</label>
           <select id="reasoning-select" class="hud-select">
             <option value="off" selected>off</option>
@@ -68,46 +68,46 @@
             maxlength="64"
             spellcheck="false"
             autocomplete="off"
-            placeholder="自定义档位…"
-            title="输入自定义 reasoning_effort 档位或 Token 预算（如 minimal / ultra / 24576），不做暗箱降级"
+            placeholder="自定义值…"
+            title="输入自定义 reasoning_effort 或 token 预算"
           />
         </div>
 
-        <div id="budget-wrap" class="control-select-wrap" style="display: none;" title="热力学能量预算（每跳固定扣除 C_think=10，低于 E_min=10 自然消亡；单线工具接力线性扣能，盲目并行分叉几何衰减）">
+        <div id="budget-wrap" class="control-select-wrap" style="display: none;" title="单轮初始能量预算（每步消耗 C_think=10，低于 E_min=10 停止派生）">
           <label class="ctrl-label" for="budget-select">能量</label>
           <select id="budget-select" class="hud-select">
-            <option value="150">轻量 150 (≈15跳)</option>
-            <option value="400" selected>标准 400 (≈40跳 · 默认)</option>
-            <option value="1000">长篇 1000 (≈100跳)</option>
-            <option value="unlimited">∞ 无限沙盒</option>
+            <option value="150">150</option>
+            <option value="400" selected>400 (默认)</option>
+            <option value="1000">1000</option>
+            <option value="unlimited">不限</option>
           </select>
         </div>
 
-        <label id="stream-wrap" class="toggle-chip" style="display: none;" title="启用 SSE 流式传输（实时透传思考链与 Markdown 正文 Token）">
+        <label id="stream-wrap" class="toggle-chip" style="display: none;" title="启用 SSE 流式输出">
           <input id="toggle-stream" type="checkbox" checked />
           <span>流式</span>
         </label>
 
-        <label id="sandbox-wrap" class="toggle-chip" style="display: none;" title="挂载零磁盘污染的内存沙箱工作区工具（list/read/write_workspace_doc + 防 SSRF fetch_url_excerpt），可演示并行取证、单飞去重与 Epoch 过时写护栏">
+        <label id="sandbox-wrap" class="toggle-chip" style="display: none;" title="启用内存工作区读写与公网网页摘要工具">
           <input id="toggle-sandbox" type="checkbox" checked />
-          <span>沙箱工具</span>
+          <span>内置工具</span>
         </label>
       </div>
 
       <div class="hud-right">
-        <div id="epoch-badge" class="epoch-badge" title="当前乐观并发 Epoch 版本">
+        <div id="epoch-badge" class="epoch-badge" title="当前 Epoch 版本">
           <span class="epoch-label">EPOCH</span>
           <span id="epoch-value" class="epoch-num">E1</span>
         </div>
 
         <div id="engine-state-pill" class="hud-pill engine-quiescent">
           <span class="dot"></span>
-          <span id="engine-state-text">QUIESCENT 全网静默</span>
+          <span id="engine-state-text">IDLE</span>
         </div>
 
-        <div class="energy-hud" title="会话总能量账本 (totalEnergyInjected / maxSessionEnergy)">
+        <div class="energy-hud" title="会话累计分配能量 / 会话上限">
           <div class="energy-hud-top">
-            <span class="ctrl-label">会话能量</span>
+            <span class="ctrl-label">能量</span>
             <span id="energy-ledger-text" class="mono-val">0 / 500</span>
           </div>
           <div class="energy-bar-track">
@@ -115,70 +115,68 @@
           </div>
         </div>
 
-        <div class="resonance-hud" title="黑板联想唤醒池剩余能量">
+        <div class="resonance-hud" title="规则触发池剩余能量">
           <span class="res-icon">✦</span>
-          <span class="ctrl-label">联想池</span>
+          <span class="ctrl-label">触发池</span>
           <span id="resonance-pool-text" class="mono-val">120</span>
         </div>
       </div>
     </header>
 
-    <!-- Live Mode Toast / Notice -->
     <div id="hud-toast" class="hud-toast hidden" role="status" aria-live="polite"></div>
 
-    <!-- ==================== 3-Column Main Telemetry Grid ==================== -->
+    <!-- ==================== 3-Column Main Grid ==================== -->
     <main class="studio-grid">
-      <!-- Left Column: True Full-Duplex Dialogue Stream -->
+      <!-- Left Column: Dialogue -->
       <section class="panel panel-chat">
         <div class="panel-header">
           <div class="panel-title">
             <span class="title-dot cyan"></span>
-            <span>全双工对话流</span>
+            <span>对话</span>
           </div>
-          <label class="toggle-chip" title="以半透明删除线透视被 SurfaceGate 拦下的过时/重复/300ms合并发言">
+          <label class="toggle-chip" title="显示被 SurfaceGate 过滤的过期或重复输出">
             <input id="toggle-ghost-surfaces" type="checkbox" checked />
-            <span>透视拦截</span>
+            <span>已拦截</span>
             <span id="blocked-count-badge" class="mini-badge red">0</span>
           </label>
         </div>
 
-        <div id="thought-ripples" class="thought-ripples hidden" aria-live="polite"></div>
-
         <div id="chat-stream" class="chat-stream">
           <div class="empty-hint">
-            <div class="empty-title">众念平权意识流引擎已就绪 (v3.0)</div>
+            <div class="empty-title">就绪</div>
             <p>
-              点击下方 <strong>启动意识流</strong>（默认 6x 慢放），观察右侧<strong>一步即焚</strong>念头分叉与<strong>工具自动异步接力</strong>；
-              运转期间可点住任意跑偏念头<strong>定点拍死</strong>，或直接敲回车<strong>中途插话</strong>，无需等待、绝不中断。
+              输入任务后点击 <strong>运行</strong>。执行期间可随时发送新指令更新约束，或终止单个运行中的节点。
             </p>
           </div>
         </div>
 
         <div class="chat-dock">
+          <div id="thought-ripples" class="thought-ripples hidden" aria-live="polite"></div>
+
           <div class="quick-capsules">
             <button
               class="capsule-btn"
               type="button"
-              data-impulse="别查测试库了，只看生产库！"
-              title="随时触发 epoch++ 切换至生产库"
+              data-impulse="只排查生产库，忽略测试库"
+              title="追加环境约束（触发 Epoch 递增）"
             >
-              ⚡ 别查测试库了，只看生产库！
+              只查生产库
             </button>
             <button
               class="capsule-btn"
               type="button"
-              data-impulse="确认缺索引后严禁直接改库，只输出 Online DDL 与回滚预案！"
-              title="追加第二条写保护约束（触发多轮累积约束与写工具复核）"
+              data-impulse="确认缺索引后不要直接执行 DDL，只输出变更与回滚方案"
+              title="追加写操作限制"
             >
-              🛡 严禁执行写库 DDL，只给方案
+              禁止直接执行 DDL
             </button>
             <button
               class="capsule-btn"
               type="button"
-              data-impulse="顺便把去年归档表也全扫描一遍"
-              title="测试高频追问与会话预算上限"
+              data-impulse="补充检查历史归档表"
+              title="追加排查项"
             >
-              📦 顺便扫描归档表
+              检查归档表
             </button>
           </div>
 
@@ -189,54 +187,54 @@
               id="chat-input"
               class="chat-input"
               rows="2"
-              placeholder="输入任务或随时敲回车中途插话（支持 Ctrl+V 粘贴 / 拖拽图片，永不锁死）…"
-            >排查订单接口突然变慢</textarea>
+              placeholder="输入任务或追加指令（支持 Ctrl+V 粘贴 / 拖拽图片）…"
+            >排查订单接口延迟升高原因</textarea>
             <div class="chat-actions">
-              <button id="btn-attach" class="btn-secondary btn-attach" type="button" title="上传或 Ctrl+V 粘贴图片（多模态协议透传至私有草稿箱，黑板仅留轻量指针）">
-                🖼 贴图
+              <button id="btn-attach" class="btn-secondary btn-attach" type="button" title="添加或粘贴图片">
+                图片
               </button>
-              <button id="btn-restart" class="btn-secondary" type="button" title="以此输入作为全新 root_intent 重新启动（清空当前会话）">
-                ↺ 新一轮
+              <button id="btn-restart" class="btn-secondary" type="button" title="清空当前会话并重新运行">
+                重置
               </button>
-              <button id="btn-stop" class="btn-stop" type="button" disabled title="立即掐断所有在途推理、在途工具与排队念头（完整保留已输出内容与黑板记忆，随时可继续）">
-                ⏹ 掐断
+              <button id="btn-stop" class="btn-stop" type="button" disabled title="停止所有运行中的节点与工具（保留黑板与工作区状态）">
+                停止
               </button>
               <button id="btn-send" class="btn-primary" type="submit">
-                ▶ 启动意识流
+                运行
               </button>
             </div>
           </form>
         </div>
       </section>
 
-      <!-- Center Column: Live SVG DAG Topology + Node Inspector -->
+      <!-- Center Column: Execution Graph + Node Inspector -->
       <section class="panel panel-dag">
         <div class="panel-header">
           <div class="panel-title">
             <span class="title-dot emerald"></span>
-            <span>实时意识流拓扑图</span>
-            <span id="dag-stats-text" class="sub-meta">0 节点 · 0 连线</span>
+            <span>执行图</span>
+            <span id="dag-stats-text" class="sub-meta">0 节点 · 0 边</span>
           </div>
           <div class="dag-controls">
-            <label class="toggle-chip" title="显示被能量下限 E_min 或贪心重分配丢弃的断头分支">
+            <label class="toggle-chip" title="显示因能量不足被丢弃的节点">
               <input id="toggle-energy-drops" type="checkbox" checked />
-              <span>丢弃枝</span>
+              <span>显示丢弃</span>
             </label>
             <button id="btn-zoom-out" class="icon-btn" type="button" title="缩小">−</button>
             <span id="zoom-level-text" class="mono-val zoom-readout">100%</span>
             <button id="btn-zoom-in" class="icon-btn" type="button" title="放大">+</button>
-            <button id="btn-fit-view" class="icon-btn wide" type="button" title="自适应居中">⌖ 居中</button>
+            <button id="btn-fit-view" class="icon-btn wide" type="button" title="适应画布">适应</button>
           </div>
         </div>
 
         <div class="dag-legend">
-          <span class="legend-item"><i class="swatch running"></i>活跃念头</span>
-          <span class="legend-item"><i class="swatch dead"></i>一步即焚</span>
-          <span class="legend-item"><i class="swatch tool"></i>异步工具接力</span>
-          <span class="legend-item"><i class="swatch dedup"></i>单飞合并</span>
-          <span class="legend-item"><i class="swatch write-block"></i>写护栏拦截</span>
-          <span class="legend-item"><i class="swatch resonance"></i>✦ 联想唤醒</span>
-          <span class="legend-item"><i class="swatch epoch"></i>Epoch冲击波</span>
+          <span class="legend-item"><i class="swatch running"></i>运行中</span>
+          <span class="legend-item"><i class="swatch dead"></i>已完成</span>
+          <span class="legend-item"><i class="swatch tool"></i>工具调用</span>
+          <span class="legend-item"><i class="swatch dedup"></i>去重合并</span>
+          <span class="legend-item"><i class="swatch write-block"></i>写拦截</span>
+          <span class="legend-item"><i class="swatch resonance"></i>规则触发</span>
+          <span class="legend-item"><i class="swatch epoch"></i>Epoch 变更</span>
         </div>
 
         <div id="dag-viewport" class="dag-viewport">
@@ -289,7 +287,7 @@
             </g>
           </svg>
           <div id="dag-empty" class="dag-empty">
-            等待意识流启动… 支持滚轮缩放、左键拖拽平移、点击任意节点检视详情
+            暂无执行节点（支持滚轮缩放、拖拽平移、点击节点查看详情）
           </div>
         </div>
 
@@ -298,31 +296,31 @@
           <div class="inspector-header">
             <div class="inspector-title-wrap">
               <span id="inspector-badge" class="inspector-badge">NODE</span>
-              <span id="inspector-title" class="inspector-title">点击画布中任意节点查看详情</span>
+              <span id="inspector-title" class="inspector-title">点击节点查看详情</span>
             </div>
             <div class="inspector-actions">
-              <button id="btn-kill-node" class="btn-kill-node hidden" type="button" title="定点拍死此在途念头或取消其异步工具接力（不影响其他并行支线）">✕ 拍死此分支</button>
-              <button id="btn-close-inspector" class="icon-btn" type="button" title="折叠检视抽屉">✕</button>
+              <button id="btn-kill-node" class="btn-kill-node hidden" type="button" title="终止该节点或取消其待接力工具">终止</button>
+              <button id="btn-close-inspector" class="icon-btn" type="button" title="关闭详情">✕</button>
             </div>
           </div>
           <div id="inspector-body" class="inspector-body"></div>
         </aside>
       </section>
 
-      <!-- Right Column: Subconscious Blackboard & Live Trace Stream -->
+      <!-- Right Column: Blackboard, Workspace & Event Log -->
       <section class="panel panel-right">
         <div class="panel-header tabs-header">
           <div class="tab-bar" role="tablist">
             <button id="tab-board" class="tab-btn active" type="button" role="tab" aria-selected="true">
-              黑板记忆
+              黑板
               <span id="board-count-badge" class="mini-badge cyan">0</span>
             </button>
-            <button id="tab-docs" class="tab-btn" type="button" role="tab" aria-selected="false" title="零磁盘污染的内存工作区文档画布（实时 GFM Markdown 渲染）">
-              虚拟画布
+            <button id="tab-docs" class="tab-btn" type="button" role="tab" aria-selected="false" title="内存工作区文档（Markdown 预览）">
+              工作区
               <span id="docs-count-badge" class="mini-badge emerald">0</span>
             </button>
             <button id="tab-trace" class="tab-btn" type="button" role="tab" aria-selected="false">
-              实时 Trace
+              事件日志
               <span id="trace-count-badge" class="mini-badge slate">0</span>
             </button>
           </div>
@@ -333,55 +331,55 @@
           <div class="sub-toolbar">
             <label class="toggle-chip">
               <input id="toggle-superseded" type="checkbox" checked />
-              <span>显示已废止条目</span>
+              <span>显示已废止</span>
             </label>
-            <span id="board-stats-meta" class="sub-meta">活跃 0 · 废止 0</span>
+            <span id="board-stats-meta" class="sub-meta">有效 0 · 已废止 0</span>
           </div>
 
           <div id="board-scroll" class="board-scroll">
             <div class="board-section">
-              <div class="section-label">📌 置顶锚点（root_intent &amp; 活跃指令）</div>
+              <div class="section-label">全局上下文（root_intent / 指令 / 计划）</div>
               <div id="board-pinned" class="board-list">
-                <div class="mini-empty">暂无置顶意图</div>
+                <div class="mini-empty">暂无条目</div>
               </div>
             </div>
 
             <div class="board-section">
-              <div class="section-label">🧠 工作记忆池（实时半衰期显著性 · 支持人工手术废止）</div>
+              <div class="section-label">工作条目（按衰减权重排序）</div>
               <div id="board-working" class="board-list">
-                <div class="mini-empty">黑板空闲中</div>
+                <div class="mini-empty">暂无条目</div>
               </div>
             </div>
           </div>
         </div>
 
-        <!-- Virtual Workspace Canvas Tab Pane -->
+        <!-- Workspace Tab Pane -->
         <div id="pane-docs" class="right-pane">
           <div class="sub-toolbar">
-            <span id="docs-stats-meta" class="sub-meta">0 篇内存文档 · 零磁盘污染</span>
-            <button id="btn-copy-doc" class="bb-supersede-btn doc-copy-btn" type="button" disabled title="复制当前选中虚拟文档的原始文本">
-              ⎘ 复制全文
+            <span id="docs-stats-meta" class="sub-meta">0 个文件</span>
+            <button id="btn-copy-doc" class="bb-supersede-btn doc-copy-btn" type="button" disabled title="复制当前文件内容">
+              复制
             </button>
           </div>
           <div id="docs-tabs" class="docs-file-bar hidden"></div>
           <div id="docs-scroll" class="board-scroll docs-scroll">
             <div class="mini-empty">
-              暂无虚拟画布文档。在 Live 模式开启「沙箱工具」后，平权念头调用 <code>write_workspace_doc</code> / <code>delete_workspace_doc</code> 产出的长篇章节、架构方案或草稿将实时在此渲染（上限 256 篇，中途插话可触发 <code>Epoch</code> 过时写护栏拦截）。
+              暂无文件。开启「内置工具」后，调用 <code>write_workspace_doc</code> 写入的文档将显示在此处（上限 256 个文件）。
             </div>
           </div>
         </div>
 
-        <!-- Trace Log Tab Pane -->
+        <!-- Event Log Tab Pane -->
         <div id="pane-trace" class="right-pane">
           <div class="sub-toolbar">
             <select id="trace-filter-select" class="hud-select compact">
-              <option value="ALL">全部事件 (ALL)</option>
-              <option value="THOUGHT">念头生灭 (THOUGHT_*)</option>
-              <option value="TOOL">异步工具与写护栏 (TOOL_*)</option>
-              <option value="BOARD">黑板与记忆手术 (BOARD_*)</option>
-              <option value="EPOCH_RESONANCE">Epoch · 联想 · 定点拍死</option>
-              <option value="SURFACE">表层意识闸门 (SURFACE_*)</option>
-              <option value="ENERGY">热力学能量代谢 (ENERGY)</option>
+              <option value="ALL">全部事件</option>
+              <option value="THOUGHT">节点 (THOUGHT_*)</option>
+              <option value="TOOL">工具 (TOOL_*)</option>
+              <option value="BOARD">黑板 (BOARD_*)</option>
+              <option value="EPOCH_RESONANCE">Epoch 与触发</option>
+              <option value="SURFACE">输出过滤 (SURFACE_*)</option>
+              <option value="ENERGY">能量控制 (ENERGY_*)</option>
             </select>
             <label class="toggle-chip">
               <input id="toggle-trace-autoscroll" type="checkbox" checked />

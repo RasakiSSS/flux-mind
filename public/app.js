@@ -3,43 +3,43 @@ const PRESET_REASONING_EFFORTS = ['off', 'low', 'medium', 'high', 'xhigh', 'max'
 
 const MODE_PRESETS = {
   mock: {
-    defaultPrompt: '排查订单接口突然变慢',
+    defaultPrompt: '排查订单接口延迟升高原因',
     capsules: [
       {
-        label: '⚡ 别查测试库了，只看生产库！',
-        impulse: '别查测试库了，只看生产库！',
-        title: '随时触发 epoch++ 切换至生产库',
+        label: '只查生产库',
+        impulse: '只排查生产库，忽略测试库',
+        title: '追加环境过滤条件（触发 Epoch 递增）',
       },
       {
-        label: '🛡 严禁执行写库 DDL，只给方案',
-        impulse: '确认缺索引后严禁直接改库，只输出 Online DDL 与回滚预案！',
-        title: '追加第二条写保护约束（触发多轮累积约束与写工具复核）',
+        label: '禁止直接执行 DDL',
+        impulse: '确认缺索引后不要直接执行 DDL，只输出变更与回滚方案',
+        title: '追加写操作限制',
       },
       {
-        label: '📦 顺便扫描归档表',
-        impulse: '顺便把去年归档表也全扫描一遍',
-        title: '测试高频追问与会话预算上限',
+        label: '检查归档表',
+        impulse: '补充检查历史归档表',
+        title: '追加排查项',
       },
     ],
   },
   live: {
     defaultPrompt:
-      '生发两条平行念头分别起草「高并发订单防超卖架构方案（写入虚拟画布 specs/architecture.md）」与「故障压测演练清单（写入 specs/chaos-plan.md）」，落盘后自动接力整合向我交付精简实施路线图',
+      '并行起草「高并发订单防超卖架构方案」（写入 specs/architecture.md）与「故障压测清单」（写入 specs/chaos-plan.md），完成后整合输出实施路线图',
     capsules: [
       {
-        label: '⚡ 禁引入 Redis Lua，改用 PG 乐观版本锁并更新画布',
-        impulse: '存储层严禁引入 Redis Lua 脚本，统一改用 PostgreSQL 行级锁 + 乐观版本号方案，请修订 specs/architecture.md！',
-        title: '实时插话触发 Epoch++，拦截过时画布写入并让后继接力念头顺势拐弯',
+        label: '改用 PG 行锁 + 乐观锁',
+        impulse: '存储层禁用 Redis Lua 脚本，统一改用 PostgreSQL 行级锁 + 乐观版本号方案，请修订 specs/architecture.md',
+        title: '追加约束并触发过时写操作拦截',
       },
       {
-        label: '🛡 压测只允许只读流量回放，严禁生产注入写故障',
-        impulse: '压测演练清单只保留只读影子流量回放，严禁在生产环境注入任何写库故障，请修订 specs/chaos-plan.md',
-        title: '中途收紧安全红线，验证写护栏与虚拟画布增量修订',
+        label: '压测仅允许只读回放',
+        impulse: '压测清单仅保留只读影子流量回放，禁止在生产环境注入写故障，请修订 specs/chaos-plan.md',
+        title: '更新安全限制并修订工作区文档',
       },
       {
-        label: '✨ 读取当前两份画布文档，补写上线回滚 Runbook',
-        impulse: '读取当前虚拟画布里的两份方案，补写一份 5 分钟快速回滚 Runbook 到 specs/rollback.md 并向我总结要点',
-        title: '静默后从温热黑板与内存画布再次激起认知波继续推进',
+        label: '补充回滚手册',
+        impulse: '读取当前两份文档，补充一份回滚操作手册写入 specs/rollback.md 并给出摘要',
+        title: '基于当前状态继续执行',
       },
     ],
   },
@@ -186,6 +186,7 @@ const state = {
     manual: false,
     dragging: false,
     dragMoved: false,
+    pointerDownNodeId: null,
     startX: 0,
     startY: 0,
     originX: 0,
@@ -506,7 +507,7 @@ function resetSessionVisuals() {
   el.epochValue.textContent = 'E1';
   el.blockedCountBadge.textContent = '0';
   if (el.docsCountBadge) el.docsCountBadge.textContent = '0';
-  if (el.docsStatsMeta) el.docsStatsMeta.textContent = '0 篇内存文档 · 零磁盘污染';
+  if (el.docsStatsMeta) el.docsStatsMeta.textContent = '0 个文件';
   if (el.docsTabs) {
     el.docsTabs.classList.add('hidden');
     el.docsTabs.innerHTML = '';
@@ -514,7 +515,7 @@ function resetSessionVisuals() {
   if (el.btnCopyDoc) el.btnCopyDoc.disabled = true;
   if (el.docsScroll) {
     el.docsScroll.innerHTML =
-      '<div class="mini-empty">暂无虚拟画布文档。在 Live 模式开启「沙箱工具」后，平权念头调用 <code>write_workspace_doc</code> / <code>delete_workspace_doc</code> 产出的长篇章节、架构方案或草稿将实时在此渲染（上限 256 篇，中途插话可触发 <code>Epoch</code> 过时写护栏拦截）。</div>';
+      '<div class="mini-empty">暂无文件。开启「内置工具」后，调用 <code>write_workspace_doc</code> 写入的文档将显示在此处（上限 256 个文件）。</div>';
   }
   if (el.thoughtRipples) {
     el.thoughtRipples.classList.add('hidden');
@@ -525,7 +526,7 @@ function resetSessionVisuals() {
   el.traceList.innerHTML = '';
   el.chatStream.innerHTML = '';
   el.nodeInspector.classList.add('collapsed');
-  el.inspectorTitle.textContent = '点击画布中任意节点查看详情';
+  el.inspectorTitle.textContent = '点击节点查看详情';
   el.inspectorBody.innerHTML = '';
   scheduleDagRender();
 }
@@ -702,13 +703,13 @@ function applySnapshot(snapshot) {
     el.engineStatePill.classList.add('engine-active');
     const activeT = (snapshot.activeThoughts?.length ?? 0) + (snapshot.queuedThoughts?.length ?? 0);
     const inFlight = snapshot.inFlightTools?.length ?? 0;
-    el.engineStateText.textContent = `ACTIVE 流淌中 (念头:${activeT} · 工具接力:${inFlight})`;
+    el.engineStateText.textContent = `RUNNING (${activeT} 节点 · ${inFlight} 工具)`;
   } else if (state.isStopped) {
     el.engineStatePill.classList.add('engine-stopped');
-    el.engineStateText.textContent = 'STOPPED 已手动掐断';
+    el.engineStateText.textContent = 'STOPPED';
   } else {
     el.engineStatePill.classList.add('engine-quiescent');
-    el.engineStateText.textContent = state.hasStarted ? 'QUIESCENT 认知波平息 (温热黑板)' : 'QUIESCENT 全网静默';
+    el.engineStateText.textContent = 'IDLE';
   }
 
   // Energy ledger bar
@@ -717,12 +718,12 @@ function applySnapshot(snapshot) {
     state.isUnlimitedEnergy = Boolean(ledger.unlimitedEnergy);
     const energyHud = el.energyLedgerText.closest('.energy-hud');
     if (ledger.unlimitedEnergy) {
-      el.energyLedgerText.textContent = '∞ 无限';
+      el.energyLedgerText.textContent = '不限';
       el.energyBarFill.style.width = '100%';
       el.energyBarFill.classList.remove('warn', 'capped');
       el.energyBarFill.classList.add('unlimited');
       if (energyHud) {
-        energyHud.title = '无限能量沙盒：无思考扣费与会话预算上限（随时可定点拍死单个念头或点 ⏹ 掐断全网）';
+        energyHud.title = '无限能量模式（无单步扣减与会话预算上限）';
       }
       el.resonancePoolText.textContent = '∞';
     } else {
@@ -738,7 +739,7 @@ function applySnapshot(snapshot) {
         el.energyBarFill.classList.add('warn');
       }
       if (energyHud) {
-        energyHud.title = `热力学能量账本 (已注能 ${used} / 会话上限 ${max} · C_think=${ledger.cThink ?? 10} · E_min=${ledger.eMin ?? 10})`;
+        energyHud.title = `已分配能量 ${used} / 会话上限 ${max} (C_think=${ledger.cThink ?? 10}, E_min=${ledger.eMin ?? 10})`;
       }
       el.resonancePoolText.textContent = String(ledger.resonanceEnergyPool ?? 0);
     }
@@ -782,19 +783,15 @@ function updateSendButtonAppearance() {
     el.btnStop.disabled = !state.isActive;
   }
   if (state.isActive) {
-    el.btnSend.textContent = '⚡ 中途插话（不中断推理）';
+    el.btnSend.textContent = '追加指令';
     el.btnSend.classList.add('impulse-mode');
     el.chatInput.classList.add('impulse-ready');
-  } else if (state.isStopped) {
-    el.btnSend.textContent = '▶ 继续推进（延续记忆）';
-    el.btnSend.classList.remove('impulse-mode');
-    el.chatInput.classList.remove('impulse-ready');
   } else if (state.hasStarted) {
-    el.btnSend.textContent = '💬 继续对话（延续记忆）';
+    el.btnSend.textContent = '发送';
     el.btnSend.classList.remove('impulse-mode');
     el.chatInput.classList.remove('impulse-ready');
   } else {
-    el.btnSend.textContent = '▶ 启动意识流';
+    el.btnSend.textContent = '运行';
     el.btnSend.classList.remove('impulse-mode');
     el.chatInput.classList.remove('impulse-ready');
   }
@@ -872,7 +869,9 @@ function ingestStreamDelta(ev) {
     const node = state.graph.nodes.get(id);
     if (node) {
       node.reasoningText = (node.reasoningText || '') + delta;
-      if (state.selectedNodeId === id) renderInspector(id);
+      if (state.selectedNodeId === id) {
+        updateInspectorReasoningInPlace(id, node.reasoningText);
+      }
     }
   } else if (ev.kind === 'text') {
     slot.text += delta;
@@ -880,9 +879,21 @@ function ingestStreamDelta(ev) {
     slot.surfacePreview = slot.surfacePreview + delta;
   }
 
-  // Peer-to-peer equality: every active thought streaming reasoning, text, or surface_preview renders live!
-  if (slot.surfacePreview.length > 0 || slot.text.length > 0 || slot.reasoning.length > 0) {
+  // Only render a live bubble in the dialogue pane when user-facing reply text is streaming.
+  if (slot.surfacePreview.length > 0 || slot.text.length > 0) {
     scheduleLiveStreamsRender();
+  }
+}
+
+function updateInspectorReasoningInPlace(nodeId, reasoningText) {
+  if (!el.inspectorBody || el.nodeInspector.classList.contains('collapsed')) return;
+  const bodyEl = el.inspectorBody.querySelector(`[data-inspector-reasoning="${CSS.escape(nodeId)}"]`);
+  const summaryEl = el.inspectorBody.querySelector(`[data-inspector-reasoning-sum="${CSS.escape(nodeId)}"]`);
+  if (bodyEl && summaryEl) {
+    summaryEl.textContent = `思考过程 (${reasoningText.length} 字)`;
+    bodyEl.textContent = reasoningText;
+  } else {
+    renderInspector(nodeId);
   }
 }
 
@@ -890,7 +901,7 @@ function killThoughtById(thoughtId) {
   const cleanId = String(thoughtId ?? '').trim();
   if (!cleanId || !state.hasStarted) return;
   if (sendWs({ type: 'kill_thought', thoughtId: cleanId, reason: 'studio_manual_kill' })) {
-    showToast(`✕ 已发送定点拍死指令：${cleanId}（其余并行念头与温热黑板不受影响）`, 2600);
+    showToast(`已发送终止请求：${cleanId}`, 2200);
   }
 }
 
@@ -915,24 +926,24 @@ function renderThoughtRipples() {
       seenIds.add(node.id);
       const eTag = state.isUnlimitedEnergy ? '∞' : (node.energy ?? node.initialEnergy ?? 0);
       const queuedCls = node.status === 'queued' ? ' ripple-queued' : '';
-      const statusHint = node.status === 'queued' ? '排队' : '思考';
+      const statusHint = node.status === 'queued' ? '排队中' : '运行中';
       chips.push(`
         <div class="ripple-chip${queuedCls}" data-select-node="${escapeHtml(node.id)}" title="${escapeHtml(node.id)} (${statusHint} · E=${eTag}): ${escapeHtml(node.focusPrompt || node.subtitle || '')}">
           <span class="ripple-dot"></span>
-          <span class="ripple-text"><strong>${escapeHtml(node.id)}</strong> · E=${eTag} · ${escapeHtml(truncate(node.focusPrompt || node.subtitle || statusHint, 18))}</span>
-          <button class="ripple-kill-btn" type="button" data-kill-thought="${escapeHtml(node.id)}" title="定点拍死念头 ${escapeHtml(node.id)}">✕</button>
+          <span class="ripple-text"><strong>${escapeHtml(node.id)}</strong> · E=${eTag} · ${escapeHtml(truncate(node.focusPrompt || node.subtitle || statusHint, 16))}</span>
+          <button class="ripple-kill-btn" type="button" data-kill-thought="${escapeHtml(node.id)}" title="终止节点 ${escapeHtml(node.id)}">终止</button>
         </div>
       `);
     } else if (node.kind === 'tool' && node.status === 'running') {
       const killId = node.relayThoughtId || node.originThoughtId || '';
       const killBtn = killId && !seenIds.has(`tool_${node.id}`)
-        ? `<button class="ripple-kill-btn" type="button" data-kill-thought="${escapeHtml(killId)}" title="取消 ${escapeHtml(node.toolName)} 待唤醒的接盘念头">✕</button>`
+        ? `<button class="ripple-kill-btn" type="button" data-kill-thought="${escapeHtml(killId)}" title="取消 ${escapeHtml(node.toolName)} 后续接力">终止</button>`
         : '';
       seenIds.add(`tool_${node.id}`);
       chips.push(`
-        <div class="ripple-chip ripple-tool" data-select-node="${escapeHtml(node.id)}" title="异步工具接力执行中 (${escapeHtml(node.toolName)})：原念头 ${escapeHtml(node.originThoughtId || '?')} 已即焚释放槽位">
+        <div class="ripple-chip ripple-tool" data-select-node="${escapeHtml(node.id)}" title="工具执行中 (${escapeHtml(node.toolName)})">
           <span class="ripple-dot"></span>
-          <span class="ripple-text">⚙ ${escapeHtml(node.toolName)} → 待接力</span>
+          <span class="ripple-text">${escapeHtml(node.toolName)}</span>
           ${killBtn}
         </div>
       `);
@@ -946,46 +957,82 @@ function renderThoughtRipples() {
   }
 
   el.thoughtRipples.classList.remove('hidden');
-  el.thoughtRipples.innerHTML = `<span class="ripples-label">💭 活跃念头流</span>${chips.join('')}`;
+  el.thoughtRipples.innerHTML = `<span class="ripples-label">运行中</span>${chips.join('')}`;
 }
 
-function buildLiveStreamsHtml() {
-  const cards = [];
+// Reconcile live streaming cards in place so DOM nodes, scroll positions, and <details> states never jump or replay entry animations.
+function syncLiveStreamDom(liveGroup) {
+  const visibleSlots = [];
+  const activeIds = new Set();
+
   for (const slot of state.activeStreams.values()) {
     const bodyText = slot.surfacePreview || slot.text;
-    const showInChat = bodyText.length > 0 || slot.reasoning.length > 0;
-    if (!showInChat) continue;
-
-    const reasoningHtml = slot.reasoning
-      ? `<details class="msg-reasoning" open>
-           <summary>💭 正在闪现思考… (${slot.reasoning.length} 字)</summary>
-           <div class="msg-reasoning-body">${escapeHtml(slot.reasoning)}</div>
-         </details>`
-      : '';
-    const mdHtml = bodyText
-      ? `<div class="msg-body md-body">${renderMarkdown(bodyText)}<span class="stream-cursor"></span></div>`
-      : `<div class="msg-footnote">💭 一步即焚推理与动作构思中…<span class="stream-cursor"></span></div>`;
-
-    cards.push(`
-      <div class="msg-card stream-live" data-stream-id="${escapeHtml(slot.thoughtId)}">
-        <div class="msg-meta">
-          <span class="pill-tag cyan">⚡ STREAMING 念头闪现</span>
-          <span>${escapeHtml(slot.thoughtId)}${slot.role ? ` · ${escapeHtml(slot.role)}` : ''} · 一步即焚 · E${slot.epoch}</span>
-          <button class="stream-kill-btn" type="button" data-kill-thought="${escapeHtml(slot.thoughtId)}" title="定点拍死此念头（不影响其他支线）">✕ 拍死</button>
-        </div>
-        ${reasoningHtml}
-        ${mdHtml}
-      </div>
-    `);
+    if (!bodyText) continue;
+    visibleSlots.push({ slot, bodyText });
+    activeIds.add(slot.thoughtId);
   }
-  return cards.join('');
+
+  for (const child of Array.from(liveGroup.querySelectorAll('[data-stream-id]'))) {
+    const sid = child.getAttribute('data-stream-id') || '';
+    if (!activeIds.has(sid)) {
+      child.remove();
+    }
+  }
+
+  for (const { slot, bodyText } of visibleSlots) {
+    let card = liveGroup.querySelector(`[data-stream-id="${CSS.escape(slot.thoughtId)}"]`);
+    if (!card) {
+      card = document.createElement('div');
+      card.className = 'msg-card stream-live';
+      card.setAttribute('data-stream-id', slot.thoughtId);
+      card.innerHTML = `
+        <div class="msg-meta">
+          <span class="pill-tag cyan">输出中</span>
+          <span class="stream-meta-label"></span>
+          <button class="stream-kill-btn" type="button" data-kill-thought="${escapeHtml(slot.thoughtId)}" title="终止该节点">终止</button>
+        </div>
+        <details class="msg-reasoning hidden">
+          <summary class="stream-reasoning-summary"></summary>
+          <div class="msg-reasoning-body stream-reasoning-body"></div>
+        </details>
+        <div class="msg-body md-body stream-body-target"></div>
+      `;
+      liveGroup.appendChild(card);
+    }
+
+    const metaLabel = card.querySelector('.stream-meta-label');
+    if (metaLabel) {
+      const nextMeta = `${slot.thoughtId}${slot.role ? ` · ${slot.role}` : ''} · E${slot.epoch}`;
+      if (metaLabel.textContent !== nextMeta) metaLabel.textContent = nextMeta;
+    }
+
+    const reasoningWrap = card.querySelector('details.msg-reasoning');
+    const reasoningSum = card.querySelector('.stream-reasoning-summary');
+    const reasoningBody = card.querySelector('.stream-reasoning-body');
+    if (reasoningWrap && reasoningSum && reasoningBody) {
+      if (slot.reasoning) {
+        reasoningWrap.classList.remove('hidden');
+        reasoningSum.textContent = `思考过程 (${slot.reasoning.length} 字)`;
+        if (reasoningWrap.open) {
+          reasoningBody.textContent = slot.reasoning;
+        }
+      } else {
+        reasoningWrap.classList.add('hidden');
+      }
+    }
+
+    const bodyTarget = card.querySelector('.stream-body-target');
+    if (bodyTarget) {
+      bodyTarget.innerHTML = `${renderMarkdown(bodyText)}<span class="stream-cursor"></span>`;
+    }
+  }
 }
 
 function renderLiveStreamsOnly() {
   if (state.chatItems.length === 0 && state.activeStreams.size === 0) return;
   const stickToBottom = isChatNearBottom();
   const { liveGroup } = ensureChatGroups();
-  liveGroup.innerHTML = buildLiveStreamsHtml();
+  syncLiveStreamDom(liveGroup);
   if (stickToBottom) {
     el.chatStream.scrollTop = el.chatStream.scrollHeight;
   }
@@ -1036,10 +1083,9 @@ function renderChatStream() {
     if (!state.hasStarted) {
       el.chatStream.innerHTML = `
         <div class="empty-hint">
-          <div class="empty-title">众念平权意识流引擎已就绪 (v3.0)</div>
+          <div class="empty-title">就绪</div>
           <p>
-            点击下方 <strong>启动意识流</strong>（默认 6x 慢放），观察右侧<strong>一步即焚</strong>念头分叉与<strong>工具自动异步接力</strong>；
-            运转期间可点住任意跑偏念头<strong>定点拍死</strong>，或直接敲回车<strong>中途插话</strong>，无需等待、绝不中断。
+            输入任务后点击 <strong>运行</strong>。执行期间可随时发送新指令更新约束，或终止单个运行中的节点。
           </p>
         </div>
       `;
@@ -1053,7 +1099,7 @@ function renderChatStream() {
         return `
           <div class="msg-card user-intent">
             <div class="msg-meta">
-              <span class="pill-tag cyan">ROOT INTENT</span>
+              <span class="pill-tag cyan">输入</span>
               <span>E${item.epoch}</span>
               <span>${formatMs(item.elapsedMs)}</span>
             </div>
@@ -1067,8 +1113,8 @@ function renderChatStream() {
         return `
           <div class="msg-card user-impulse">
             <div class="msg-meta">
-              <span class="pill-tag amber">⚡ 中途插话</span>
-              <span>EPOCH E${item.previousEpoch} → E${item.epoch}</span>
+              <span class="pill-tag amber">追加指令</span>
+              <span>E${item.previousEpoch} → E${item.epoch}</span>
               <span>${formatMs(item.elapsedMs)}</span>
             </div>
             ${renderMediaStripHtml(item.localMedia, item.assets)}
@@ -1082,20 +1128,20 @@ function renderChatStream() {
         const urgency = out.urgency || 'milestone';
         const urgencyTag =
           urgency === 'final'
-            ? `<span class="pill-tag emerald">FINAL 终稿</span>`
+            ? `<span class="pill-tag emerald">结果</span>`
             : urgency === 'stream_chunk'
-              ? `<span class="pill-tag cyan">CHUNK</span>`
-              : `<span class="pill-tag blue">MILESTONE</span>`;
+              ? `<span class="pill-tag cyan">片段</span>`
+              : `<span class="pill-tag blue">进展</span>`;
         const upgradeBadge =
           out.upgradedFrom || out.supersedesPrevious
-            ? `<span class="pill-tag amber">⬆ 升级${out.upgradedFrom ? `自 ${escapeHtml(out.upgradedFrom)}` : '覆盖前文'}</span>`
+            ? `<span class="pill-tag amber">更新${out.upgradedFrom ? ` (${escapeHtml(out.upgradedFrom)})` : ''}</span>`
             : '';
         const breakoutFoot = out.breakoutReason
-          ? `<div class="msg-footnote">突破去重原因: ${escapeHtml(out.breakoutReason)}</div>`
+          ? `<div class="msg-footnote">更新依据: ${escapeHtml(out.breakoutReason)}</div>`
           : '';
         const reasoningDrawer = out.reasoning
           ? `<details class="msg-reasoning">
-               <summary>💭 推理思考链 (${out.reasoning.length} 字)</summary>
+               <summary>思考过程 (${out.reasoning.length} 字)</summary>
                <div class="msg-reasoning-body">${escapeHtml(out.reasoning)}</div>
              </details>`
           : '';
@@ -1118,16 +1164,16 @@ function renderChatStream() {
         const rec = item.record;
         const reasonLabel =
           rec.reason === 'stale_epoch'
-            ? `过时前提拦截 (baseE=${rec.baseEpoch} < curE=${rec.currentEpoch})`
+            ? `过期输出 (E${rec.baseEpoch} < E${rec.currentEpoch})`
             : rec.reason === 'debounced_merged'
-              ? '300ms 并发窗口择优合并'
+              ? '并发输出合并'
               : rec.reason === 'duplicate_window'
-                ? '8s 滑窗去重防复读'
+                ? '重复输出过滤'
                 : rec.reason;
         return `
           <div class="msg-card surface-blocked">
             <div class="msg-meta">
-              <span class="pill-tag red">🛡 SurfaceGate 拦截</span>
+              <span class="pill-tag red">已拦截</span>
               <span>${escapeHtml(rec.thoughtId)} · ${escapeHtml(reasonLabel)}</span>
             </div>
             <div class="msg-body">${escapeHtml(rec.message)}</div>
@@ -1156,7 +1202,7 @@ function renderChatStream() {
   const stickToBottom = isChatNearBottom();
   const { historyGroup, liveGroup } = ensureChatGroups();
   historyGroup.innerHTML = html;
-  liveGroup.innerHTML = buildLiveStreamsHtml();
+  syncLiveStreamDom(liveGroup);
   if (stickToBottom) {
     el.chatStream.scrollTop = el.chatStream.scrollHeight;
   }
@@ -1227,11 +1273,11 @@ function ingestTraceEvent(event, deferRender = false) {
       {
         kind: 'callout',
         variant: 'guard',
-        badge: '✕ 定点拍死念头 THOUGHT_KILL',
+        badge: '节点已终止',
         badgeColor: 'red',
         epoch: event.epoch,
         elapsedMs: event.elapsedMs,
-        text: `已定点拍死念头分支 ${killedId}（${event.data?.status ?? 'cancelled'}），其余并行念头与温热黑板不受影响。`,
+        text: `已终止节点 ${killedId} (${event.data?.status ?? 'cancelled'})。`,
       },
       deferRender
     );
@@ -1240,11 +1286,11 @@ function ingestTraceEvent(event, deferRender = false) {
       `res_${event.elapsedMs}_${event.thoughtId}`,
       {
         kind: 'callout',
-        badge: '✦ 黑板联想唤醒 RESONANCE_FIRE',
+        badge: '规则触发',
         badgeColor: 'purple',
         epoch: event.epoch,
         elapsedMs: event.elapsedMs,
-        text: `规则「${event.data?.ruleName ?? event.data?.ruleId ?? 'Resonance'}」跨分支集齐证据，自动唤醒 ${event.thoughtId} (E=${state.isUnlimitedEnergy ? '∞' : event.energy})。`,
+        text: `规则「${event.data?.ruleName ?? event.data?.ruleId ?? 'Resonance'}」命中，启动节点 ${event.thoughtId} (E=${state.isUnlimitedEnergy ? '∞' : event.energy})。`,
       },
       deferRender
     );
@@ -1254,11 +1300,11 @@ function ingestTraceEvent(event, deferRender = false) {
       {
         kind: 'callout',
         variant: 'guard',
-        badge: '🛡 写操作护栏拦截',
+        badge: '写操作拦截',
         badgeColor: 'red',
         epoch: event.epoch,
         elapsedMs: event.elapsedMs,
-        text: `过时念头 ${event.thoughtId}(E${event.data?.parentBaseEpoch}) 试图执行写工具 ${event.data?.toolName}，已拦截并降级为 E${event.data?.currentEpoch} 复核念头 ${event.data?.reviewThoughtId}。`,
+        text: `节点 ${event.thoughtId} (E${event.data?.parentBaseEpoch}) 的写工具 ${event.data?.toolName} 因 Epoch 变更已拦截，转由节点 ${event.data?.reviewThoughtId} (E${event.data?.currentEpoch}) 重新评估。`,
       },
       deferRender
     );
@@ -1268,11 +1314,11 @@ function ingestTraceEvent(event, deferRender = false) {
       {
         kind: 'callout',
         variant: 'guard',
-        badge: '⚠ 推理故障隔离 THOUGHT_ERROR',
+        badge: '节点错误',
         badgeColor: 'red',
         epoch: event.epoch,
         elapsedMs: event.elapsedMs,
-        text: `念头 ${event.thoughtId} 推理失败（槽位已安全释放，未阻塞全网）：${event.data?.error ?? event.summary}`,
+        text: `节点 ${event.thoughtId} 执行失败：${event.data?.error ?? event.summary}`,
       },
       deferRender
     );
@@ -1282,11 +1328,11 @@ function ingestTraceEvent(event, deferRender = false) {
       {
         kind: 'callout',
         variant: 'info',
-        badge: 'ℹ 重复插话幂等去重 IMPULSE_DEDUP',
+        badge: '重复指令跳过',
         badgeColor: 'amber',
         epoch: event.epoch,
         elapsedMs: event.elapsedMs,
-        text: `指令“${truncate(event.data?.userText ?? '', 48)}”与当前活跃指令重复，维持 Epoch E${event.epoch} 不变，未重复注能、未冲毁正在收敛的分支。`,
+        text: `指令“${truncate(event.data?.userText ?? '', 48)}”与当前有效指令重复，已忽略。`,
       },
       deferRender
     );
@@ -1301,11 +1347,11 @@ function ingestTraceEvent(event, deferRender = false) {
       {
         kind: 'callout',
         variant: 'guard',
-        badge: '⏹ 已手动掐断 ENGINE_STOPPED',
+        badge: '已停止',
         badgeColor: 'amber',
         epoch: event.epoch,
         elapsedMs: event.elapsedMs,
-        text: `已即时掐断在途推理 ${event.data?.abortedThoughts ?? 0} 个、清空排队念头 ${event.data?.droppedQueued ?? 0} 个、取消在途工具 ${event.data?.cancelledTools ?? 0} 个。已交付对话与黑板记忆完整保留，随时输入指令即可接着跑。`,
+        text: `已停止运行中节点 ${event.data?.abortedThoughts ?? 0} 个、排队节点 ${event.data?.droppedQueued ?? 0} 个、在途工具 ${event.data?.cancelledTools ?? 0} 个。黑板与工作区状态已保留。`,
       },
       deferRender
     );
@@ -1376,7 +1422,7 @@ function applyTraceToGraph(event) {
     const impulseId = `impulse_E${newEpoch}`;
     const node = ensureNode(impulseId, {
       kind: 'impulse',
-      label: `⚡ EPOCH E${newEpoch}`,
+      label: `EPOCH E${newEpoch}`,
       subtitle: truncate(d.userText ?? event.summary, 24),
       fullText: String(d.userText ?? event.summary),
       epoch: newEpoch,
@@ -1389,7 +1435,7 @@ function applyTraceToGraph(event) {
       id: `shock_E${newEpoch}`,
       epoch: newEpoch,
       col: shockCol,
-      label: `⚡ EPOCH E${newEpoch} · ${truncate(d.userText ?? '', 22)}`,
+      label: `EPOCH E${newEpoch} · ${truncate(d.userText ?? '', 22)}`,
     });
     return;
   }
@@ -1420,7 +1466,7 @@ function applyTraceToGraph(event) {
       const impId = g.impulseNodeByEpoch.get(baseEpoch);
       const impNode = g.nodes.get(impId);
       col = Math.max(col, (impNode?.col ?? 1) + 1);
-      addEdge(impId, childId, 'impulse', `激起 E=${eStr}`);
+      addEdge(impId, childId, 'impulse', `E=${eStr}`);
     } else if (parentId && g.nodes.has(parentId)) {
       col = Math.max(col, g.nodes.get(parentId).col + 1);
       const edgeLabel = `E=${eStr}${upgraded ? ` · ↻E${baseEpoch}` : ''}${d.scaled ? '↓' : ''}`;
@@ -1456,7 +1502,7 @@ function applyTraceToGraph(event) {
     const anchorCol = Math.max(2, getMaxGraphCol());
     const anchor = ensureNode(anchorId, {
       kind: 'resonance_anchor',
-      label: '✦ 黑板联想',
+      label: '规则触发',
       subtitle: truncate(d.ruleName ?? d.ruleId ?? 'RESONANCE_FIRE', 22),
       fullText: `${d.ruleName ?? ''} (triggered by ${d.triggerEntryId ?? ''})`,
       epoch: event.epoch,
@@ -1469,7 +1515,7 @@ function applyTraceToGraph(event) {
       kind: 'thought',
       status: 'queued',
       label: thoughtId,
-      subtitle: '联想汇聚收敛念头',
+      subtitle: '聚合节点',
       focusPrompt: String(event.summary ?? ''),
       parentId: anchorId,
       baseEpoch: event.epoch,
@@ -1482,7 +1528,7 @@ function applyTraceToGraph(event) {
     thought.traces.push(event);
 
     const resEnergyStr = state.isUnlimitedEnergy ? '∞' : (d.energy ?? event.energy ?? '');
-    addEdge(anchorId, thoughtId, 'resonance', `✦ 联想 E=${resEnergyStr}`);
+    addEdge(anchorId, thoughtId, 'resonance', `触发 E=${resEnergyStr}`);
     return;
   }
 
@@ -1580,7 +1626,7 @@ function applyTraceToGraph(event) {
     const parentId = String(d.parentId ?? event.thoughtId ?? '');
     const matchedId = String(d.matchedThoughtId ?? '');
     if (parentId && matchedId && g.nodes.has(parentId) && g.nodes.has(matchedId)) {
-      addEdge(parentId, matchedId, 'dedup', `念头合并`);
+      addEdge(parentId, matchedId, 'dedup', '去重');
     }
     attachTraceToNode(parentId, event);
     return;
@@ -1924,7 +1970,7 @@ function svgEl(tag, attrs = {}) {
 
 function renderDag() {
   const { nodes, edges } = getVisibleNodesAndEdges();
-  el.dagStatsText.textContent = `${nodes.length} 节点 · ${edges.length} 连线`;
+  el.dagStatsText.textContent = `${nodes.length} 节点 · ${edges.length} 边`;
 
   if (nodes.length === 0) {
     el.dagEmpty.classList.remove('hidden');
@@ -2246,57 +2292,56 @@ function buildNodeSvg(node) {
     if (node.kind === 'thought') {
       if (node.status === 'evicted') {
         foot.setAttribute('fill', '#a78bfa');
-        foot.textContent = `⊘ 过时淘汰 (滞后 ${node.evictedLag ?? 2}E)`;
+        foot.textContent = `已过期跳过 (-${node.evictedLag ?? 2}E)`;
       } else if (node.wasKilled) {
         foot.setAttribute('fill', '#fda4af');
-        foot.textContent = '✕ 已定点拍死';
+        foot.textContent = '已终止';
       } else if (node.status === 'stopped' || node.wasStopped) {
         foot.setAttribute('fill', '#fbbf24');
-        foot.textContent = '⏹ 已手动掐断';
+        foot.textContent = '已停止';
       } else if (node.hasError) {
         foot.setAttribute('fill', '#fb7185');
-        foot.textContent = `⚠ 故障隔离 (${node.durationMs ?? 0}ms)`;
+        foot.textContent = `执行错误 (${node.durationMs ?? 0}ms)`;
       } else if (node.status === 'dead') {
-        const gcCount = node.scratchpadClearedMessages ?? 1;
         foot.setAttribute('fill', '#94a3b8');
-        foot.textContent = `1跳即焚 · 草稿GC(${gcCount}条)`;
+        foot.textContent = `已完成 (${node.durationMs ?? 0}ms)`;
       } else if (node.status === 'queued') {
         foot.setAttribute('fill', '#93c5fd');
-        foot.textContent = '◌ 队列待唤醒…';
+        foot.textContent = '排队中';
       } else {
         foot.setAttribute('fill', node.isResonance ? '#d8b4fe' : '#22d3ee');
-        foot.textContent = node.isResonance ? '✦ 联想唤醒推理中…' : '● 一步即焚推理中…';
+        foot.textContent = '运行中';
       }
     } else if (node.kind === 'tool') {
       if (node.status === 'stopped') {
         foot.setAttribute('fill', '#fbbf24');
-        foot.textContent = `⏹ ${node.effect} 已取消接力`;
+        foot.textContent = `${node.effect} 已取消`;
       } else {
         foot.setAttribute('fill', node.status === 'running' ? '#fbbf24' : '#86efac');
         foot.textContent =
           node.status === 'running'
-            ? `⏳ ${node.effect} 异步IO中(0槽位)`
-            : `✓ ${node.effect} 写入 ${node.boardEntryId ?? ''} 并接力`;
+            ? `${node.effect} 执行中`
+            : `${node.effect} 完成 (${node.boardEntryId ?? ''})`;
       }
     } else if (node.kind === 'tool_blocked') {
       foot.setAttribute('fill', '#fb7185');
       foot.textContent = node.reviewThoughtId
-        ? `拦截转复核 → ${node.reviewThoughtId}`
-        : `过时写拦截 · E${node.currentEpoch ?? ''}`;
+        ? `已拦截 → ${node.reviewThoughtId}`
+        : `写拦截 (E${node.currentEpoch ?? ''})`;
     } else if (node.kind === 'impulse') {
       foot.setAttribute('fill', '#fde68a');
       foot.textContent = state.isUnlimitedEnergy
-        ? '全双工插话 (E=∞)'
-        : `全双工插话 (+E=${node.energy ?? 0})`;
+        ? '追加指令 (E=∞)'
+        : `追加指令 (+E=${node.energy ?? 0})`;
     } else if (node.kind === 'resonance_anchor') {
       foot.setAttribute('fill', '#e9d5ff');
-      foot.textContent = '跨分支证据集齐触发';
+      foot.textContent = '条件满足触发';
     }
     g.appendChild(foot);
 
     // Corner badge for Single-Flight Dedup on Tool nodes
     if (node.kind === 'tool' && (node.dedupCount ?? 0) > 0) {
-      const badgeW = 74;
+      const badgeW = 68;
       g.appendChild(
         svgEl('rect', {
           x: node.w - badgeW + 4,
@@ -2316,13 +2361,13 @@ function buildNodeSvg(node) {
         class: 'node-badge-text',
         fill: '#eff6ff',
       });
-      bt.textContent = `⇄ 单飞合并×${node.dedupCount}`;
+      bt.textContent = `合并 ×${node.dedupCount}`;
       g.appendChild(bt);
     }
 
     // Corner badge for Write-Blocked shield
     if (node.kind === 'tool_blocked') {
-      const badgeW = 68;
+      const badgeW = 60;
       g.appendChild(
         svgEl('rect', {
           x: node.w - badgeW + 4,
@@ -2342,16 +2387,10 @@ function buildNodeSvg(node) {
         class: 'node-badge-text',
         fill: '#fff1f2',
       });
-      bt.textContent = '🛡 写护栏';
+      bt.textContent = '写拦截';
       g.appendChild(bt);
     }
   }
-
-  g.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    if (state.camera.dragMoved) return;
-    selectNode(node.id);
-  });
 
   return g;
 }
@@ -2384,6 +2423,8 @@ function fitDagToViewport(precomputedBounds) {
 function setupCameraControls() {
   el.dagViewport.addEventListener('pointerdown', (ev) => {
     if (ev.button !== 0) return;
+    const hitNode = ev.target instanceof Element ? ev.target.closest('[data-node-id]') : null;
+    state.camera.pointerDownNodeId = hitNode ? hitNode.getAttribute('data-node-id') : null;
     state.camera.dragging = true;
     state.camera.dragMoved = false;
     state.camera.startX = ev.clientX;
@@ -2396,17 +2437,24 @@ function setupCameraControls() {
     if (!state.camera.dragging) return;
     const dx = ev.clientX - state.camera.startX;
     const dy = ev.clientY - state.camera.startY;
-    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+    if (Math.abs(dx) > 5 || Math.abs(dy) > 5) {
       state.camera.dragMoved = true;
       state.camera.manual = true;
     }
-    state.camera.x = state.camera.originX + dx;
-    state.camera.y = state.camera.originY + dy;
-    applyCameraTransform();
+    if (state.camera.dragMoved) {
+      state.camera.x = state.camera.originX + dx;
+      state.camera.y = state.camera.originY + dy;
+      applyCameraTransform();
+    }
   });
 
   window.addEventListener('pointerup', () => {
+    const clickedNodeId = !state.camera.dragMoved ? state.camera.pointerDownNodeId : null;
     state.camera.dragging = false;
+    state.camera.pointerDownNodeId = null;
+    if (clickedNodeId && state.graph.nodes.has(clickedNodeId)) {
+      selectNode(clickedNodeId);
+    }
   });
 
   el.dagViewport.addEventListener(
@@ -2460,14 +2508,14 @@ function renderInspector(nodeId) {
 
   el.nodeInspector.classList.remove('collapsed');
   el.inspectorBadge.textContent = node.kind.toUpperCase();
-  el.inspectorTitle.textContent = `${node.label} · ${node.subtitle || ''}`;
+  el.inspectorTitle.textContent = `${node.label}${node.subtitle ? ` · ${node.subtitle}` : ''}`;
 
   const killTargetId = getKillTargetForNode(node);
   if (el.btnKillNode) {
     if (killTargetId) {
       el.btnKillNode.classList.remove('hidden');
       el.btnKillNode.setAttribute('data-kill-thought', killTargetId);
-      el.btnKillNode.textContent = node.kind === 'tool' ? `✕ 取消接力 (${killTargetId})` : `✕ 拍死 ${killTargetId}`;
+      el.btnKillNode.textContent = node.kind === 'tool' ? `取消接力 (${killTargetId})` : `终止 ${killTargetId}`;
     } else {
       el.btnKillNode.classList.add('hidden');
       el.btnKillNode.removeAttribute('data-kill-thought');
@@ -2477,42 +2525,42 @@ function renderInspector(nodeId) {
   let leftHtml = '';
   if (node.kind === 'thought') {
     const statusLabel = node.wasKilled
-      ? '✕ 已定点拍死'
+      ? '已终止'
       : node.status === 'stopped' || node.wasStopped
-        ? '⏹ 已手动掐断'
+        ? '已停止'
         : node.status === 'dead'
-          ? `1跳即焚完结 (${node.durationMs ?? 0}ms · 草稿已 GC ${node.scratchpadClearedMessages ?? 1} 条)`
+          ? `已完成 (${node.durationMs ?? 0}ms)`
           : node.status === 'queued'
-            ? '队列待唤醒 (一步即焚)'
-            : '一步即焚推理中…';
+            ? '排队中'
+            : '运行中';
     const energyFlow = state.isUnlimitedEnergy
-      ? '∞ 无限能量沙盒（无思考扣费与预算上限）'
+      ? '不限'
       : node.status === 'dead'
-        ? `E_in=${node.initialEnergy ?? 0} − C_think(${node.thinkCost ?? 10}) → E_rem=${node.remainingEnergy ?? 0} (已分配=${node.allocatedEnergy ?? 0})`
-        : `当前携带能量 E=${node.energy ?? 0}`;
+        ? `输入 ${node.initialEnergy ?? 0} - 消耗 ${node.thinkCost ?? 10} = 剩余 ${node.remainingEnergy ?? 0} (已分配 ${node.allocatedEnergy ?? 0})`
+        : `${node.energy ?? 0}`;
     leftHtml = `
       <div class="inspector-kv">
         <span>状态: <strong>${statusLabel}</strong></span>
-        ${node.role ? `<span>标签: <strong>${escapeHtml(node.role)}</strong></span>` : ''}
+        ${node.role ? `<span>角色: <strong>${escapeHtml(node.role)}</strong></span>` : ''}
         <span>Epoch: <strong>E${node.observedEpoch ?? node.baseEpoch ?? 1}</strong></span>
-        <span>因果前驱: <strong>${escapeHtml(node.parentId ?? 'external_stimulus')}</strong></span>
+        <span>父节点: <strong>${escapeHtml(node.parentId ?? 'root')}</strong></span>
       </div>
       <div class="inspector-kv">
-        <span>热力学收支: <strong>${escapeHtml(energyFlow)}</strong></span>
+        <span>能量: <strong>${escapeHtml(energyFlow)}</strong></span>
       </div>
       ${
         node.reasoningText
-          ? `<details class="msg-reasoning"><summary>💭 节点推理思考链 (${node.reasoningText.length} 字)</summary><div class="msg-reasoning-body">${escapeHtml(node.reasoningText)}</div></details>`
+          ? `<details class="msg-reasoning"><summary data-inspector-reasoning-sum="${escapeHtml(node.id)}">思考过程 (${node.reasoningText.length} 字)</summary><div class="msg-reasoning-body" data-inspector-reasoning="${escapeHtml(node.id)}">${escapeHtml(node.reasoningText)}</div></details>`
           : ''
       }
-      <div class="inspector-prompt">${escapeHtml(node.focusPrompt || '(无 focusPrompt)')}</div>
+      <div class="inspector-prompt">${escapeHtml(node.focusPrompt || '(空)')}</div>
     `;
   } else if (node.kind === 'tool' || node.kind === 'tool_blocked') {
     leftHtml = `
       <div class="inspector-kv">
         <span>工具: <strong>${escapeHtml(node.toolName)}</strong></span>
-        <span>effect: <strong>${escapeHtml(node.effect ?? 'write')}</strong></span>
-        ${node.dedupCount ? `<span>单飞合并: <strong>×${node.dedupCount}</strong></span>` : ''}
+        <span>类型: <strong>${escapeHtml(node.effect ?? 'write')}</strong></span>
+        ${node.dedupCount ? `<span>合并次数: <strong>×${node.dedupCount}</strong></span>` : ''}
         ${node.durationMs !== undefined ? `<span>耗时: <strong>${node.durationMs}ms</strong></span>` : ''}
       </div>
       <pre class="inspector-json">${escapeHtml(JSON.stringify(node.args ?? {}, null, 2))}</pre>
@@ -2521,7 +2569,7 @@ function renderInspector(nodeId) {
     leftHtml = `
       <div class="inspector-kv">
         <span>Epoch: <strong>E${node.epoch ?? 1}</strong></span>
-        ${node.energy !== undefined ? `<span>Energy: <strong>${node.energy}</strong></span>` : ''}
+        ${node.energy !== undefined ? `<span>能量: <strong>${node.energy}</strong></span>` : ''}
       </div>
       <div class="inspector-prompt">${escapeHtml(node.fullText || node.target || node.subtitle || '')}</div>
     `;
@@ -2538,7 +2586,7 @@ function renderInspector(nodeId) {
   el.inspectorBody.innerHTML = `
     <div class="inspector-block">${leftHtml}</div>
     <div class="inspector-block">
-      <div class="inspector-kv"><span>关联原始 Trace (${rawTraces.length})</span></div>
+      <div class="inspector-kv"><span>关联事件 (${rawTraces.length})</span></div>
       <pre class="inspector-json">${escapeHtml(JSON.stringify(rawTraces, null, 2))}</pre>
     </div>
   `;
@@ -2573,7 +2621,7 @@ function renderBlackboard() {
   const activeCount = allEntries.filter((e) => !supersededSet.has(e.id)).length;
   const supersededCount = supersededSet.size;
   el.boardCountBadge.textContent = String(activeCount);
-  el.boardStatsMeta.textContent = `活跃 ${activeCount} · 废止 ${supersededCount}`;
+  el.boardStatsMeta.textContent = `有效 ${activeCount} · 已废止 ${supersededCount}`;
 
   const pinnedEntries = [];
   const workingEntries = [];
@@ -2650,15 +2698,15 @@ function renderBlackboard() {
             <span class="pill-tag ${pillColor}">${escapeHtml(entry.type)}</span>
             <span>E${entry.epoch}</span>
             ${isSup ? '<span class="pill-tag red">已废止</span>' : ''}
-            ${entry.type === 'pending_tool' && !isSup ? '<span class="pill-tag amber">⏳ 执行中</span>' : ''}
-            ${entry.type === 'plan_anchor' && !isSup ? '<span class="pill-tag purple">🗺 蓝图锚点</span>' : ''}
-            ${entry.type === 'surface_log' && !isSup ? '<span class="pill-tag cyan">💬 已回复</span>' : ''}
-            ${entry.type === 'system_error' && !isSup ? '<span class="pill-tag red">⚠ 异常</span>' : ''}
-            ${Array.isArray(entry.assets) && entry.assets.length > 0 ? `<span class="pill-tag purple" title="多模态资产轻量指针（黑板零 Base64 膨胀）">🖼 资产×${entry.assets.length}</span>` : ''}
+            ${entry.type === 'pending_tool' && !isSup ? '<span class="pill-tag amber">执行中</span>' : ''}
+            ${entry.type === 'plan_anchor' && !isSup ? '<span class="pill-tag purple">计划</span>' : ''}
+            ${entry.type === 'surface_log' && !isSup ? '<span class="pill-tag cyan">已输出</span>' : ''}
+            ${entry.type === 'system_error' && !isSup ? '<span class="pill-tag red">错误</span>' : ''}
+            ${Array.isArray(entry.assets) && entry.assets.length > 0 ? `<span class="pill-tag purple" title="多模态附件引用">附件 ×${entry.assets.length}</span>` : ''}
           </div>
           ${
             canSupersede
-              ? `<button class="bb-supersede-btn" type="button" data-supersede-id="${escapeHtml(entry.id)}" title="人工记忆手术：立即废止此条目">× 废止</button>`
+              ? `<button class="bb-supersede-btn" type="button" data-supersede-id="${escapeHtml(entry.id)}" title="标记为已废止">废止</button>`
               : ''
           }
         </div>
@@ -2680,12 +2728,12 @@ function renderBlackboard() {
   el.boardPinned.innerHTML =
     pinnedEntries.length > 0
       ? pinnedEntries.map(buildCard).join('')
-      : '<div class="mini-empty">暂无置顶意图</div>';
+      : '<div class="mini-empty">暂无条目</div>';
 
   el.boardWorking.innerHTML =
     workingEntries.length > 0
       ? workingEntries.map(buildCard).join('')
-      : '<div class="mini-empty">工作记忆池空闲中</div>';
+      : '<div class="mini-empty">暂无条目</div>';
 }
 
 function renderWorkspaceDocs() {
@@ -2696,20 +2744,20 @@ function renderWorkspaceDocs() {
 
   if (docs.length === 0) {
     state.selectedDocPath = null;
-    if (el.docsStatsMeta) el.docsStatsMeta.textContent = '0 篇内存文档 · 零磁盘污染';
+    if (el.docsStatsMeta) el.docsStatsMeta.textContent = '0 个文件';
     if (el.docsTabs) {
       el.docsTabs.classList.add('hidden');
       el.docsTabs.innerHTML = '';
     }
     if (el.btnCopyDoc) el.btnCopyDoc.disabled = true;
     el.docsScroll.innerHTML =
-      '<div class="mini-empty">暂无虚拟画布文档。在 Live 模式开启「沙箱工具」后，平权念头调用 <code>write_workspace_doc</code> / <code>delete_workspace_doc</code> 产出的长篇章节、架构方案或草稿将实时在此渲染（上限 256 篇，中途插话可触发 <code>Epoch</code> 过时写护栏拦截）。</div>';
+      '<div class="mini-empty">暂无文件。开启「内置工具」后，调用 <code>write_workspace_doc</code> 写入的文档将显示在此处（上限 256 个文件）。</div>';
     return;
   }
 
   const totalChars = docs.reduce((sum, d) => sum + (Number(d.chars) || String(d.content ?? '').length), 0);
   if (el.docsStatsMeta) {
-    el.docsStatsMeta.textContent = `${docs.length} 篇内存文档 · 共 ${totalChars.toLocaleString()} 字`;
+    el.docsStatsMeta.textContent = `${docs.length} 个文件 · ${totalChars.toLocaleString()} 字符`;
   }
 
   if (!state.selectedDocPath || !docs.some((d) => d.path === state.selectedDocPath)) {
@@ -2906,7 +2954,7 @@ function startNewSession(promptText) {
   const prompt = (promptText || '').trim();
   const { parts, previews } = consumePendingAttachments();
   if (!prompt && !parts) {
-    showToast('请输入任务描述或粘贴图片后再启动意识流。');
+    showToast('请输入任务内容或添加图片。');
     return;
   }
 
@@ -2943,7 +2991,7 @@ function stopCurrentSession() {
   if (!state.hasStarted || !state.isActive) return;
   if (sendWs({ type: 'stop', reason: 'studio_manual_stop' })) {
     if (el.btnStop) el.btnStop.disabled = true;
-    showToast('⏹ 已发送手动掐断指令：即时终止在途推理与工具，黑板记忆已完整保留。', 2800);
+    showToast('已停止运行（黑板与工作区状态已保留）。', 2400);
   }
 }
 
@@ -3084,8 +3132,8 @@ function bindUiEvents() {
   el.toggleSandbox?.addEventListener('change', () => {
     state.liveSandboxTools = Boolean(el.toggleSandbox.checked);
     showToast(
-      `Live 内存沙箱工具集已${state.liveSandboxTools ? '开启（启用虚拟画布与防 SSRF 网页摘要）' : '关闭（纯微内核裸聊模式）'}（将在「新一轮」启动会话时生效）`,
-      2600
+      `内置工具已${state.liveSandboxTools ? '启用（内存工作区 + 网页摘要）' : '停用'}（新会话生效）`,
+      2200
     );
   });
 
@@ -3093,12 +3141,12 @@ function bindUiEvents() {
     const raw = el.budgetSelect.value;
     if (raw === 'unlimited') {
       state.liveBudget = 'unlimited';
-      showToast('Live 已设为 ∞ 无限能量沙盒（运转中仍可定点拍死单个念头或点 ⏹ 掐断全网）', 2400);
+      showToast('能量预算已设为不限（新会话生效）', 2200);
       return;
     }
     const val = Number(raw);
     state.liveBudget = Number.isFinite(val) && val >= 50 ? val : 400;
-    showToast(`Live 热力学初始能量已设为 ${state.liveBudget}（约支撑 ${Math.floor(state.liveBudget / 10)} 跳单线接力）`, 2400);
+    showToast(`初始能量已设为 ${state.liveBudget}（新会话生效）`, 2200);
   });
 
   el.scenarioSelect.addEventListener('change', () => {
@@ -3200,7 +3248,7 @@ function bindUiEvents() {
       if (!state.hasStarted) {
         const fallbackPrompt = (MODE_PRESETS[state.mode] || MODE_PRESETS.mock).defaultPrompt;
         startNewSession(fallbackPrompt);
-        showToast('已自动启动意识流，运转中随时再点胶囊即可中途插话！', 3200);
+        showToast('已启动会话，运行期间再次点击可追加约束。', 2600);
         return;
       }
       sendImpulse(text);
@@ -3292,7 +3340,7 @@ function bindUiEvents() {
       await navigator.clipboard.writeText(String(doc.content ?? ''));
       showToast(`已复制 ${doc.path} (${doc.chars ?? 0} 字符)`, 2200);
     } catch {
-      showToast('复制失败，请手动选中虚拟画布正文复制。', 2400);
+      showToast('复制失败，请手动复制文本。', 2400);
     }
   });
 
@@ -3321,7 +3369,7 @@ function bindUiEvents() {
     sendWs({
       type: 'supersede_entry',
       entryId,
-      reason: '人工控制台废止（Memory Surgery）',
+      reason: 'manual_supersede',
     });
   });
 

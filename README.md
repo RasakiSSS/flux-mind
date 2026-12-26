@@ -4,87 +4,83 @@
 
 **简体中文** | [English](./README.en.md)
 
-> 众念平权 · 一步即焚 · 工具即异步自动接力 · 热力学能量代谢与认知层全双工可打断的意识流 Agent 运行时微内核（TypeScript / Node.js，v3.0.0）
+> 基于单步无状态节点、异步工具接力与共享黑板的 TypeScript / Node.js Agent 运行时微内核（v3.0.0）。
 
-`flux-mind` 是一套纯粹的领域无关 Agent 认知运行时微内核（不内置任何文件系统或业务绑定工具，外部工具生态全权交由上层框架按需注入），附带零打包依赖的可挂载可视化遥测控制台 **Flux-Mind Studio DevTools**。
-
----
-
-## 1. 为什么叫 `flux-mind`：彻底摒弃「主代理 / 子代理」层级
-
-传统 Agent 框架模仿的是科层制组织——一个长生命周期的「总控主代理（Coordinator）」阻塞等待工具返回或挂起等待「打工子代理（Subagent）」汇报，上下文随着多轮循环单调膨胀腐烂，用户一旦想中途改口就只能粗暴 `Abort` 重来。
-
-人类的真实意识流从来没有总控总经理：`flux-mind v3.0` 将用户与后台生生灭灭的短命**念头（Thought）**置于同一条平等的时间线上：
-
-1. **众念平权与严格一步即焚（1-Step Ephemeral Peer Thoughts）**
-   - 内核彻底废除 `coordinator / worker` 角色阶级、多步阻塞循环、`fork / die / join` 包工头栅栏与父子连坐生命周期。
-   - 每个念头一生**严格只执行 1 次无状态原生推理**（`[system, user] -> [assistant]`），执行完毕**当场销毁（`THOUGHT_DIE`）并释放槽位与本地草稿**；它激起的后继念头各自带着分到的能量独立流淌，任何念头都拥有 100% 对等的蓝图更新权（`plan_anchor`）、继续生发权（`spawn`）、工具派发权与表层开口权（`surface`）。
-   - 内核仅暴露 **3 个极简原语**：`write_board`（沉淀事实或更新蓝图）、`spawn`（生发 1 条单线后继或多条平行支线）、`surface`（穿过表层闸门对用户开口）。
-2. **工具调用 = 异步自动接力（Tool-as-Relay，0 阻塞协程）**
-   - 外部注册的业务工具依然作为一等公民原生 `tool_calls` 暴露（内核无侵入注入可选的 `onResultFocus` 交接焦点与 `allocatedEnergy` 能量提示，执行前自动剥离）。
-   - `Thought #A` 发出工具调用后**不等 IO 返回便当场销毁释放并发槽位**（异步 IO 期间占用 `0` 个活跃念头槽位、`0` 字节历史消息内存）；`ToolRunner`（支持只读单飞幂等去重）跑完该批工具并将 `tool_result` 写入黑板后，**自动用剩余接力能量唤醒接盘念头 `Thought #B`**（即使模型漏写 `onResultFocus` 也能自动无缝续接，绝不断链）。
-   - 单轮无状态请求让四大协议彻底告别多轮 `thinking` 签名与 `thoughtSignature` 状态回放隐患，同时所有念头共享完全一致的静态 `system + tools` 前缀，天然吃满各家 API 的 Prefix KV Cache。
-3. **黑板分层保真：恒定极低上下文水位**
-   - **当跳无损置顶**：`ToolRunner` 唤醒直系接盘念头 `#B` 时，将刚产出的 `tool_result` 与多模态分片置顶直达，100% 无损读取全文。
-   - **隔跳环境降噪**：对后续非直系念头（`#C, #D...`），`Blackboard.getSlice()` 对未置顶的长原始 `tool_result` 自动做头尾摘要限长（默认 `1600` 字符）并按指数半衰期自然衰减，让高显著性的精炼 `fact / decision / conclusion / plan_anchor` 始终浮在最上方——无论连续接力 10 跳还是 100 跳，单次上下文永远恒定在极低水位。
-4. **热力学能量代谢防失控（无需僵硬的 `maxSteps` 审批）**
-   - **基础代谢**：念头每次推理固定扣除 $C_{\text{think}} = 10$，可支配余额 $E_{\text{rem}} = E_{\text{in}} - C_{\text{think}}$。
-   - **切分守恒**：本跳所有 `spawn` 与工具接力批次分配的能量总和严格满足 $\sum E_{\text{child}} \le E_{\text{rem}}$（未显式指定时自动均分，单线接力 100% 继承 $E_{\text{rem}}$；超额请求按比例等比缩减）。因此**规矩的单线接力仅呈线性扣能**（`400` 点能量可稳跑约 40 跳），而**盲目乱开并行分支会呈几何级数衰减**，2～3 层内迅速跌破最低存活阈值 $E_{\text{min}} = 10$ 自然熄灭（`ENERGY_DROP`）。
-   - 外部 SDK 消费者仍可通过 `unlimitedEnergy: true` 按需切换无限沙盒（仍受 `maxRelayDepth` 深度护栏保护）。
-5. **认知层全双工热插话、`SurfaceGate` 自适应 300ms 防抖合并与无总控隐式收敛**
-   - **非破坏性纠偏（`Epoch++`）**：用户随时插话不触发全局 `Abort`，而是将全局 `epoch` 加 1、把新指令以 `salience = 1.0` 拍进黑板并注入新能量激起风向校准念头。在途旧念头跑完时：客观事实 `write_board` **照常放行**，`spawn` 与工具接盘念头 **强制刷新至最新 `epoch` 顺势拐弯**，过时外部写工具被硬拦截（`TOOL_BLOCKED_STALE_WRITE`）并转交新 `epoch` 复核念头，过时 `surface` 直接被闸门拦下（`stale_epoch`）。
-   - **自适应防抖合并闸门（`SurfaceGate`）**：单线无并发念头时 **0ms 直通零额外延迟**；存在平行活跃念头时自动开启 `300ms` 微缓冲窗口，若两条平行线索几乎同时得出相似结论尝试开口，闸门自动择优放行信息增量最高的一条（其余记为 `debounced_merged`）。
-   - **隐式收敛与定点拍死**：所有活跃念头耗尽能量或不再派生/调工具时，队列归零自然进入 `ENGINE_QUIESCENT`，黑板保持温热随时等待下一轮刺激；运行中支持 `engine.killThought(id)` **定点拍死单条跑偏念头或待接力工具支线**，绝不误伤其余并行线索。
-6. **四大原生协议、全套思考档位与零依赖多模态透传**
-   - 纯原生 `fetch` + `ReadableStream` 直连 `openai-chat`、`openai-responses`、`anthropic`、`gemini`，统一支持 `reasoningEffort`（默认 `off` + `low | medium | high | xhigh | max` + 自定义预算直传）、`engine.onStream` 全双工流式预览与 `ContentPart[] / AssetRef` 多模态指针隔离。
+`flux-mind` 不内置宿主文件系统或特定业务工具，外部工具由上层应用通过 `ToolRegistry` 注入，并提供零前端构建依赖的 **Flux-Mind Studio** 调试控制台。
 
 ---
 
-## 2. 架构流转图
+## 1. 核心架构
+
+`flux-mind v3.0` 移除了传统主从 Agent 的长生命周期多轮阻塞循环与 `fork / join` 等待栅栏，将所有推理单元统一为地位对等的**单步节点（Thought）**：
+
+1. **无主从单步节点（Single-Step Peer Nodes）**
+   - 每个节点仅执行 1 次无状态模型调用（`[system, user] -> [assistant]`），完成后立即释放并发槽位与本地上下文；不存在主代理与子代理的权限区分，所有节点均可读写计划锚点（`plan_anchor`）、派生后续节点（`spawn`）、调用外部工具或输出回复（`surface`）。
+   - 内核仅内置 3 个系统调用：`write_board`、`spawn`、`surface`。
+2. **异步工具接力（Tool-as-Relay）**
+   - 外部工具以原生 `tool_calls` 暴露（自动附加可选参数 `onResultFocus` 与 `allocatedEnergy`，执行前由内核剥离）。
+   - 节点发起工具调用后立即退出并释放并发槽位，I/O 期间不占用活跃节点槽位；`ToolRunner`（内置只读单飞去重与短时缓存）完成该批工具并将 `tool_result` 写入黑板后，自动创建携带该结果的后继节点继续执行。
+   - 所有节点共享完全一致的 `system + tools` 前缀，可直接复用各厂商 API 的 Prefix KV Cache，并避免多轮工具链回放时的 `thinking` 签名兼容性问题。
+3. **黑板分层上下文（Tiered Blackboard Slice）**
+   - 直系接力节点通过 `pinnedEntryIds` 读取完整无损的 `tool_result` 与多模态分片。
+   - 非置顶的历史长 `tool_result` 在常规黑板切片中自动截断摘要（默认上限 `1600` 字符），并按指数半衰期衰减排序，保证长链路执行时的单次上下文体积恒定。
+4. **能量预算控制（Energy Conservation）**
+   - 每次推理扣除固定开销 `cThink`（默认 `10`），可用余额 $E_{\text{rem}} = E_{\text{in}} - C_{\text{think}}$。
+   - 同一节点派生的所有 `spawn` 与工具接力共享 $E_{\text{rem}}$（$\sum E_{\text{child}} \le E_{\text{rem}}$，未指定时自动均分，超额时按比例缩放）；分配值低于 `eMin`（默认 `10`）的分支直接丢弃。串行接力呈线性消耗，过度并发分叉呈几何衰减并自动收敛。亦支持 `unlimitedEnergy: true`（由 `maxRelayDepth` 限制最大深度）。
+5. **运行中追加指令（Epoch 并发控制）与输出过滤（`SurfaceGate`）**
+   - 运行期间输入新指令会递增全局 `epoch`、向黑板写入高权重 `user_impulse` 并启动新节点，无需中止在途任务。旧 `epoch` 节点的客观事实写入照常保留，派生的后继节点自动同步至最新 `epoch`；旧 `epoch` 的 `effect: "write"` 外部写工具会被拦截（`TOOL_BLOCKED_STALE_WRITE`）并转交新 `epoch` 节点重审，过期 `surface` 直接拦截（`stale_epoch`）。
+   - `SurfaceGate` 在单节点运行时 0ms 直接输出；存在并发节点时启用 `300ms` 合并窗口过滤近似重复输出（`debounced_merged`）。
+   - 支持 `engine.killThought(id)` 在运行中单独终止指定排队/运行节点或取消在途工具接力，不影响其余并发分支。
+6. **多协议流式适配与多模态引用**
+   - 基于 Node.js 原生 `fetch` + `ReadableStream` 支持 `openai-chat`、`openai-responses`、`anthropic`、`gemini` 四种协议，统一支持 `reasoningEffort`（默认 `off`，支持 `low | medium | high | xhigh | max` 及自定义值）、`engine.onStream` 增量流式事件与 `ContentPart[] / AssetRef` 多模态输入。
+
+---
+
+## 2. 执行流程
 
 ```mermaid
 flowchart TD
-    User["User Stimulus / Mid-flight Impulse / killThought(id) / stop()"] -->|"epoch++ · salience=1.0"| BB["Metabolic Blackboard: plan_anchor · half-life · tiered tool_result"]
-    User -->|"inject energy + spark peer thought"| Sched
+    User["User Input / Mid-run Update / killThought(id) / stop()"] -->|"epoch++"| BB["Blackboard: plan_anchor · half-life · tiered tool_result"]
+    User -->|"allocate energy + enqueue"| Sched
 
     BB -->|"onWrite -> ResonanceRule"| Sched
-    Sched["FluxEngine Thermodynamic Scheduler: E_rem = E_in - C_think · Split Conservation"] -->|"1-step stateless inference"| Thought["Ephemeral Peer Thought (1 step -> immediate THOUGHT_DIE & GC)"]
+    Sched["FluxEngine Scheduler: E_rem = E_in - C_think"] -->|"1-step stateless call"| Node["Thought Node (1 step -> release slot)"]
 
-    Thought -->|"write_board (equal peer authority)"| BB
-    Thought -->|"spawn (1 sequential or N parallel peers)"| Sched
-    Thought -->|"native business tool_calls (+ onResultFocus)"| Tool["ToolRunner: Single-Flight · Stale-Write Guard · 0 Active Slot"]
-    Thought -->|"surface"| Gate["SurfaceGate: stale_epoch · Adaptive 300ms Merge · 8s Dedup"]
+    Node -->|"write_board"| BB
+    Node -->|"spawn"| Sched
+    Node -->|"external tool_calls"| Tool["ToolRunner: Single-Flight · Stale-Write Guard"]
+    Node -->|"surface"| Gate["SurfaceGate: Epoch Check · 300ms Merge · Window Dedup"]
 
-    Tool -->|"write tool_result + auto-spawn Thought #B"| Sched
-    Gate -->|"SURFACE_PASS"| Out["Full-Duplex Stream / Studio DevTools / Host Agent"]
+    Tool -->|"tool_result + enqueue relay node"| Sched
+    Gate -->|"SURFACE_PASS"| Out["Stream / Studio DevTools / Host Application"]
 ```
 
 ---
 
-## 3. 快速体验与独立运行
+## 3. 快速开始
 
-要求 Node.js >= 20（运行时仅依赖 `ws`）。
+环境要求：Node.js >= 20（唯一运行时依赖为 `ws`）。
 
 ```bash
 npm install
 npm run server
 ```
 
-打开 `http://localhost:3210/`：
-- **Mock 全景慢放（零 API Key）**：直接启动，观察第一朵念头立下蓝图并激起多条平行调查念头后**一跳即焚消散**、工具单飞去重与异步完成后**自动唤醒后继接盘念头**、中途插话触发 `Epoch++` 写护栏拦截与顺势拐弯、以及黑板跨分支集齐证据触发联想唤醒自然收敛。
-- **Live 真实模型与 256 篇内存虚拟画布**：复制 `.env.example` 为 `.env` 配置任意协议接口（`openai-chat` / `openai-responses` / `anthropic` / `gemini`），切换至 `Live`（默认 `400` 点真实热力学能量，顶栏可切 `150 / 400 / 1000 / ∞`、思考档位与沙箱工具；对话流顶部实时浮现**半透明活跃念头流**，可随时一键 **`✕` 定点拍死**任意跑偏支线，右侧 **虚拟画布** 实时渲染 `list/read/write/delete_workspace_doc` Markdown 文档）。亦可运行 `npm run demo:live` 体验终端全双工交互（支持 `/board`、`/docs`、`/kill <id>`、`/stop`）。
+访问 `http://localhost:3210/`：
+- **Mock 模式**：无需 API Key，演示并行探测、只读工具单飞去重、异步工具接力、运行中追加约束拦截写操作以及跨分支规则触发。
+- **Live 模式**：复制 `.env.example` 为 `.env` 并配置任一协议密钥，在顶栏选择协议、思考档位与能量预算（默认 `400`），可使用内置内存工作区工具（`list/read/write/delete_workspace_doc`，上限 256 个文件，以及带 SSRF 防护的 `fetch_url_excerpt`），也可运行 `npm run demo:live` 使用命令行交互（支持 `/status`、`/board`、`/docs`、`/kill <id>`、`/stop`）。
 
-### 一键构建与离线确定性验证
+### 构建与离线测试
 
 ```bash
 npm test
 ```
 
-串行执行 ESM SDK 构建（`dist/`）、TypeScript 严格类型检查、`public/app.js` 语法检查、`demo:mock` 全景剧本（16/16）与核心离线单测集（163/163），共 **179/179 项检查**，全程零外网调用。
+串行执行 ESM SDK 构建（`dist/`）、TypeScript 严格类型检查、`public/app.js` 语法检查、`demo:mock` 示例校验（16/16）与离线单测集（163/163），共 **179/179 项检查**，无外网请求。
 
 ---
 
-## 4. 作为微内核 SDK 被上层 Agent 框架集成
+## 4. SDK 接入示例
 
 ```ts
 import { FluxEngine, ToolRegistry, createLLMProvider } from 'flux-mind';
@@ -93,7 +89,7 @@ import { createFluxServer } from 'flux-mind/devtools';
 const tools = new ToolRegistry();
 tools.register({
   name: 'search_docs',
-  description: '检索知识库文档',
+  description: '检索文档',
   effect: 'read',
   parametersSchema: {
     type: 'object',
@@ -123,7 +119,7 @@ const devtools = createFluxServer({ port: 3210 });
 await devtools.start();
 const detach = devtools.attachEngine(engine);
 
-engine.startIntent('并行检索核心模块设计并整理架构摘要', 400);
+engine.startIntent('并行检索核心模块并输出架构摘要', 400);
 await engine.waitForQuiescence(90_000);
 
 const boardSnapshot = engine.exportBlackboard();
@@ -135,17 +131,17 @@ await devtools.close();
 
 ## 5. 目录结构
 
-- `src/index.ts`：微内核公共 SDK 导出入口（`flux-mind`）。
-- `src/types.ts`：短命念头、异步工具接力、热力学账本、Trace 事件与 WS 协议类型契约。
-- `src/engine.ts`：`FluxEngine` 平权一步即焚调度器（3 大内核原语、`ToolRunner` 异步批次自动接力、热力学能量守恒、`killThought` 定点拍死与 `Epoch` 写护栏）。
-- `src/blackboard.ts`：分层保真半衰期代谢黑板（当跳置顶无损、环境历史 `tool_result` 自动降噪、永驻蓝图锚点与快照导入导出）。
-- `src/gate.ts` / `src/resonance.ts` / `src/tools.ts`：`SurfaceGate` 自适应 300ms 防抖合并闸门、`ResonanceEngine` 跨分支联想唤醒、抽象 `ToolRegistry` 及 256 篇容量内存虚拟画布与防 SSRF 摘要工具。
-- `src/llm.ts`：零外部依赖四大原生协议流式适配器与全景 Mock 模拟器。
-- `src/server.ts`：可独立启动或经 `flux-mind/devtools` 挂载外部引擎的实时遥测 WebSocket 服务。
-- `public/`：零打包依赖的 Flux-Mind Studio 三栏遥测控制台（半透明活跃念头脉冲与定点拍死 / 一步即焚工具接力 SVG 拓扑图 / 黑板记忆手术、虚拟画布与实时 Trace）。
+- `src/index.ts`：SDK 公共导出入口。
+- `src/types.ts`：节点、工具接力、能量账本、事件与 WebSocket 协议类型定义。
+- `src/engine.ts`：`FluxEngine` 单步调度器、`ToolRunner` 异步接力、能量分配、`killThought` 与 `Epoch` 写护栏。
+- `src/blackboard.ts`：共享黑板（半衰期权重衰减、分层 `tool_result` 截断与状态序列化）。
+- `src/gate.ts` / `src/resonance.ts` / `src/tools.ts`：`SurfaceGate` 输出过滤与合并、`ResonanceEngine` 规则触发器、`ToolRegistry`、内存工作区与防 SSRF 网页摘要工具。
+- `src/llm.ts`：四种原生协议流式适配器与离线 Mock 驱动。
+- `src/server.ts`：WebSocket 调试服务（可独立运行或通过 `flux-mind/devtools` 挂载）。
+- `public/`：Flux-Mind Studio 前端（对话面板 / SVG 执行图与节点详情 / 黑板、工作区与事件日志）。
 
 ---
 
-## 6. 许可协议 (License)
+## 6. 许可协议
 
 本项目基于 **[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）发布。

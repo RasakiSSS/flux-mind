@@ -4,64 +4,60 @@
 
 [简体中文](./README.md) | **English**
 
-> A peer-to-peer stream-of-consciousness agent runtime microkernel for TypeScript and Node.js (v3.0.0). Every Thought is strictly 1-step ephemeral, tool calls act as zero-blocking asynchronous relays, thermodynamic energy conservation prevents runaway recursion without rigid `maxSteps`, and mid-flight user impulses steer active waves without aborting.
+> An agent runtime microkernel for TypeScript and Node.js built around stateless single-step nodes, asynchronous tool relays, and a shared blackboard (v3.0.0).
 
-`flux-mind` is strictly domain-agnostic: external tools (filesystem, shell, search, MCP) are supplied by the host framework. It ships with **Flux-Mind Studio DevTools**, a bundler-free visual telemetry console that runs standalone or attaches to any live engine.
-
----
-
-## 1. Core Philosophy: No Master Agent, No Sub-Agents
-
-Conventional agent frameworks mirror corporate hierarchies: a long-lived master coordinator blocks on tool calls or suspends at `join` barriers waiting for sub-agents, accumulating tens of thousands of tokens of stale scratchpad logs until context rots—and forcing a destructive `Abort` whenever the user adds a new constraint mid-run.
-
-Human stream of consciousness has no central manager. `flux-mind v3.0` places the user and a stream of short-lived, equal **Thoughts** on a single shared timeline:
-
-1. **Peer-to-Peer Equality & Strictly 1-Step Ephemeral Thoughts**
-   - `v3.0` eliminates `coordinator / worker` roles, multi-step coroutines, `fork / die / join` barriers, snapshot archives, and parent-owned child lifecycles.
-   - Every Thought runs **at most one stateless native LLM inference** (`[system, user] -> [assistant]`), then **immediately dissolves (`THOUGHT_DIE`)**, freeing its concurrency slot and private scratchpad. Any successor Thoughts it sparked continue living independently with their allocated energy, holding 100% equal authority to update `plan_anchor`, `spawn` further Thoughts, dispatch tools, or speak through `surface`.
-   - The kernel exposes **only 3 syscalls**: `write_board` (distill facts or update blueprints), `spawn` (spark 1 sequential successor or N parallel branches), and `surface` (speak to the user through `SurfaceGate`).
-2. **Tool Call = Asynchronous Automatic Relay (`Tool-as-Relay`, Zero Blocking Coroutines)**
-   - External tools registered in `ToolRegistry` remain first-class native `tool_calls` (non-invasively augmented with optional `onResultFocus` and `allocatedEnergy` hints that are stripped before `tool.execute`).
-   - Once `Thought #A` dispatches external tool call(s), **`#A` immediately dissolves before I/O finishes** (`0` active thought slots and `0` message history bytes held during async I/O). `ToolRunner` executes the batch asynchronously (with single-flight read deduplication), writes `tool_result` entries to the Blackboard, and **automatically spawns successor `Thought #B`** with the remaining relay energy—even if the model omitted `onResultFocus`.
-   - Because every inference is a pure 1-turn request sharing an identical `system + tools` prefix, all four native protocols avoid multi-turn `thinking` signature / `thoughtSignature` replay fragility while naturally maximizing provider Prefix KV Cache hits.
-3. **Tiered Blackboard Fidelity: Permanently Ultra-Low Context Watermark**
-   - **Lossless Immediate Relay**: `ToolRunner` pins `#A`'s settled `tool_result` entry IDs (and any multimodal `ContentPart[]`) directly onto `#B`, delivering 100% untruncated output to the immediate consumer.
-   - **Ambient Noise Damping**: For subsequent non-pinned Thoughts (`#C, #D...`), `Blackboard.getSlice()` projects oversized historical `tool_result` entries as compact head/tail excerpts (default `1600` chars) alongside exponential half-life salience decay, keeping distilled `fact / decision / conclusion / plan_anchor` entries on top and bounding prompt size across 10 or 100 hops.
-4. **Thermodynamic Energy Conservation (No `maxSteps` Bureaucracy)**
-   - **Base Metabolism**: Every Thought pays a fixed inference cost $C_{\text{think}} = 10$, leaving $E_{\text{rem}} = E_{\text{in}} - C_{\text{think}}$.
-   - **Split Conservation**: Outgoing `spawn` and tool-relay allocations obey $\sum E_{\text{child}} \le E_{\text{rem}}$ (auto-shared when omitted so a 1-to-1 sequential relay inherits 100% of $E_{\text{rem}}$; scaled proportionally if over-allocated). Disciplined sequential work pays only **linear** energy ($E = 400$ sustains ~40 hops), whereas reckless parallel fan-out decays **geometrically** and naturally extinguishes below $E_{\text{min}} = 10$ (`ENERGY_DROP`) within 2–3 levels.
-   - Host SDKs may still opt into `unlimitedEnergy: true` (guarded by `maxRelayDepth`).
-5. **Full-Duplex `Epoch` Steering, Adaptive 300ms `SurfaceGate` Merge & Surgical `killThought`**
-   - **Non-Destructive Mid-Flight Steering (`Epoch++`)**: User input during active reasoning increments `epoch`, writes a `salience = 1.0` `user_impulse`, and injects fresh energy without aborting in-flight work. Finishing old-epoch Thoughts still contribute objective `write_board` facts, their `spawn` / tool-relay successors automatically refresh to `currentEpoch` to turn smoothly on the next hop, stale `effect: "write"` tools are intercepted (`TOOL_BLOCKED_STALE_WRITE`) into a fresh-epoch review Thought, and stale `surface` attempts are blocked (`stale_epoch`).
-   - **Adaptive `SurfaceGate`**: Passes in **0ms** when no concurrent sibling Thoughts are active; opens a `300ms` micro-merge window during parallel waves so near-simultaneous similar conclusions merge cleanly into the highest-increment output (`debounced_merged`), backed by an `8s` sliding dedup window.
-   - **Implicit Convergence & Surgical Termination**: When active Thoughts spend their energy or stop spawning/calling tools, queues hit zero (`ENGINE_QUIESCENT`) while the Blackboard stays warm. Call `engine.killThought(id)` (or click `✕` on any ripple in Studio) to assassinate a single runaway branch without disturbing sibling Thoughts.
-6. **Four Native Wire Adapters, Full Reasoning Tiers & Multimodal Pointers**
-   - Zero-SDK `fetch` + `ReadableStream` SSE adapters for `openai-chat`, `openai-responses`, `anthropic`, and `gemini`, supporting `reasoningEffort` (`off` default + `low | medium | high | xhigh | max` + custom budgets), `engine.onStream` live `surface_preview`, and Base64-free `AssetRef` Blackboard pointers.
+`flux-mind` is domain-agnostic: host applications register their own tools through `ToolRegistry`. It includes **Flux-Mind Studio**, a bundler-free web debugger that runs standalone or attaches to an existing engine instance.
 
 ---
 
-## 2. Architecture Flow
+## 1. Core Architecture
+
+`flux-mind v3.0` replaces long-lived multi-turn coordinator loops and `fork / join` barriers with equal, stateless **single-step nodes (`Thought`)**:
+
+1. **Single-Step Peer Nodes**
+   - Every node runs a single stateless model call (`[system, user] -> [assistant]`) and immediately releases its concurrency slot and local message buffer. There is no coordinator/worker hierarchy: any node can update `plan_anchor`, `spawn` follow-up nodes, invoke external tools, or emit output via `surface`.
+   - The kernel exposes 3 syscalls: `write_board`, `spawn`, and `surface`.
+2. **Asynchronous Tool Relays (`Tool-as-Relay`)**
+   - Registered tools are exposed as native `tool_calls` (non-invasively augmented with optional `onResultFocus` and `allocatedEnergy` fields that are stripped before `tool.execute`).
+   - A node exits and frees its slot as soon as it submits tool calls (`0` active node slots held during async I/O). Once `ToolRunner` (with single-flight read deduplication and TTL caching) finishes the batch and writes `tool_result` entries to the blackboard, it automatically enqueues a successor node carrying those results.
+   - Because every call is a 1-turn request with an identical `system + tools` prefix, requests naturally hit provider Prefix KV Caches and avoid multi-turn `thinking` signature replay issues.
+3. **Tiered Blackboard Context**
+   - Direct relay successors receive untruncated `tool_result` entries (and multimodal `ContentPart[]`) via `pinnedEntryIds`.
+   - Unpinned historical `tool_result` entries are projected as bounded head/tail excerpts (default `1600` chars) and ranked with exponential half-life decay so prompt size stays bounded over long chains.
+4. **Energy Budget Conservation**
+   - Each inference deducts a fixed cost `cThink` (default `10`), leaving $E_{\text{rem}} = E_{\text{in}} - C_{\text{think}}$.
+   - All `spawn` calls and the coalesced tool relay from a step share $E_{\text{rem}}$ ($\sum E_{\text{child}} \le E_{\text{rem}}$, split equally when omitted and scaled proportionally if over-allocated). Branches below `eMin` (default `10`) are dropped. Sequential relays consume energy linearly, while wide recursive fan-out decays geometrically. Host applications can also opt into `unlimitedEnergy: true` (bounded by `maxRelayDepth`).
+5. **Mid-Run Updates (`Epoch` Concurrency) & Output Filtering (`SurfaceGate`)**
+   - New user input during execution increments `epoch`, writes a high-priority `user_impulse`, and enqueues a new node without aborting in-flight work. Finishing old-epoch nodes can still record objective facts, and their spawned/relayed successors automatically adopt the latest `epoch`; stale `effect: "write"` tools are blocked (`TOOL_BLOCKED_STALE_WRITE`) and routed to a fresh-epoch review node, and stale `surface` calls are dropped (`stale_epoch`).
+   - `SurfaceGate` delivers outputs in 0ms when no sibling nodes are active, and opens a `300ms` merge window during concurrent execution to deduplicate similar parallel outputs (`debounced_merged`).
+   - Call `engine.killThought(id)` to cancel an individual queued/running node or pending tool relay without affecting sibling branches.
+6. **Four Native Streaming Adapters & Multimodal References**
+   - Uses native `fetch` + `ReadableStream` for `openai-chat`, `openai-responses`, `anthropic`, and `gemini`, supporting `reasoningEffort` (`off` default, `low | medium | high | xhigh | max`, and custom values), `engine.onStream` incremental deltas, and Base64-free `AssetRef` blackboard pointers.
+
+---
+
+## 2. Execution Flow
 
 ```mermaid
 flowchart TD
-    User["User Stimulus / Mid-flight Impulse / killThought(id) / stop()"] -->|"epoch++ · salience=1.0"| BB["Metabolic Blackboard: plan_anchor · half-life · tiered tool_result"]
-    User -->|"inject energy + spark peer thought"| Sched
+    User["User Input / Mid-run Update / killThought(id) / stop()"] -->|"epoch++"| BB["Blackboard: plan_anchor · half-life · tiered tool_result"]
+    User -->|"allocate energy + enqueue"| Sched
 
     BB -->|"onWrite -> ResonanceRule"| Sched
-    Sched["FluxEngine Thermodynamic Scheduler: E_rem = E_in - C_think · Split Conservation"] -->|"1-step stateless inference"| Thought["Ephemeral Peer Thought (1 step -> immediate THOUGHT_DIE & GC)"]
+    Sched["FluxEngine Scheduler: E_rem = E_in - C_think"] -->|"1-step stateless call"| Node["Thought Node (1 step -> release slot)"]
 
-    Thought -->|"write_board (equal peer authority)"| BB
-    Thought -->|"spawn (1 sequential or N parallel peers)"| Sched
-    Thought -->|"native business tool_calls (+ onResultFocus)"| Tool["ToolRunner: Single-Flight · Stale-Write Guard · 0 Active Slot"]
-    Thought -->|"surface"| Gate["SurfaceGate: stale_epoch · Adaptive 300ms Merge · 8s Dedup"]
+    Node -->|"write_board"| BB
+    Node -->|"spawn"| Sched
+    Node -->|"external tool_calls"| Tool["ToolRunner: Single-Flight · Stale-Write Guard"]
+    Node -->|"surface"| Gate["SurfaceGate: Epoch Check · 300ms Merge · Window Dedup"]
 
-    Tool -->|"write tool_result + auto-spawn Thought #B"| Sched
-    Gate -->|"SURFACE_PASS"| Out["Full-Duplex Stream / Studio DevTools / Host Agent"]
+    Tool -->|"tool_result + enqueue relay node"| Sched
+    Gate -->|"SURFACE_PASS"| Out["Stream / Studio DevTools / Host Application"]
 ```
 
 ---
 
-## 3. Quick Start & Standalone Studio
+## 3. Quick Start
 
 Requires Node.js >= 20 (`ws` is the sole runtime dependency).
 
@@ -71,20 +67,20 @@ npm run server
 ```
 
 Open `http://localhost:3210/`:
-- **Mock Panorama (no API key required)**: Watch the initial spark anchor a blueprint, fan out parallel peer Thoughts, and dissolve after 1 hop; observe single-flight `TOOL_DEDUP`, async `Tool-as-Relay` waking successor Thoughts, mid-flight `Epoch++` stale-write interception, and cross-branch `Resonance` convergence.
-- **Live Mode & 256-Doc Virtual Canvas**: Copy `.env.example` to `.env`, configure any of the 4 protocols, and switch to `Live` (defaults to `400` thermodynamic energy with `150 / 400 / 1000 / ∞` presets, reasoning effort tiers, semi-transparent live Thought ripples with one-click `✕` branch kill, and a 256-document GFM Markdown Virtual Canvas via `list/read/write/delete_workspace_doc` + SSRF-hardened `fetch_url_excerpt`). Or run `npm run demo:live` for terminal streaming (`/board`, `/docs`, `/kill <id>`, `/stop`).
+- **Mock Mode**: Runs offline without an API key, demonstrating parallel probes, single-flight read deduplication, async tool relays, mid-run `Epoch` write interception, and rule-based convergence.
+- **Live Mode**: Copy `.env.example` to `.env`, configure any supported provider, and switch to `Live` (select protocol, reasoning effort, and energy budget; includes optional in-memory workspace tools `list/read/write/delete_workspace_doc` up to 256 files and SSRF-protected `fetch_url_excerpt`). Or run `npm run demo:live` for terminal interaction (`/status`, `/board`, `/docs`, `/kill <id>`, `/stop`).
 
-### Build & Deterministic Offline Verification
+### Build & Offline Verification
 
 ```bash
 npm test
 ```
 
-Compiles `dist/`, runs strict TypeScript typechecking, checks `public/app.js` syntax, and runs both `demo:mock` (16/16) and the offline unit test suite (163/163) — **179/179 checks** with zero network calls.
+Compiles `dist/`, runs strict TypeScript typechecking, checks `public/app.js` syntax, and runs `demo:mock` (16/16) plus the offline unit test suite (163/163) — **179/179 checks** with zero network calls.
 
 ---
 
-## 4. Embedding as an SDK Microkernel
+## 4. SDK Usage
 
 ```ts
 import { FluxEngine, ToolRegistry, createLLMProvider } from 'flux-mind';
@@ -93,7 +89,7 @@ import { createFluxServer } from 'flux-mind/devtools';
 const tools = new ToolRegistry();
 tools.register({
   name: 'search_docs',
-  description: 'Search the knowledge base',
+  description: 'Search documentation',
   effect: 'read',
   parametersSchema: {
     type: 'object',
@@ -123,7 +119,7 @@ const devtools = createFluxServer({ port: 3210 });
 await devtools.start();
 const detach = devtools.attachEngine(engine);
 
-engine.startIntent('Search core modules in parallel and synthesize an architectural brief.', 400);
+engine.startIntent('Search core modules in parallel and summarize the architecture.', 400);
 await engine.waitForQuiescence(90_000);
 
 const boardSnapshot = engine.exportBlackboard();
@@ -135,14 +131,14 @@ await devtools.close();
 
 ## 5. Project Structure
 
-- `src/index.ts`: Public SDK exports (`flux-mind`).
-- `src/types.ts`: Contracts for 1-step Thoughts, async tool relays, thermodynamic energy ledger, traces, and WebSocket messages.
-- `src/engine.ts`: `FluxEngine` peer scheduler (3 syscalls, coalesced `ToolRunner` async relays, thermodynamic energy laws, surgical `killThought`, and `Epoch` stale-write guard).
-- `src/blackboard.ts`: Tiered-fidelity metabolic Blackboard (lossless pinned relays, ambient `tool_result` excerpting, exponential half-life decay, persistent `plan_anchor`, and snapshot import/export).
-- `src/gate.ts` / `src/resonance.ts` / `src/tools.ts`: Adaptive 300ms `SurfaceGate`, associative `ResonanceEngine`, `ToolRegistry`, 256-doc `InMemoryWorkspace`, and SSRF-safe `fetch_url_excerpt`.
-- `src/llm.ts`: Zero-dependency native streaming adapters for OpenAI Chat, OpenAI Responses, Anthropic Messages, and Gemini API, plus the deterministic Mock simulator.
-- `src/server.ts`: Standalone & attachable (`flux-mind/devtools`) real-time WebSocket telemetry server.
-- `public/`: Bundler-free 3-column Flux-Mind Studio console (semi-transparent active Thought ripples with per-branch kill, live SVG relay DAG, Blackboard memory surgery, Virtual Canvas, and trace inspector).
+- `src/index.ts`: Public SDK entry point.
+- `src/types.ts`: Types for nodes, tool relays, energy ledger, trace events, and WebSocket messages.
+- `src/engine.ts`: `FluxEngine` single-step scheduler, `ToolRunner` async relays, energy accounting, `killThought`, and `Epoch` write guard.
+- `src/blackboard.ts`: Shared blackboard with half-life decay, tiered `tool_result` excerpting, and snapshot import/export.
+- `src/gate.ts` / `src/resonance.ts` / `src/tools.ts`: `SurfaceGate` output filtering/merging, `ResonanceEngine` rule triggers, `ToolRegistry`, 256-file in-memory workspace, and SSRF-safe URL excerpt tool.
+- `src/llm.ts`: Native streaming adapters for all four protocols and the deterministic mock provider.
+- `src/server.ts`: Standalone and attachable (`flux-mind/devtools`) WebSocket telemetry server.
+- `public/`: Bundler-free Flux-Mind Studio web UI (dialogue, SVG execution graph & node inspector, blackboard, workspace, and event log).
 
 ---
 
