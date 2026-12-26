@@ -44,8 +44,7 @@ export function loadDotEnv(filePath?: string): boolean {
 }
 
 const IMMEDIATE_SNAPSHOT_EVENTS = new Set<TraceEventType>([
-  'FIBER_FORK',
-  'FIBER_ARCHIVE_EVICT',
+  'THOUGHT_KILL',
   'EPOCH_BUMP',
   'BOARD_SUPERSEDE',
   'ENGINE_STOPPED',
@@ -53,7 +52,7 @@ const IMMEDIATE_SNAPSHOT_EVENTS = new Set<TraceEventType>([
 ]);
 
 const THROTTLED_SNAPSHOT_EVENTS = new Set<TraceEventType>([
-  'FIBER_STEP',
+  'THOUGHT_SPAWN',
   'THOUGHT_START',
   'THOUGHT_DIE',
   'THOUGHT_ERROR',
@@ -67,6 +66,7 @@ const THROTTLED_SNAPSHOT_EVENTS = new Set<TraceEventType>([
   'SURFACE_PASS',
   'SURFACE_BLOCKED',
   'TOOL_BLOCKED_STALE_WRITE',
+  'ENERGY_DROP',
   'SESSION_BUDGET_CAPPED',
 ]);
 
@@ -163,8 +163,6 @@ function createIdleSnapshot(): EngineSnapshot {
     isQuiescent: true,
     isStopped: false,
     activeThoughts: [],
-    archivedFibers: [],
-    pendingJoins: [],
     queuedThoughts: [],
     inFlightTools: [],
     energyLedger: {
@@ -310,9 +308,9 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
           timeoutMs: Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : 90000,
           toolDedupTtlMs: 60_000,
           enableQuiescenceGuard: true,
-          unlimitedEnergy: true,
+          unlimitedEnergy: false, initialEnergy: 400, impulseEnergy: 200,
         },
-        scenarios: [{ id: 's2', label: 'v2.0 弹性 Fiber 全景剧本（父子并跑 + 即释汇聚 Fork + 热转向护栏）' }],
+        scenarios: [{ id: 's2', label: 'v3.0 平权念头流全景剧本（一步即焚 + 异步工具自动接力 + 热转向写护栏 + 跨分支联想收敛）' }],
       };
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(payload));
@@ -404,7 +402,7 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
     const engine = new FluxEngine({
       provider,
       tools,
-      maxSessionEnergy: options.maxSessionEnergy ?? 500,
+      maxSessionEnergy: options.maxSessionEnergy ?? (mode === 'live' ? 2000 : 500),
       unlimitedEnergy,
       autoReplenishOnIdle: mode === 'live',
       resonanceEnergyPool: options.resonanceEnergyPool ?? 120,
@@ -496,12 +494,12 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
       const unlimitedEnergy =
         typeof msg.unlimitedEnergy === 'boolean'
           ? msg.unlimitedEnergy
-          : mode === 'live' && msg.energy === undefined;
+          : false;
 
       const initialEnergy =
         typeof msg.energy === 'number' && Number.isFinite(msg.energy) && msg.energy > 0
           ? msg.energy
-          : 100;
+          : mode === 'live' ? 400 : 120;
 
       if ((msg.protocol !== undefined && !protocols.includes(msg.protocol)) ||
           (msg.model !== undefined && typeof msg.model !== 'string') ||
@@ -529,6 +527,13 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
       } catch (err) {
         sendTo(ws, { type: 'error', message: err instanceof Error ? err.message : String(err) });
       }
+      return;
+    }
+
+    if (msg.type === 'kill_thought') {
+      const id = typeof msg.thoughtId === 'string' ? msg.thoughtId.trim() : '';
+      const result = currentEngine?.killThought(id, typeof msg.reason === 'string' ? msg.reason : undefined);
+      if (!result?.ok) sendTo(ws, { type: 'error', message: result?.error ?? 'No active engine session.' });
       return;
     }
 

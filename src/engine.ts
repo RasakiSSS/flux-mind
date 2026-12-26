@@ -4,7 +4,6 @@ import { bigramDiceSimilarity, SurfaceGate } from './gate.js';
 import { ResonanceEngine } from './resonance.js';
 import { canonicalizeArgs, ToolRegistry } from './tools.js';
 import type {
-  ActiveSiblingInfo,
   BlackboardEntry,
   BlackboardEntryType,
   BlackboardSerializedState,
@@ -21,12 +20,8 @@ import type {
   ToolEffect,
   TraceEvent,
   TraceEventType,
-  ForkReason,
-  ArchivedFiberInfo,
-  PendingJoinInfo,
   AssetRef,
   ContentPart,
-  ToolExecutionResult,
   UserInputOptions,
   FiberStreamEvent,
   LLMStreamDelta,
@@ -52,9 +47,7 @@ const ANSI = {
 } as const;
 
 const EVENT_COLORS: Record<TraceEventType, string> = {
-  FIBER_STEP: ANSI.blue,
-  FIBER_FORK: ANSI.cyan,
-  FIBER_ARCHIVE_EVICT: ANSI.yellow,
+  THOUGHT_KILL: ANSI.yellow,
   THOUGHT_START: ANSI.cyan,
   THOUGHT_DIE: ANSI.gray,
   THOUGHT_SPAWN: ANSI.blue,
@@ -90,6 +83,7 @@ const CONTROL_PLANE_ENTRY_TYPES = new Set<BlackboardEntryType>([
 
 export interface ToolDispatchJob {
   signal?: AbortSignal;
+  pendingEntryId?: string;
   dispatchId: string;
   toolName: string;
   args: Record<string, unknown>;
@@ -123,7 +117,8 @@ export interface ToolSubmitHooks {
     ok: boolean,
     output: string,
     pendingEntryId: string,
-    assets?: AssetRef[]
+    assets?: AssetRef[],
+    pendingIds?: string[]
   ) => string;
   onComplete: (outcome: ToolCompletionOutcome) => void;
 }
@@ -134,6 +129,7 @@ export type ToolSubmitStatus =
   | { kind: 'dedup_inflight'; cacheKey: string; leaderDispatchId: string; pendingEntryId: string };
 
 interface InFlightSlot {
+  controller: AbortController;
   leaderJob: ToolDispatchJob;
   pendingEntryId: string;
   startedAt: number;
@@ -177,7 +173,7 @@ export class ToolRunner {
         args: slot.leaderJob.args,
         effect: slot.leaderJob.effect,
         originThoughtId: slot.leaderJob.originThoughtId,
-        pendingEntryId: slot.pendingEntryId,
+        pendingEntryId: slot.leaderJob.pendingEntryId ?? slot.pendingEntryId,
         startedAt: slot.startedAt,
         waiterCount: slot.waiters.length,
       });
@@ -185,9 +181,22 @@ export class ToolRunner {
     return out;
   }
 
+  cancelOrigin(id: string): void {
+    for (const [key, slot] of this.inFlightMap) {
+      slot.waiters = slot.waiters.filter(w => w.job.originThoughtId !== id);
+      if (slot.waiters.length) {
+        slot.leaderJob = slot.waiters[0]!.job;
+        continue;
+      }
+      this.inFlightMap.delete(key);
+      slot.controller.abort();
+    }
+  }
+
   cancelAll(): number {
     let cancelledWaiters = 0;
     for (const slot of this.inFlightMap.values()) {
+      slot.controller.abort();
       cancelledWaiters += slot.waiters.length;
     }
     this.inFlightMap.clear();
@@ -241,6 +250,7 @@ export class ToolRunner {
 
     // 3) Fresh async execution: register slot BEFORE synchronous onWritePending to block re-entrant bypass.
     const slot: InFlightSlot = {
+      controller: new AbortController(),
       leaderJob: job,
       pendingEntryId: '',
       startedAt: now,
@@ -272,7 +282,8 @@ export class ToolRunner {
           ok = false;
         } else {
           if (this.inFlightMap.get(job.cacheKey) !== slot) return;
-          const result = await tool.execute(job.args, job.signal);
+          const signal = job.signal ? AbortSignal.any([job.signal, slot.controller.signal]) : slot.controller.signal;
+          const result = await tool.execute(structuredClone(job.args), signal);
           if (typeof result === 'string') output = result;
           else { output = result.output; parts = result.parts; assets = result.assets; }
           ok = true;
@@ -283,13 +294,16 @@ export class ToolRunner {
         ok = false;
       }
 
+      // Even a synchronously throwing implementation settles after its origin is released.
+      await Promise.resolve();
       if (this.inFlightMap.get(job.cacheKey) !== slot) return;
       const durationMs = Date.now() - slot.startedAt;
       this.inFlightMap.delete(job.cacheKey);
 
-      // Publish the shared result before resuming any waiting fiber.
+      // Publish the shared result before notifying waiting relays.
       try {
-        boardEntryId = hooks.onWriteResult(job, ok, output, pendingEntryId, assets);
+        const ids = slot.waiters.map(w => w.job.pendingEntryId ?? pendingEntryId);
+        boardEntryId = hooks.onWriteResult(slot.leaderJob, ok, output, ids[0]!, assets, ids);
       } catch (writeErr) {
         const message = writeErr instanceof Error ? writeErr.message : String(writeErr);
         output = `[TOOL_ERROR] ${job.toolName} result write failed: ${message}`;
@@ -320,9 +334,8 @@ export class ToolRunner {
             boardEntryId,
             ...(parts ? { parts: structuredClone(parts) } : {}),
             ...(assets ? { assets: structuredClone(assets) } : {}),
-            ...(i === 0
-              ? { supersededPendingId: pendingEntryId }
-              : { dedupMode: 'in_flight_coalesced' }),
+            supersededPendingId: waiter.job.pendingEntryId ?? pendingEntryId,
+            ...(waiter.job === job ? {} : { dedupMode: 'in_flight_coalesced' }),
           });
         } catch {
           // Waiter failure is isolated so remaining waiters and activeTools release cleanly.
@@ -337,7 +350,11 @@ export class ToolRunner {
 export interface FluxEngineOptions {
   provider: LLMProvider;
   tools?: ToolRegistry;
-  defaultMaxSteps?: number;
+  maxRelayDepth?: number;
+  maxUnpinnedToolResultChars?: number;
+  maxPinnedSurfaceLogs?: number;
+  debounceWindowMs?: number;
+  mergeSimilarityThreshold?: number;
   cThink?: number;
   eMin?: number;
   maxConcurrency?: number;
@@ -345,8 +362,6 @@ export interface FluxEngineOptions {
   halfLifeMs?: number;
   maxPinnedImpulses?: number;
   defaultImpulseEnergy?: number;
-  maxArchivedFibers?: number;
-  maxForkContextChars?: number;
   maxAutoRelays?: number;
   maxSessionEnergy?: number;
   unlimitedEnergy?: boolean;
@@ -372,39 +387,58 @@ export interface FluxEngineOptions {
 }
 
 
-interface FiberRuntimeState {
+interface Runtime {
   packet: ThoughtPacket;
   messages: ChatMessage[];
-  lastSeenBoardSeq: number;
-  childrenIds: string[];
-  stepsExecuted: number;
-  remainingEnergy: number;
-  startedAt: number;
-  preseededFromArchive?: boolean;
-  hasSurfaced?: boolean;
-  silent?: boolean;
-  releasingWithoutJoin?: boolean;
-  advertisedOneShot?: boolean;
-  pendingSelfFork?: { focusPrompt: string; role?: string; contextTags: string[]; customMaxSteps?: number; energy: number };
-  keepSnapshot?: boolean;
-  joinFibers?: string[];
-  forkPrompt?: string;
   initialMediaParts?: ContentPart[];
+  startedAt: number;
+  controller: AbortController;
   finishStream?: () => void;
 }
 
-interface ArchivedFiberRecord extends ArchivedFiberInfo {
-  frozenMessages: ChatMessage[];
-  lastSeenBoardSeq: number;
-  packet: ThoughtPacket;
+interface RelayBatch {
+  id: string;
+  origin: ThoughtPacket;
+  energy: number;
+  focus: string;
+  remaining: number;
+  requestedEnergy: number;
+  scaled: boolean;
+  pending: Set<string>;
+  outcomes: ToolCompletionOutcome[];
 }
 
-interface PendingJoinRecord extends PendingJoinInfo {
-  packet: ThoughtPacket;
-  energy: number;
+interface ExternalCall {
+  name: string;
+  args: Args;
+  effect: ToolEffect;
+  focus?: string;
+  energy?: number;
 }
+
+interface Continuation {
+  kind: 'spawn' | 'tool_relay' | 'review';
+  target: string;
+  energy?: number;
+  role?: string;
+  tags?: string[];
+}
+
+const relayFields = {
+  onResultFocus: { type: 'string', description: 'Handoff focus for the automatic successor thought woken when this tool completes.' },
+  allocatedEnergy: { type: 'number', description: 'Optional energy allocated to the post-tool relay thought; defaults to automatic conservation share.' },
+};
 
 type Args = Record<string, unknown>;
+
+function optionalEnergy(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : undefined;
+}
+
+function batchRequest(calls: ExternalCall[]): number | undefined {
+  const requests = calls.flatMap(call => call.energy === undefined ? [] : [call.energy]);
+  return requests.length ? requests.reduce((a, b) => a + b, 0) : undefined;
+}
 
 function numberOr(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
@@ -470,14 +504,10 @@ const syscalls = [
     message: string, urgency: { ...string, enum: ['stream_chunk', 'milestone', 'final'] },
     supersedesPrevious: { type: 'boolean' }, confidence: numeric, tags: list, assets: assetSchema,
   }, ['message']),
-  syscall('spawn', 'Launch an independent child in parallel. Returns its ID.', {
-    focusPrompt: string, role: string, contextTags: list, maxSteps: { type: 'integer' }, energy: numeric, silent: { type: 'boolean' },
+  syscall('spawn', 'Launch an independent peer thought.', {
+    focusPrompt: string, role: string, contextTags: list, energy: numeric,
   }, ['focusPrompt']),
-  syscall('fork', 'Fork from a released fiber snapshot, or omit fromFiberId (or pass your own ID) to actively self-fork, reset steps, and release this fiber.', { fromFiberId: string, focusPrompt: string, role: string, contextTags: list, maxSteps: { type: 'integer' }, energy: numeric }, ['focusPrompt']),
-  syscall('die', 'Release this fiber, optionally waiting for children through a join continuation.', { summary: string, joinFibers: list, forkPrompt: string, keepSnapshot: { type: 'boolean' } }),
 ];
-
-const guardNotice = '[KERNEL_EPOCH_GUARD] 全局 Epoch 已升级（用户刚插入新指令），该过时写操作已被护栏拦截。请阅读下方增量同步的最新用户指令后重新决定下一步。';
 
 export class FluxEngine {
   readonly blackboard: Blackboard;
@@ -512,29 +542,12 @@ export class FluxEngine {
 
   private readonly startedAt = Date.now();
   private runAbortController = new AbortController();
-  private runGeneration = 0;
   private stopped = false;
-  private readonly stoppedEpochs = new Set<number>();
-  private readonly defaultMaxSteps: number;
-  private readonly implicitGraceMode: boolean;
-  private readonly maxArchivedFibers: number;
-  private readonly maxForkContextChars: number;
-  private readonly maxAutoRelays: number;
-  private readonly releasedPool = new Map<string, ArchivedFiberRecord>();
-  private readonly pendingJoins = new Map<string, PendingJoinRecord>();
-  private readonly fiberSuccessors = new Map<string, string[]>();
-  private lastSurfacedFiberId: string | null = null;
-  private relayDepth = 0;
-  private readonly queue: FiberRuntimeState[] = [];
-  private readonly active = new Map<string, FiberRuntimeState>();
-  private readonly recentFocusByEpoch = new Map<
-    number,
-    Array<{ thoughtId: string; normalized: string; raw: string }>
-  >();
-  private readonly entryWriteSeq = new Map<string, number>();
-  private readonly dieSummaryEntryIds = new Set<string>();
+  private readonly batches = new Map<string, RelayBatch>();
+  private readonly maxRelayDepth: number;
+  private readonly queue: Runtime[] = [];
+  private readonly active = new Map<string, Runtime>();
   private readonly surfacedThoughtsByEpoch = new Map<number, Set<string>>();
-  private readonly lastFinalSurfaceThoughtByEpoch = new Map<number, string>();
   private readonly lastSurfacePassSeqByEpoch = new Map<number, number>();
   private readonly lastSurfaceUrgencyByEpoch = new Map<number, SurfaceUrgency>();
   private readonly lastEnergyDropSeqByEpoch = new Map<number, number>();
@@ -579,26 +592,22 @@ export class FluxEngine {
   constructor(options: FluxEngineOptions) {
     this.provider = options.provider;
     this.tools = options.tools ?? new ToolRegistry();
-    this.defaultMaxSteps = Math.max(1, Math.floor(numberOr(options.defaultMaxSteps, 2)));
-    this.implicitGraceMode = options.defaultMaxSteps === undefined;
-    this.maxArchivedFibers = Math.max(0, Math.floor(numberOr(options.maxArchivedFibers, 16)));
-    this.maxForkContextChars = Math.max(1000, Math.floor(numberOr(options.maxForkContextChars, 48000)));
-    this.maxAutoRelays = Math.max(0, Math.floor(numberOr(options.maxAutoRelays, 16)));
+    this.maxRelayDepth = Math.max(4, Math.floor(options.maxRelayDepth ?? options.maxAutoRelays ?? 128));
     this.cThink = options.cThink ?? 10;
     this.eMin = options.eMin ?? 10;
     this.maxConcurrency = Math.max(1, Math.floor(numberOr(options.maxConcurrency, 4)));
     this.maxSliceEntries = options.maxSliceEntries ?? 12;
-    this.defaultImpulseEnergy = options.defaultImpulseEnergy ?? 60;
+    this.defaultImpulseEnergy = options.defaultImpulseEnergy ?? 200;
     this.unlimitedEnergy = options.unlimitedEnergy === true;
-    this.maxSessionEnergy = Math.max(this.eMin, options.maxSessionEnergy ?? 500);
+    this.maxSessionEnergy = Math.max(this.eMin, options.maxSessionEnergy ?? 2000);
     this.autoReplenishOnIdle = options.autoReplenishOnIdle === true;
     this.maxReplenishedSessionEnergy = Math.max(
       this.maxSessionEnergy,
-      options.maxReplenishedSessionEnergy ?? 5000
+      options.maxReplenishedSessionEnergy ?? 20000
     );
     this.thoughtDedupThreshold = options.thoughtDedupThreshold ?? 0.85;
     this.enableQuiescenceGuard = options.enableQuiescenceGuard === true;
-    this.quiescenceGuardEnergy = Math.max(this.cThink, options.quiescenceGuardEnergy ?? 20);
+    this.quiescenceGuardEnergy = Math.max(this.eMin, this.cThink, options.quiescenceGuardEnergy ?? 20);
     this.echoSurfaceToBoard = options.echoSurfaceToBoard !== false;
     this.echoErrorToBoard = options.echoErrorToBoard !== false;
     this.maxQueueEpochLag = Math.max(1, options.maxQueueEpochLag ?? 2);
@@ -613,9 +622,14 @@ export class FluxEngine {
 
     this.blackboard = new Blackboard({
       halfLifeMs: options.halfLifeMs ?? 30_000,
-      maxPinnedImpulses: options.maxPinnedImpulses ?? 5,
+      maxPinnedImpulses: options.maxPinnedImpulses,
+      maxPinnedSurfaceLogs: options.maxPinnedSurfaceLogs,
+      maxUnpinnedToolResultChars: options.maxUnpinnedToolResultChars,
     });
     this.gate = new SurfaceGate({
+      debounceWindowMs: options.debounceWindowMs,
+      mergeSimilarityThreshold: options.mergeSimilarityThreshold,
+      getCurrentEpoch: () => this.blackboard.getEpoch(),
       dedupWindowMs: options.dedupWindowMs ?? 8000,
       onSurface: (output) => {
         if (this.disposed) return;
@@ -638,7 +652,6 @@ export class FluxEngine {
     this.blackboard.onWrite((entry, activeEntries) => {
       if (this.disposed) return;
       this.monotonicSeq += 1;
-      this.entryWriteSeq.set(entry.id, this.monotonicSeq);
       if (this.stopped) return;
       this.resonance.evaluate(entry, activeEntries);
     });
@@ -690,12 +703,10 @@ export class FluxEngine {
   importBlackboard(state: BlackboardSerializedState): void {
     if (this.disposed) throw new Error('Cannot import blackboard into disposed FluxEngine.');
     this.blackboard.importState(state);
-    this.entryWriteSeq.clear();
     let latestRoot: BlackboardEntry | undefined;
     let activeRoot: BlackboardEntry | undefined;
     for (const entry of this.blackboard.getAllEntries()) {
       this.monotonicSeq += 1;
-      this.entryWriteSeq.set(entry.id, this.monotonicSeq);
       if (entry.type === 'root_intent') {
         latestRoot = entry;
         if (!this.blackboard.isSuperseded(entry.id)) activeRoot = entry;
@@ -717,15 +728,13 @@ export class FluxEngine {
     const abortedThoughts = this.active.size;
     const droppedQueued = this.queue.length;
     const cancelledTools = this.activeTools;
-    const cancelledJoins = this.pendingJoins.size;
-    this.pendingJoins.clear();
-    if (abortedThoughts === 0 && droppedQueued === 0 && cancelledTools === 0 && cancelledJoins === 0) {
+    if (abortedThoughts === 0 && droppedQueued === 0 && cancelledTools === 0 && !this.gate.getPendingCount()) {
       return { stopped: false, epoch, abortedThoughts: 0, droppedQueued: 0, cancelledTools: 0 };
     }
 
-    this.runGeneration += 1;
     this.stopped = true;
-    this.stoppedEpochs.add(epoch);
+    this.gate.cancelAll();
+    this.batches.clear();
     for (const f of [...this.queue, ...this.active.values()]) {
       f.finishStream?.();
       f.packet.status = 'stopped';
@@ -781,8 +790,6 @@ export class FluxEngine {
   getStatus() {
     return {
       epoch: this.blackboard.getEpoch(),
-      archivedFibers: this.releasedPool.size,
-      pendingJoins: this.pendingJoins.size,
       queueLength: this.queue.length,
       activeThoughts: this.activeThoughts,
       activeTools: this.activeTools,
@@ -828,8 +835,6 @@ export class FluxEngine {
       isQuiescent: this.isQuiescent(),
       isStopped: this.stopped,
       activeThoughts: Array.from(this.active.values(), f => structuredClone(f.packet)),
-      archivedFibers: Array.from(this.releasedPool.values(), ({ frozenMessages: _messages, packet: _packet, lastSeenBoardSeq: _seq, ...info }) => ({ ...info })),
-      pendingJoins: Array.from(this.pendingJoins.values(), ({ packet: _packet, energy: _energy, ...info }) => ({ ...info })),
       queuedThoughts: this.queue.map(q => structuredClone(q.packet)),
       inFlightTools: this.toolRunner.getInFlightTools(),
       energyLedger: this.getEnergyLedger(),
@@ -893,7 +898,7 @@ export class FluxEngine {
   }
 
   isQuiescent(): boolean {
-    return this.queue.length === 0 && this.activeThoughts === 0 && this.activeTools === 0 && this.pendingJoins.size === 0;
+    return this.queue.length === 0 && this.activeThoughts === 0 && this.activeTools === 0 && this.batches.size === 0 && this.gate.getPendingCount() === 0;
   }
 
   startIntent(prompt: string, initialEnergyOrOptions: number | UserInputOptions = 100): string {
@@ -906,9 +911,7 @@ export class FluxEngine {
     const requestedEnergyForTrace =
       this.unlimitedEnergy && !Number.isFinite(initialEnergy) ? 100 : initialEnergy;
     this.stopped = false;
-    this.stoppedEpochs.delete(this.blackboard.getEpoch());
-    this.relayDepth = 0;
-    const rootIntentId = `intent_${Date.now().toString(36)}`;
+    const rootIntentId = `intent_${Date.now().toString(36)}_${this.blackboard.getLatestWriteSeq()}`;
     this.currentRootIntentId = rootIntentId;
     this.hasBeenActive = true;
 
@@ -957,6 +960,7 @@ export class FluxEngine {
           reason: 'below_E_min',
         },
       });
+      this.checkQuiescence();
       return rootIntentId;
     }
 
@@ -964,12 +968,12 @@ export class FluxEngine {
       ? 100
       : this.allocateSessionEnergy(initialEnergy, 'root_intent', { rootIntentId });
     if (!this.unlimitedEnergy && grantedEnergy < this.eMin) {
+      this.checkQuiescence();
       return rootIntentId;
     }
 
     const packet = this.createThoughtPacket({
       parentId: null,
-      role: 'coordinator',
       rootIntentId,
       enqueuedEpoch: epoch,
       baseEpoch: epoch,
@@ -978,27 +982,8 @@ export class FluxEngine {
       contextTags: ['root_intent'],
     });
 
-    this.registerFocusFingerprint(epoch, packet.id, packet.focusPrompt);
     this.enqueue(packet, extracted.mediaParts);
-    this.recordTrace({
-      type: 'THOUGHT_SPAWN',
-      epoch,
-      thoughtId: packet.id,
-      parentId: null,
-      energy: packet.energy,
-      summary: `${packet.id} <- root (E=${packet.energy}, baseEpoch=${packet.baseEpoch}) "${truncate(packet.focusPrompt, 54)}"`,
-      data: {
-        childId: packet.id,
-        parentId: null,
-        baseEpoch: packet.baseEpoch,
-        inheritedFromStaleParent: false,
-        requestedEnergy: requestedEnergyForTrace,
-        allocatedEnergy: packet.energy,
-        scaled: false,
-        focusPrompt: packet.focusPrompt,
-      },
-    });
-
+    this.announce(packet, undefined, requestedEnergyForTrace, grantedEnergy < requestedEnergyForTrace);
     this.pump();
     return rootIntentId;
   }
@@ -1018,7 +1003,7 @@ export class FluxEngine {
     }
 
     if (!this.currentRootIntentId) {
-      this.startIntent(cleanText, { energy: Math.max(energy, 100), parts: options.parts, assets: options.assets });
+      this.startIntent(text, { energy: Math.max(energy, 100), parts: options.parts, assets: options.assets });
       return { epoch: this.blackboard.getEpoch(), deduplicated: false };
     }
 
@@ -1165,55 +1150,22 @@ export class FluxEngine {
           reason: 'below_E_min',
         },
       });
+      this.checkQuiescence();
       return { epoch: newEpoch, deduplicated: false };
     }
 
     if (!this.unlimitedEnergy && grantedEnergy < this.eMin) {
       // Session budget capped: blackboard already updated, refuse extra steering thought spawn.
+      this.checkQuiescence();
       return { epoch: newEpoch, deduplicated: false };
     }
 
-    const focusPrompt = cleanText;
-    this.relayDepth = 0;
-    const archived = wasQuiescent
-      ? (this.lastSurfacedFiberId ? this.releasedPool.get(this.lastSurfacedFiberId) : undefined) ?? [...this.releasedPool.values()].at(-1)
-      : undefined;
-    const packet = this.createThoughtPacket({ role: wasQuiescent ? 'coordinator' : 'steering', parentId: null,
-      rootIntentId: this.currentRootIntentId, enqueuedEpoch: newEpoch, baseEpoch: newEpoch, energy: grantedEnergy,
-      focusPrompt, contextTags: wasQuiescent ? ['user_impulse', 'continuation'] : ['user_impulse', 'steering'],
-      ...(archived ? { forkedFromId: archived.id, forkReason: 'user_continuation' as ForkReason } : {}) });
-    packet.maxSteps = wasQuiescent ? this.defaultMaxSteps : Math.min(2, this.defaultMaxSteps);
-    const compacted = !!archived && archived.contextChars > this.maxForkContextChars;
-    packet.compacted = compacted;
-    const state: FiberRuntimeState = { packet, messages: archived && !compacted ? structuredClone(archived.frozenMessages) : [],
-      lastSeenBoardSeq: archived && !compacted ? archived.lastSeenBoardSeq : 0,
-      preseededFromArchive: !!archived && !compacted, childrenIds: [], stepsExecuted: 0,
-      remainingEnergy: grantedEnergy, startedAt: 0, keepSnapshot: wasQuiescent,
-      advertisedOneShot: this.implicitGraceMode && packet.maxSteps === 2,
-      ...(extracted.mediaParts.length ? { initialMediaParts: structuredClone(extracted.mediaParts) } : {}) };
-    this.queue.push(state);
-    this.recordTrace({
-      type: 'THOUGHT_SPAWN',
-      epoch: newEpoch,
-      thoughtId: packet.id,
-      parentId: null,
-      energy: packet.energy,
-      summary: `${packet.id} <- user_impulse (E=${packet.energy}, baseEpoch=${newEpoch})`,
-      data: {
-        childId: packet.id,
-        parentId: null,
-        baseEpoch: packet.baseEpoch,
-        inheritedFromStaleParent: false,
-        requestedEnergy: energy,
-        allocatedEnergy: packet.energy,
-        scaled: grantedEnergy < energy,
-        focusPrompt: packet.focusPrompt,
-      },
+    const packet = this.createThoughtPacket({
+      parentId: null, rootIntentId: this.currentRootIntentId, enqueuedEpoch: newEpoch,
+      baseEpoch: newEpoch, energy: grantedEnergy, focusPrompt: cleanText, contextTags: ['user_impulse'],
     });
-    if (wasQuiescent && archived) this.recordTrace({ type: 'FIBER_FORK', epoch: newEpoch, thoughtId: packet.id,
-      summary: `${packet.id} continued from ${archived.id}`, data: { childId: packet.id,
-        forkedFromId: archived.id, forkReason: 'user_continuation', inheritedMessages: state.messages.length, compacted } });
-
+    this.enqueue(packet, extracted.mediaParts);
+    this.announce(packet, undefined, energy, grantedEnergy < energy);
     this.pump();
     return { epoch: newEpoch, deduplicated: false };
   }
@@ -1253,7 +1205,7 @@ export class FluxEngine {
 
     const remaining = Math.max(0, this.maxSessionEnergy - this.totalEnergyInjected);
 
-    if (remaining < this.eMin) {
+    if (remaining < (source === 'review' ? cleanRequested : this.eMin)) {
       this.recordTrace({
         type: 'SESSION_BUDGET_CAPPED',
         epoch: this.blackboard.getEpoch(),
@@ -1348,6 +1300,7 @@ export class FluxEngine {
     });
 
     this.enqueue(resonancePacket);
+    this.announce(resonancePacket);
 
     this.recordTrace({
       type: 'RESONANCE_FIRE',
@@ -1371,61 +1324,23 @@ export class FluxEngine {
     });
   }
 
-  private registerFocusFingerprint(epoch: number, thoughtId: string, focusPrompt: string): void {
-    const normalized = normalizePrompt(focusPrompt);
-    if (!normalized) return;
-    const list = this.recentFocusByEpoch.get(epoch) ?? [];
-    list.push({ thoughtId, normalized, raw: focusPrompt });
-    if (list.length > 64) {
-      list.shift();
-    }
-    this.recentFocusByEpoch.set(epoch, list);
+
+  private createThoughtPacket(input: Omit<ThoughtPacket, 'id' | 'status' | 'observedEpoch'>, id = 'T' + ++this.thoughtSeq): ThoughtPacket {
+    return { id, status: 'queued', observedEpoch: input.baseEpoch, relayDepth: 0, ...input,
+      ...(this.unlimitedEnergy ? { energy: 100, unlimitedEnergy: true } : {}) };
   }
 
-  private findDuplicateFocus(
-    epoch: number,
-    focusPrompt: string
-  ): { thoughtId: string; raw: string; similarity: number } | null {
-    const normalized = normalizePrompt(focusPrompt);
-    if (!normalized) return null;
-    const list = this.recentFocusByEpoch.get(epoch);
-    if (!list || list.length === 0) return null;
-
-    const candidateOrdSig = extractOrdinalSignature(normalized);
-
-    for (const prev of list) {
-      // Distinct step/chapter/line-range numbers (e.g. "第 2 步" vs "第 3 步", "lines 100-200" vs "201-300")
-      // are sequential progression, never duplicate forks.
-      if (candidateOrdSig !== extractOrdinalSignature(prev.normalized)) {
-        continue;
-      }
-      const similarity = bigramDiceSimilarity(normalized, prev.normalized);
-      if (similarity >= this.thoughtDedupThreshold) {
-        return { thoughtId: prev.thoughtId, raw: prev.raw, similarity };
-      }
-    }
-    return null;
-  }
-
-  private createThoughtPacket(input: Omit<ThoughtPacket, 'id' | 'status' | 'step' | 'observedEpoch' | 'maxSteps'>): ThoughtPacket {
-    return {
-      id: 'T' + ++this.thoughtSeq, status: 'queued', step: 1, maxSteps: this.defaultMaxSteps,
-      observedEpoch: input.baseEpoch, ...input,
-      ...(this.unlimitedEnergy ? { energy: 100, unlimitedEnergy: true } : {}),
-    };
-  }
-
-  private enqueue(packet: ThoughtPacket, initialMediaParts?: ContentPart[]): FiberRuntimeState {
+  private enqueue(packet: ThoughtPacket, initialMediaParts?: ContentPart[]): void {
     this.hasBeenActive = true;
-    const state: FiberRuntimeState = {
-      packet, messages: [], lastSeenBoardSeq: 0, childrenIds: [],
-      stepsExecuted: 0, remainingEnergy: packet.energy, startedAt: 0,
-      keepSnapshot: true,
-      advertisedOneShot: this.implicitGraceMode && packet.maxSteps === 2,
-      ...(initialMediaParts?.length ? { initialMediaParts: structuredClone(initialMediaParts) } : {}),
-    };
-    this.queue.push(state);
-    return state;
+    this.queue.push({ packet, initialMediaParts: structuredClone(initialMediaParts), messages: [],
+      controller: new AbortController(), startedAt: 0 });
+  }
+
+  private announce(p: ThoughtPacket, origin?: ThoughtPacket, requestedEnergy = p.energy, scaled = false): void {
+    this.trace(p, 'THOUGHT_SPAWN', p.focusPrompt, { childId: p.id, parentId: p.parentId,
+      role: p.role, focusPrompt: p.focusPrompt, contextTags: p.contextTags, baseEpoch: p.baseEpoch,
+      enqueuedEpoch: p.enqueuedEpoch, relayDepth: p.relayDepth, requestedEnergy, allocatedEnergy: p.energy,
+      scaled, inheritedFromStaleParent: !!origin && origin.observedEpoch < p.baseEpoch });
   }
 
   private extractMediaAndAssets(parts?: ContentPart[], explicitAssets?: AssetRef[]): {
@@ -1451,15 +1366,6 @@ export class FluxEngine {
     return { textParts, mediaParts, ...(assets ? { assets } : {}) };
   }
 
-  private measureContextChars(messages: readonly ChatMessage[]): number {
-    return messages.reduce((sum, message) => {
-      const contentChars = typeof message.content === 'string'
-        ? message.content.length
-        : message.content.reduce((partSum, part) => partSum + (part.type === 'text' ? part.text.length : 3200), 0);
-      return sum + contentChars + ('toolCalls' in message && message.toolCalls ? JSON.stringify(message.toolCalls).length : 0);
-    }, 0);
-  }
-
   private trace(p: ThoughtPacket, type: TraceEventType, summary: string, data?: Args): void {
     this.recordTrace({ type, epoch: this.blackboard.getEpoch(), thoughtId: p.id,
       parentId: p.parentId, energy: p.energy, summary: p.id + ' ' + summary, data });
@@ -1471,132 +1377,104 @@ export class FluxEngine {
       const f = this.queue.shift()!;
       const p = f.packet;
       const epochLag = this.blackboard.getEpoch() - p.enqueuedEpoch;
-      if (!f.stepsExecuted && epochLag >= this.maxQueueEpochLag) {
+      if (epochLag >= this.maxQueueEpochLag) {
         p.status = 'evicted';
         this.totalThoughtsEvicted++;
         this.trace(p, 'THOUGHT_EVICTED_STALE', 'evicted before start', { epochLag });
-        this.notifyCompleted(p.id);
         continue;
       }
       this.active.set(p.id, f);
       this.activeThoughts++;
       p.status = 'running';
-      void this.runStep(f, this.runGeneration);
-    }
-    if (!this.queue.length && !this.activeThoughts && !this.activeTools && this.pendingJoins.size) {
-      const joins = [...this.pendingJoins.values()]; this.pendingJoins.clear();
-      for (const join of joins) this.triggerJoinFork(join);
+      void this.runThought(f);
     }
     this.checkQuiescence();
   }
 
-  private initialize(f: FiberRuntimeState): void {
-    const p = f.packet;
-    this.totalThoughtsExecuted++;
-    f.startedAt = Date.now();
-    if (f.preseededFromArchive && f.messages.length) {
-      const entries = this.blackboard.getEntriesSince(f.lastSeenBoardSeq).map(item => item.entry)
-        .filter(e => e.createdBy !== p.id && e.type !== 'pending_tool');
-      f.lastSeenBoardSeq = this.blackboard.getLatestWriteSeq();
-      p.observedEpoch = p.baseEpoch = this.blackboard.getEpoch();
-      p.activeSiblings = Array.from(this.active.values()).filter(x => x !== f).map(x => ({ id: x.packet.id,
-        role: x.packet.role, status: x.packet.status as 'running' | 'waiting_tool', step: x.packet.step,
-        maxSteps: x.packet.maxSteps, baseEpoch: x.packet.baseEpoch, energy: x.packet.energy,
-        focusPrompt: x.packet.focusPrompt, runningMs: Date.now() - x.startedAt }));
-      const envelopeJson = JSON.stringify({ thoughtId: p.id, forkedFromId: p.forkedFromId,
-        forkReason: p.forkReason, focusPrompt: p.focusPrompt, observedEpoch: p.observedEpoch, step: 1,
-        maxSteps: f.advertisedOneShot ? 1 : p.maxSteps, energyMode: this.unlimitedEnergy ? 'unlimited' : 'finite',
-        activeSiblings: p.activeSiblings, boardDelta: entries });
-      f.messages.push({ role: 'user', content: f.initialMediaParts?.length
-        ? [{ type: 'text', text: envelopeJson }, ...structuredClone(f.initialMediaParts)] : envelopeJson });
-      f.initialMediaParts = undefined;
-      this.trace(p, 'THOUGHT_START', p.focusPrompt, { ...p });
-      return;
-    }
-    p.observedEpoch = p.baseEpoch = this.blackboard.getEpoch();
-    const siblings: ActiveSiblingInfo[] = [];
-    for (const other of this.active.values()) {
-      const { id, role, status, baseEpoch, step, maxSteps, energy, focusPrompt } = other.packet;
-      if (other !== f && (status === 'running' || status === 'waiting_tool')) {
-        siblings.push({ id, role, status, baseEpoch, step, maxSteps, energy, focusPrompt,
-          runningMs: f.startedAt - other.startedAt });
+  killThought(thoughtId: string, reason = 'manual_kill'): {
+    ok: boolean; status?: 'queued' | 'running' | 'tool_relay'; error?: string;
+  } {
+    const index = this.queue.findIndex(f => f.packet.id === thoughtId);
+    const f = index >= 0 ? this.queue.splice(index, 1)[0] : this.active.get(thoughtId);
+    if (f) {
+      const status = index >= 0 ? 'queued' : 'running';
+      f.packet.status = 'stopped';
+      if (status === 'running') {
+        f.controller.abort(new Error(reason));
+        this.release(f);
       }
+      this.trace(f.packet, 'THOUGHT_KILL', reason, { status, reason });
+      this.pump();
+      return { ok: true, status };
     }
-    p.activeSiblings = siblings;
-    const blackboard = this.blackboard.getSlice(p.rootIntentId, p.contextTags, this.maxSliceEntries,
-      { pinnedEntryIds: p.pinnedEntryIds });
-    f.lastSeenBoardSeq = this.blackboard.getLatestWriteSeq();
-    const envelopeJson = JSON.stringify({
-      thoughtId: p.id, ...p, maxSteps: f.advertisedOneShot ? 1 : p.maxSteps, energyMode: this.unlimitedEnergy ? 'unlimited' : 'finite',
-      cThink: this.unlimitedEnergy ? 0 : this.cThink, eMin: this.eMin, blackboard,
-    });
-    f.messages.push({ role: 'user', content: f.initialMediaParts?.length
-      ? [{ type: 'text', text: envelopeJson }, ...structuredClone(f.initialMediaParts)] : envelopeJson });
-    f.initialMediaParts = undefined;
-    this.trace(p, 'THOUGHT_START', p.focusPrompt, { ...p });
+    const batch = this.batches.get(thoughtId) ??
+      [...this.batches.values()].find(b => b.origin.id === thoughtId);
+    if (!batch) return { ok: false, error: 'No live thought or relay for ' + thoughtId };
+    this.batches.delete(batch.id);
+    this.activeTools -= batch.remaining;
+    this.toolRunner.cancelOrigin(batch.origin.id);
+    for (const id of batch.pending) this.supersedeEntry(id, reason);
+    this.recordTrace({ type: 'THOUGHT_KILL', epoch: this.blackboard.getEpoch(), thoughtId,
+      summary: reason, data: { reason, status: 'tool_relay', originThoughtId: batch.origin.id, relayThoughtId: batch.id } });
+    this.checkQuiescence();
+    return { ok: true, status: 'tool_relay' };
   }
 
-  // Sample on dispatch so writes made while queued are visible to this inference.
-  private appendBoardDeltaIfAny(f: FiberRuntimeState): number {
-    const p = f.packet;
-    const epoch = this.blackboard.getEpoch();
-    const entries = this.blackboard.getEntriesSince(f.lastSeenBoardSeq)
-      .map(item => item.entry).filter(e => e.createdBy !== p.id && e.type !== 'pending_tool');
-    f.lastSeenBoardSeq = this.blackboard.getLatestWriteSeq();
-    const finalStep = p.step === p.maxSteps;
-    if (entries.length || epoch > p.observedEpoch || finalStep) {
-      f.messages.push({ role: 'user', content: JSON.stringify({
-        observedEpoch: epoch, step: p.step, maxSteps: p.maxSteps, boardDelta: entries,
-        warning: finalStep ? 'Final fallback step: deliver findings and die now, or actively call fork({ focusPrompt }) to reset steps and continue (or spawn + die to hand off cleanly); otherwise this fiber releases after this step.' : undefined,
-      }) });
-      p.baseEpoch = p.observedEpoch = epoch;
+  private release(f: Runtime): void {
+    if (!this.active.delete(f.packet.id)) return;
+    this.activeThoughts--;
+    f.messages.length = 0;
+    f.finishStream?.();
+  }
+
+  private descriptors(): ToolDescriptor[] {
+    const tools = structuredClone(this.tools.listDescriptors().filter(t => !syscalls.some(s => s.name === t.name)));
+    for (const { parametersSchema } of tools) {
+      parametersSchema.properties = { ...structuredClone(relayFields), ...parametersSchema.properties as Args };
     }
-    return entries.length;
+    return [...structuredClone(syscalls), ...tools];
   }
 
-  private canFiberSurface(f: FiberRuntimeState): boolean {
-    return !this.isSupervisedBackgroundWorker(f);
-  }
-
-  private isSupervisedBackgroundWorker(f: FiberRuntimeState): boolean {
-    const parentId = f.packet.parentId;
-    if (parentId === null || parentId === 'resonance:quiescence_synthesis') return false;
-    if (f.silent === true) return true;
-    for (const join of this.pendingJoins.values()) if (join.remainingFibers.includes(f.packet.id)) return true;
-    const parent = this.active.get(parentId) ?? this.queue.find(q => q.packet.id === parentId);
-    return !!parent && parent.releasingWithoutJoin !== true;
-  }
-
-  private async runStep(f: FiberRuntimeState, generation: number): Promise<void> {
+  private async runThought(f: Runtime): Promise<void> {
     const p = f.packet;
-    const current = () => generation === this.runGeneration && !this.disposed;
+    const signal = AbortSignal.any([this.runAbortController.signal, f.controller.signal]);
+    const current = () => !signal.aborted && this.active.get(p.id) === f && !this.stopped;
+    const thinkCost = this.unlimitedEnergy ? 0 : this.cThink;
+    const remainingEnergy = Math.max(0, p.energy - thinkCost);
+    let allocatedEnergy = 0;
     try {
-      if (p.step === 1) this.initialize(f);
-      else {
-        const deltaEntriesInjected = this.appendBoardDeltaIfAny(f);
-        this.trace(p, 'FIBER_STEP', 'step ' + p.step, {
-          step: p.step, maxSteps: p.maxSteps, observedEpoch: p.observedEpoch, deltaEntriesInjected,
-        });
-      }
-      if (!current()) return;
-      f.stepsExecuted++;
-      const thinkCost = this.unlimitedEnergy ? 0 : this.cThink;
-      f.remainingEnergy = Math.max(0, f.remainingEnergy - thinkCost);
+      this.totalThoughtsExecuted++;
+      f.startedAt = Date.now();
+      p.observedEpoch = this.blackboard.getEpoch();
+      p.activeSiblings = [...this.active.values()].filter(other => other !== f).map(other => ({
+        id: other.packet.id, role: other.packet.role, status: 'running', energy: other.packet.energy,
+        baseEpoch: other.packet.baseEpoch, focusPrompt: other.packet.focusPrompt, runningMs: f.startedAt - other.startedAt,
+      }));
+      const blackboard = this.blackboard.getSlice(p.rootIntentId, p.contextTags, this.maxSliceEntries,
+        { pinnedEntryIds: p.pinnedEntryIds });
+      const text = JSON.stringify({ blackboard, incomingRelay: p.incomingRelay, thought: {
+        thoughtId: p.id, parentId: p.parentId, observedEpoch: p.observedEpoch,
+        energyMode: this.unlimitedEnergy ? 'unlimited' : 'finite', energy: p.energy,
+        remainingEnergyAfterThink: remainingEnergy, cThink: thinkCost,
+        eMin: this.eMin, focusPrompt: p.focusPrompt, activeSiblings: p.activeSiblings,
+      } });
+      f.messages.push({ role: 'user', content: f.initialMediaParts?.length
+        ? [{ type: 'text', text }, ...f.initialMediaParts] : text });
+      f.initialMediaParts = undefined;
       const previews = new Map<string | number, { buffer: string; sent: number }>();
-      const meta = { thoughtId: p.id, parentId: p.parentId, role: p.role, epoch: p.observedEpoch, step: p.step };
+      const meta = { thoughtId: p.id, parentId: p.parentId, role: p.role, epoch: p.observedEpoch, step: 1 };
       const finishStream = () => {
         if (f.finishStream !== finishStream) return;
         f.finishStream = undefined;
         this.emitStream({ ...meta, kind: 'done', delta: '' });
       };
       f.finishStream = finishStream;
-      const speaker = this.canFiberSurface(f);
-      const available = speaker ? syscalls : syscalls.filter(t => t.name !== 'surface');
-      const { content, toolCalls, reasoning, providerState } = await this.provider.inferStep({
-        packet: structuredClone(p), step: p.step, maxSteps: p.maxSteps, messages: structuredClone(f.messages),
-        tools: structuredClone([...available, ...this.tools.listDescriptors().filter(t => !syscalls.some(s => s.name === t.name))]),
+      this.trace(p, 'THOUGHT_START', p.focusPrompt, { ...p, remainingEnergy, remainingEnergyAfterThink: remainingEnergy });
+      if (!current()) return;
+      const { content, toolCalls, reasoning } = await this.provider.inferStep({
+        packet: structuredClone(p), step: 1, maxSteps: 1, messages: structuredClone(f.messages),
+        tools: this.descriptors(),
         onDelta: (delta: LLMStreamDelta) => {
-          if (!speaker && delta.kind !== 'reasoning') return;
           if (!current() || f.finishStream !== finishStream) return;
           if (delta.kind !== 'tool_args') {
             this.emitStream({ ...meta, kind: delta.kind, delta: delta.delta });
@@ -1613,425 +1491,168 @@ export class FluxEngine {
             preview.sent = text.length;
           }
         },
-      }, this.runAbortController.signal);
+      }, signal);
       if (!current()) return;
-      f.messages.push({ role: 'assistant', content, ...(reasoning ? { reasoning } : {}), ...(toolCalls.length ? { toolCalls } : {}), ...(providerState ? { providerState } : {}) });
-      let die = !toolCalls.length;
-      let wrote = false;
-      let blocked = false;
-      let surfacedAnyPass = false;
-      let surfacedFinalPass = false;
-      let spawnedOrForkedThisStep = false;
-      const spawnedThisStepIds: string[] = [];
-      const synthesis = p.parentId === 'resonance:quiescence_synthesis';
-      if (die && content.trim()) {
-        if (speaker) this.surface(p, { message: content.trim(), urgency: 'final', reasoning });
-        else this.writeBoard(p, { entryType: 'fact', content, tags: p.contextTags });
-      }
-
-      const external: number[] = [];
-      const results = toolCalls.map(({ name, args }, index) => {
-        if (!current()) return '';
-        switch (name) {
-          case 'write_board': {
-            const result = this.writeBoard(p, args, !this.isSupervisedBackgroundWorker(f));
-            wrote ||= result.startsWith('Wrote ');
-            return result;
-          }
-          case 'surface': {
-            if (!speaker) {
-              const message = str(args.message);
-              if (message) {
-                const tags = strings(args.tags);
-                this.writeBoard(p, { entryType: 'fact', content: message, tags: tags.length ? tags : p.contextTags,
-                  assets: Array.isArray(args.assets) ? args.assets as AssetRef[] : undefined });
-                wrote = true;
-              }
-              return '[WORKER_SURFACE_REDIRECTED] Child worker fibers cannot message the user directly; content was saved to Blackboard as a fact for the mainline coordinator to synthesize.';
-            }
-            const result = this.surface(p, { ...args, reasoning });
-            if (result.startsWith('Surfaced ')) {
-              f.hasSurfaced = true;
-              surfacedAnyPass = true;
-              surfacedFinalPass ||= result.endsWith('(final)');
-            }
-            return result;
-          }
-          case 'spawn':
-          case 'fork':
-            spawnedOrForkedThisStep = true;
-            if (name === 'spawn') {
-              const before = f.childrenIds.length;
-              const result = this.spawn(f, args);
-              if (f.childrenIds.length > before) spawnedThisStepIds.push(...f.childrenIds.slice(before));
-              return result;
-            }
-            return this.fork(f, args);
-          case 'die':
-            die = true;
-            f.keepSnapshot = args.keepSnapshot !== false;
-            f.joinFibers = p.role === 'steering' || blocked ? [] : strings(args.joinFibers).filter(id => id !== p.id);
-            f.forkPrompt = str(args.forkPrompt);
-            f.releasingWithoutJoin = f.joinFibers.length === 0;
-            if (f.joinFibers.length) f.keepSnapshot = true;
-            if (!wrote && str(args.summary)) {
-              this.writeBoard(p, { entryType: 'conclusion', content: args.summary, tags: p.contextTags }, !this.isSupervisedBackgroundWorker(f), true);
-              wrote = true;
-            }
-            return 'Finish requested';
-          default:
-            external.push(index);
-            return '';
-        }
-      });
-      const collectedMediaParts: ContentPart[] = [];
-      if (!current()) return;
-      const pending: Promise<void>[] = [];
-      for (const i of external) {
-        if (!current()) return;
-        const call = toolCalls[i]!;
-        if (this.tools.get(call.name)?.effect === 'write' && p.observedEpoch < this.blackboard.getEpoch()) {
-          blocked = true;
-          results[i] = guardNotice;
-          this.trace(p, 'TOOL_BLOCKED_STALE_WRITE', call.name, {
-            toolName: call.name, observedEpoch: p.observedEpoch, currentEpoch: this.blackboard.getEpoch(),
-          });
-          continue;
-        }
-        if (!pending.length) {
-          p.status = 'waiting_tool';
-          this.activeThoughts--;
-        }
-        this.activeTools++;
-        pending.push(this.submitTool(p, call).then(result => {
-          if (current()) {
-            results[i] = result.output;
-            if (result.parts?.length) collectedMediaParts.push(...result.parts);
-            this.activeTools--;
-          }
-        }));
-      }
-      if (!current()) return;
-      finishStream();
-      if (!current()) return;
-      if (pending.length) {
-        queueMicrotask(() => this.pump());
-        await Promise.all(pending);
-        if (!current()) return;
-      }
-      if (!current()) return;
-      toolCalls.forEach(({ id, name }, i) => {
-        f.messages.push({ role: 'tool', toolCallId: id, name, content: results[i]! });
-      });
-      if (collectedMediaParts.length) f.messages.push({ role: 'user', content: [
-        { type: 'text', text: '[Tool Media Attachment]' }, ...structuredClone(collectedMediaParts),
-      ] });
-      if (blocked) {
-        die = false;
-        f.joinFibers = undefined;
-        f.forkPrompt = undefined;
-        if (p.step >= p.maxSteps) {
-          // A last-step guard still needs a reviewer, even if this step spent
-          // the original grant. Charge any new grant to the session budget.
-          if (!this.unlimitedEnergy && f.remainingEnergy < this.eMin) {
-            f.remainingEnergy += this.allocateSessionEnergy(Math.max(this.eMin, this.cThink), 'review');
-          }
-          this.spawn(f, { role: 'review', focusPrompt: guardNotice + ' Review ' + p.id + ' ' + p.focusPrompt,
-            energy: f.remainingEnergy, contextTags: ['user_impulse'] });
-        }
-      }
-      if (synthesis) {
-        die = true;
-        f.keepSnapshot = false;
-        f.joinFibers = [];
-      } else if (surfacedAnyPass && !blocked && !external.length && !spawnedOrForkedThisStep) {
-        const hasAliveChildren = f.childrenIds.some(id =>
-          this.active.has(id) || this.queue.some(q => q.packet.id === id) || this.pendingJoins.has(id));
-        if (p.role === 'steering') {
-          die = true;
-          f.keepSnapshot = false;
-        } else if (surfacedFinalPass && !hasAliveChildren) die = true;
-      }
-      if (!die && p.step < p.maxSteps && !this.unlimitedEnergy && f.remainingEnergy < this.cThink) {
-        this.lastEnergyDropSeqByEpoch.set(this.blackboard.getEpoch(), ++this.monotonicSeq);
-        this.trace(p, 'ENERGY_DROP', 'cannot afford next step', { remainingEnergy: f.remainingEnergy, thinkCost });
-        die = true;
-      }
-      if (!current()) return;
-      this.release(f);
-      if (blocked) f.pendingSelfFork = undefined;
-      if (die && !f.joinFibers?.length && spawnedThisStepIds.length) {
-        this.fiberSuccessors.set(p.id, [...spawnedThisStepIds]);
-        for (const join of this.pendingJoins.values()) {
-          const index = join.remainingFibers.indexOf(p.id);
-          if (index >= 0) join.remainingFibers.splice(index, 1, ...spawnedThisStepIds);
-        }
-      }
-      if (f.pendingSelfFork && !this.stopped) this.completeSelfFork(f);
-      else if (die || p.step >= p.maxSteps) this.finish(f);
-      else this.resume(f);
+      f.messages.push({ role: 'assistant', content, toolCalls, reasoning });
+      allocatedEnergy = this.processOutput(p, remainingEnergy, content, toolCalls, reasoning);
     } catch (error) {
       if (!current()) return;
       this.totalThoughtErrors++;
-      f.finishStream?.();
-      if (!current()) return;
-      const message = error instanceof Error ? error.message : String(error);
-      this.trace(p, 'THOUGHT_ERROR', message, { error: message });
-      this.recordThoughtErrorToBoard(p, p.observedEpoch, message);
-      this.release(f);
-      this.finish(f);
+      this.trace(p, 'THOUGHT_ERROR', String(error), { error: String(error) });
+      this.recordThoughtErrorToBoard(p, p.observedEpoch, String(error));
     } finally {
-      if (current()) this.pump();
+      if (current()) {
+        const scratchpadClearedMessages = f.messages.length;
+        this.release(f);
+        p.status = 'dead';
+        this.lastThoughtDieRemEnergyByEpoch.set(p.observedEpoch, remainingEnergy);
+        this.trace(p, 'THOUGHT_DIE', 'released', {
+          initialEnergy: p.energy, thinkCost, allocatedEnergy, remainingEnergy, scratchpadClearedMessages,
+        });
+        this.pump();
+      }
     }
   }
 
-  private release(f: FiberRuntimeState): void {
-    if (this.active.delete(f.packet.id) && f.packet.status === 'running') this.activeThoughts--;
+  private externalCall(call: LLMToolCall): ExternalCall {
+    const tool = this.tools.get(call.name);
+    const properties = tool?.parametersSchema.properties ?? {};
+    const args = { ...call.args };
+    const result: ExternalCall = { name: call.name, effect: tool?.effect ?? 'read', args };
+    if (!Object.hasOwn(properties, 'onResultFocus')) {
+      result.focus = str(args.onResultFocus);
+      delete args.onResultFocus;
+    }
+    if (!Object.hasOwn(properties, 'allocatedEnergy')) {
+      result.energy = optionalEnergy(args.allocatedEnergy);
+      delete args.allocatedEnergy;
+    }
+    return result;
   }
 
-  private finish(f: FiberRuntimeState): void {
-    const p = f.packet;
-    p.status = 'dead';
-    const cleared = f.messages.length;
-    const frozen = f.keepSnapshot === false || this.maxArchivedFibers === 0 || p.role === 'steering' || this.stopped
-      ? [] : structuredClone(f.messages);
-    const contextChars = frozen.length ? this.measureContextChars(frozen) : 0;
-    const archived = frozen.length > 0;
-    const activePendingJoin = this.pendingJoins.get(p.id);
-    if (archived) {
-      if (f.hasSurfaced) this.lastSurfacedFiberId = p.id;
-      const record: ArchivedFiberRecord = { id: p.id, role: p.role, parentId: p.parentId, forkedFromId: p.forkedFromId,
-        isMainline: p.id === this.lastSurfacedFiberId || (this.lastSurfacedFiberId === null && p.parentId === null),
-        epoch: p.observedEpoch, stepsExecuted: f.stepsExecuted, messageCount: frozen.length, contextChars,
-        releasedAt: Date.now(), frozenMessages: frozen,
-        lastSeenBoardSeq: f.lastSeenBoardSeq, packet: structuredClone(p) };
-      this.releasedPool.delete(p.id); this.releasedPool.set(p.id, record);
-      while (this.releasedPool.size > this.maxArchivedFibers) {
-        const pinned = new Set([...this.pendingJoins.values()].map(join => join.sourceFiberId));
-        if (f.joinFibers?.length) pinned.add(p.id);
-        const first = [...this.releasedPool.keys()].find(id => !pinned.has(id)) ?? this.releasedPool.keys().next().value as string;
-        const old = this.releasedPool.get(first)!; old.frozenMessages.length = 0; this.releasedPool.delete(first);
-        if (this.lastSurfacedFiberId === first) this.lastSurfacedFiberId = null;
-        this.recordTrace({ type: 'FIBER_ARCHIVE_EVICT', epoch: this.blackboard.getEpoch(), thoughtId: first,
-          summary: `evicted ${first} from released archive`, data: { evictedFiberId: first, reason: 'lru_capacity', maxArchivedFibers: this.maxArchivedFibers } });
-      }
-    }
-    if (f.joinFibers?.length && p.role !== 'steering' && !this.stopped) {
-      const joinFibers = [...new Set(f.joinFibers)];
-      let reservedEnergy = this.unlimitedEnergy ? 100 : f.remainingEnergy;
-      if (!this.unlimitedEnergy && reservedEnergy < this.eMin) {
-        reservedEnergy += this.allocateSessionEnergy(Math.max(this.eMin, this.cThink) - reservedEnergy, 'review', { joinFrom: p.id });
-      }
-      if (!this.unlimitedEnergy && reservedEnergy < this.eMin) {
-        this.lastEnergyDropSeqByEpoch.set(this.blackboard.getEpoch(), ++this.monotonicSeq);
-        this.trace(p, 'ENERGY_DROP', 'insufficient energy for join continuation', { remainingEnergy: reservedEnergy, eMin: this.eMin });
-        f.joinFibers = undefined;
-      } else {
-      const pending: PendingJoinRecord = { sourceFiberId: p.id, joinFibers, remainingFibers: [...joinFibers],
-        forkPrompt: f.forkPrompt, reservedEnergy,
-        enqueuedEpoch: this.blackboard.getEpoch(), packet: structuredClone(p), energy: reservedEnergy,
+  private processOutput(p: ThoughtPacket, remaining: number, content: string, calls: LLMToolCall[], reasoning?: string): number {
+    let allocatedEnergy = 0;
+    const paths: Continuation[] = [];
+    const external: ExternalCall[] = [];
+    let progress = false;
+    let final = false;
+    const passed = (urgency: SurfaceUrgency) => {
+      if (urgency === 'final') final = true;
+      else progress = true;
+    };
+    if (!calls.length && content.trim()) this.surface(p, { message: content.trim(), urgency: 'final', reasoning }, passed);
+    for (const call of calls) {
+      if (!this.active.has(p.id)) return allocatedEnergy;
+      const { name, args } = call;
+      if (name === 'write_board') {
+        if (this.writeBoard(p, args)) progress = true;
+      } else if (name === 'surface') {
+        this.surface(p, { ...args, reasoning }, passed);
+      } else if (name === 'spawn') {
+        const target = str(args.focusPrompt);
+        if (!target) continue;
+        const normalized = normalizePrompt(target);
+        const ordinal = extractOrdinalSignature(normalized);
+        const matches = (focus: string) => {
+          const prev = normalizePrompt(focus);
+          return extractOrdinalSignature(prev) === ordinal &&
+            bigramDiceSimilarity(prev, normalized) >= this.thoughtDedupThreshold;
         };
-      f.remainingEnergy = 0;
-      const trackedTargets = [...new Set(joinFibers.flatMap(id => this.resolveFiberSuccessors(id)))];
-      const alive = trackedTargets.filter(id => this.active.has(id) || this.queue.some(q => q.packet.id === id) || this.pendingJoins.has(id));
-      if (alive.length) { pending.remainingFibers = alive; this.pendingJoins.set(p.id, pending); }
-      else this.triggerJoinFork(pending);
+        const epoch = this.blackboard.getEpoch();
+        const matchedLiveId = [...this.active.values(), ...this.queue].find(({ packet }) =>
+          packet.id !== p.id && packet.baseEpoch === epoch && matches(packet.focusPrompt))?.packet.id;
+        if (matchedLiveId || paths.some(path => matches(path.target))) {
+          this.totalThoughtsDeduped++;
+          this.trace(p, 'THOUGHT_DEDUP', target, {
+            parentId: p.id, focusPrompt: target, ...(matchedLiveId && { matchedThoughtId: matchedLiveId }),
+          });
+        } else {
+          paths.push({ kind: 'spawn', target, energy: optionalEnergy(args.energy),
+            role: str(args.role) || undefined, tags: strings(args.contextTags) });
+        }
+      } else if (this.tools.has(name)) external.push(this.externalCall(call));
+    }
+    if (!this.active.has(p.id)) return allocatedEnergy;
+    const depthLimit = (p.relayDepth ?? 0) >= this.maxRelayDepth;
+    if (!paths.length && !external.length && !this.queue.length && this.activeThoughts <= 1 && !this.activeTools) {
+      this.gate.flushAll();
+      if (!final && progress && !depthLimit && (this.unlimitedEnergy || remaining >= this.eMin)) {
+        paths.push({ kind: 'spawn', target: '[自动续接] 上一念头已立下阶段蓝图或里程碑但未派发下一跳；请对照黑板最新进度直接执行下一步工具或派生念头，若任务已全部完成请调用 surface(urgency: "final") 收尾。' });
       }
     }
-    f.messages.length = 0;
-    this.lastThoughtDieRemEnergyByEpoch.set(p.observedEpoch, f.remainingEnergy);
-    this.trace(p, 'THOUGHT_DIE', 'finished after ' + p.step + ' steps', {
-      stepsExecuted: f.stepsExecuted, scratchpadClearedMessages: cleared, remainingEnergy: f.remainingEnergy,
-      archived, contextChars, joinFibers: activePendingJoin ? activePendingJoin.joinFibers : (f.joinFibers ?? []),
-      keepSnapshot: f.keepSnapshot !== false,
-      thinkCost: this.unlimitedEnergy ? 0 : this.cThink, childrenIds: f.childrenIds,
-    });
-    this.notifyCompleted(p.id);
-  }
 
-  private completeSelfFork(f: FiberRuntimeState): void {
-    const sf = f.pendingSelfFork;
-    if (!sf) return;
-    f.pendingSelfFork = undefined;
-    const p = f.packet;
-    const childPacket = this.createThoughtPacket({ role: sf.role, parentId: p.parentId, rootIntentId: p.rootIntentId,
-      enqueuedEpoch: this.blackboard.getEpoch(), baseEpoch: this.blackboard.getEpoch(), energy: sf.energy,
-      focusPrompt: sf.focusPrompt, contextTags: sf.contextTags, forkedFromId: p.id, forkReason: 'self_fork',
-      relayDepth: (p.relayDepth ?? 0) + 1 });
-    childPacket.maxSteps = sf.customMaxSteps ?? p.maxSteps;
-    for (const join of this.pendingJoins.values()) {
-      const index = join.remainingFibers.indexOf(p.id);
-      if (index >= 0) join.remainingFibers.splice(index, 1, childPacket.id);
+    const blocked: ExternalCall[] = [];
+    const valid: ExternalCall[] = [];
+    for (const call of external) {
+      if (call.effect === 'write' && p.observedEpoch < this.blackboard.getEpoch()) blocked.push(call);
+      else valid.push(call);
     }
-    this.fiberSuccessors.set(p.id, [childPacket.id]);
-    this.finish(f);
-    const archived = this.releasedPool.get(p.id);
-    const compacted = !archived || archived.contextChars > this.maxForkContextChars;
-    childPacket.compacted = compacted;
-    const child: FiberRuntimeState = { packet: childPacket,
-      messages: archived && !compacted ? structuredClone(archived.frozenMessages) : [],
-      lastSeenBoardSeq: archived && !compacted ? archived.lastSeenBoardSeq : 0,
-      preseededFromArchive: !!archived && !compacted, childrenIds: [], stepsExecuted: 0,
-      remainingEnergy: sf.energy, startedAt: 0, keepSnapshot: true, silent: f.silent };
-    this.queue.push(child);
-    this.trace(childPacket, 'THOUGHT_SPAWN', 'self-fork continuation from ' + p.id, { childId: childPacket.id, forkedFromId: p.id });
-    this.trace(childPacket, 'FIBER_FORK', 'self-fork continuation from ' + p.id, { childId: childPacket.id,
-      forkedFromId: p.id, forkReason: 'self_fork', inheritedMessages: child.messages.length, compacted });
-  }
-
-  private resume(f: FiberRuntimeState): void {
-    f.packet.step++;
-    f.packet.energy = f.remainingEnergy;
-    f.packet.status = 'queued';
-    this.queue.push(f);
-  }
-
-  private resolveFiberSuccessors(id: string, seen = new Set<string>()): string[] {
-    if (seen.has(id)) return [];
-    seen.add(id);
-    const next = this.fiberSuccessors.get(id);
-    return next?.length ? next.flatMap(target => this.resolveFiberSuccessors(target, seen)) : [id];
-  }
-
-  private notifyCompleted(id?: string): void {
-    for (const [key, pending] of this.pendingJoins) {
-      pending.remainingFibers = pending.remainingFibers.filter(target => target !== id &&
-        (this.active.has(target) || this.queue.some(q => q.packet.id === target) || this.pendingJoins.has(target) ||
-          [...this.fiberSuccessors.values()].some(successors => successors.includes(target))));
-      if (pending.remainingFibers.length === 0) {
-        this.pendingJoins.delete(key);
-        this.triggerJoinFork(pending);
+    if (valid.length) paths.push({ kind: 'tool_relay', target: valid.map(c => c.name).join(', '), energy: batchRequest(valid) });
+    if (blocked.length) paths.push({ kind: 'review', target: blocked.map(c => c.name).join(', '), energy: batchRequest(blocked) });
+    const specified = paths.reduce((sum, path) => sum + (path.energy ?? 0), 0);
+    const missing = paths.filter(path => path.energy === undefined).length;
+    const share = missing ? Math.floor(Math.max(0, remaining - specified) / missing) : 0;
+    const requested = specified + share * missing;
+    const scaled = !this.unlimitedEnergy && requested > remaining;
+    for (const path of paths) {
+      if (!this.active.has(p.id)) return allocatedEnergy;
+      const request = path.energy ?? share;
+      const parentShare = this.unlimitedEnergy ? 100 : scaled ? Math.floor(request * remaining / requested) : request;
+      let energy = parentShare;
+      if (path.kind === 'review' && !depthLimit && !this.unlimitedEnergy && energy < this.eMin) {
+        energy += this.allocateSessionEnergy(Math.max(this.eMin, this.cThink) - energy, 'review');
+      }
+      const dropped = depthLimit || (!this.unlimitedEnergy && energy < this.eMin);
+      if (dropped) {
+        this.trace(p, 'ENERGY_DROP', path.target, { kind: path.kind === 'review' ? 'spawn' : path.kind,
+          target: path.target, requestedEnergy: request, allocatedEnergy: energy, remainingEnergy: remaining,
+          eMin: this.eMin, scaled, reason: depthLimit ? 'max_relay_depth' : 'below_E_min' });
+      }
+      if (!dropped) allocatedEnergy += parentShare;
+      if (path.kind === 'review') this.review(p, blocked, energy, dropped);
+      else if (!dropped && path.kind === 'tool_relay') this.dispatch(p, valid, energy, request, scaled);
+      else if (!dropped) {
+        const child = this.peer(p, energy, path.target, path.tags?.length ? path.tags : p.contextTags, path.role);
+        this.enqueue(child);
+        this.announce(child, p, request, scaled);
       }
     }
+    return allocatedEnergy;
   }
 
-  private triggerJoinFork(join: PendingJoinRecord): void {
-    const archived = this.releasedPool.get(join.sourceFiberId);
-    const compacted = !archived || archived.contextChars > this.maxForkContextChars;
-    const prompt = join.forkPrompt || `Continue the released parent task after children ${join.joinFibers.join(', ')} completed. Synthesize their blackboard results.`;
-    const packet = this.createThoughtPacket({ role: join.packet.role,
-      parentId: join.packet.parentId, rootIntentId: join.packet.rootIntentId,
-      enqueuedEpoch: this.blackboard.getEpoch(), baseEpoch: this.blackboard.getEpoch(), energy: join.energy,
-      focusPrompt: prompt, contextTags: join.packet.contextTags, forkedFromId: join.sourceFiberId,
-      forkReason: 'join_completed' });
-    packet.compacted = compacted;
-    const f: FiberRuntimeState = { packet, messages: archived && !compacted ? structuredClone(archived.frozenMessages) : [],
-      lastSeenBoardSeq: archived && !compacted ? archived.lastSeenBoardSeq : 0,
-      preseededFromArchive: !!archived && !compacted, childrenIds: [], stepsExecuted: 0,
-      remainingEnergy: join.energy, startedAt: 0, keepSnapshot: true };
-    this.queue.push(f);
-    this.trace(packet, 'THOUGHT_SPAWN', 'join continuation from ' + join.sourceFiberId, { childId: packet.id, forkedFromId: join.sourceFiberId });
-    this.trace(packet, 'FIBER_FORK', 'join completed from ' + join.sourceFiberId, { childId: packet.id,
-      forkedFromId: join.sourceFiberId, forkReason: 'join_completed', inheritedMessages: f.messages.length, compacted });
-    queueMicrotask(() => this.pump());
-  }
-
-  private fork(parent: FiberRuntimeState, args: Args): string {
-    const fromFiberId = str(args.fromFiberId), focusPrompt = str(args.focusPrompt);
-    if (!focusPrompt) return 'Missing focusPrompt';
-    if (!fromFiberId || fromFiberId === parent.packet.id) {
-      if ((parent.packet.relayDepth ?? 0) >= this.maxAutoRelays) return '[FORK_REJECTED] Maximum self-fork depth (' + this.maxAutoRelays + ') reached; synthesize findings and die.';
-      const energy = this.unlimitedEnergy ? 100 : parent.remainingEnergy;
-      if (!this.unlimitedEnergy && energy < this.eMin) {
-        this.lastEnergyDropSeqByEpoch.set(this.blackboard.getEpoch(), ++this.monotonicSeq);
-        this.trace(parent.packet, 'ENERGY_DROP', focusPrompt, { remainingEnergy: energy });
-        return '[ENERGY_DROP] Insufficient energy to self-fork';
-      }
-      parent.pendingSelfFork = { focusPrompt, role: str(args.role) || parent.packet.role,
-        contextTags: strings(args.contextTags).length ? strings(args.contextTags) : parent.packet.contextTags,
-        customMaxSteps: args.maxSteps !== undefined ? Math.min(50, Math.max(1, Math.floor(numberOr(args.maxSteps, this.defaultMaxSteps)))) : undefined,
-        energy };
-      parent.keepSnapshot = true;
-      parent.releasingWithoutJoin = true;
-      return 'Scheduled self-fork and release after current step completes';
-    }
-    if (this.active.has(fromFiberId) || this.queue.some(q => q.packet.id === fromFiberId))
-      return '[FORK_REJECTED] Fiber ' + fromFiberId + ' is still active; only released fibers (or yourself) can be forked.';
-    const energy = this.unlimitedEnergy ? 100 : Math.min(parent.remainingEnergy, Math.floor(numberOr(args.energy, Math.max(this.eMin, parent.remainingEnergy / 2))));
-    if (!this.unlimitedEnergy && energy < this.eMin) {
-      this.lastEnergyDropSeqByEpoch.set(this.blackboard.getEpoch(), ++this.monotonicSeq);
-      this.trace(parent.packet, 'ENERGY_DROP', focusPrompt, { allocatedEnergy: energy, remainingEnergy: parent.remainingEnergy });
-      return '[ENERGY_DROP] Insufficient energy to fork';
-    }
+  private peer(p: ThoughtPacket, energy: number, focusPrompt: string, contextTags: string[], role?: string, id?: string) {
     const epoch = this.blackboard.getEpoch();
-    const duplicate = this.findDuplicateFocus(epoch, focusPrompt);
-    if (duplicate) { this.totalThoughtsDeduped++; this.trace(parent.packet, 'THOUGHT_DEDUP', focusPrompt, duplicate); return '[THOUGHT_DEDUP] Already delegated to ' + duplicate.thoughtId; }
-    if (!this.unlimitedEnergy) parent.remainingEnergy -= energy;
-    const child = this.createThoughtPacket({ role: str(args.role) || undefined, parentId: parent.packet.id,
-      rootIntentId: parent.packet.rootIntentId, enqueuedEpoch: epoch, baseEpoch: epoch, energy, focusPrompt,
-      contextTags: strings(args.contextTags), forkedFromId: fromFiberId, forkReason: 'explicit_fork' });
-    child.maxSteps = Math.min(50, Math.max(1, Math.floor(numberOr(args.maxSteps, this.defaultMaxSteps))));
-    parent.childrenIds.push(child.id);
-    this.registerFocusFingerprint(epoch, child.id, focusPrompt);
-    this.hasBeenActive = true;
-    const archived = this.releasedPool.get(fromFiberId);
-    const compacted = !archived || archived.contextChars > this.maxForkContextChars;
-    if (archived && !compacted) { this.releasedPool.delete(fromFiberId); this.releasedPool.set(fromFiberId, archived); }
-    const state: FiberRuntimeState = { packet: child, messages: archived && !compacted ? structuredClone(archived.frozenMessages) : [],
-      lastSeenBoardSeq: archived && !compacted ? archived.lastSeenBoardSeq : 0, preseededFromArchive: !!archived && !compacted,
-      childrenIds: [], stepsExecuted: 0, remainingEnergy: energy, startedAt: 0,
-      keepSnapshot: true, silent: args.silent === true,
-      advertisedOneShot: this.implicitGraceMode && args.maxSteps === undefined && child.maxSteps === 2 };
-    child.compacted = compacted; child.status = 'queued'; this.queue.push(state);
-    this.trace(child, 'THOUGHT_SPAWN', 'forked from ' + fromFiberId, { childId: child.id, forkedFromId: fromFiberId, forkReason: 'explicit_fork' });
-    this.trace(child, 'FIBER_FORK', 'forked from ' + fromFiberId, { childId: child.id, parentId: child.parentId,
-      forkedFromId: fromFiberId, forkReason: 'explicit_fork', inheritedMessages: state.messages.length,
-      contextChars: archived?.contextChars ?? 0, compacted, focusPrompt });
-    queueMicrotask(() => this.pump());
-    return 'Forked ' + child.id + ' from ' + fromFiberId + (compacted ? ' (compacted via blackboard)' : ' (cloned frozen prefix)');
+    return this.createThoughtPacket({ parentId: p.id, rootIntentId: p.rootIntentId, energy, role,
+      enqueuedEpoch: epoch, baseEpoch: epoch, relayDepth: (p.relayDepth ?? 0) + 1, focusPrompt,
+      contextTags: [...new Set(contextTags)] }, id);
   }
 
-  private spawn(f: FiberRuntimeState, args: Args): string {
-    const p = f.packet;
-    const focusPrompt = str(args.focusPrompt);
-    if (!focusPrompt) return 'Missing focusPrompt';
-    const energy = this.unlimitedEnergy ? 100 : Math.min(f.remainingEnergy,
-      Math.floor(numberOr(args.energy, Math.max(this.eMin, f.remainingEnergy / 2))));
-    if (!this.unlimitedEnergy && energy < this.eMin) {
-      this.lastEnergyDropSeqByEpoch.set(this.blackboard.getEpoch(), ++this.monotonicSeq);
-      this.trace(p, 'ENERGY_DROP', focusPrompt, { allocatedEnergy: energy, remainingEnergy: f.remainingEnergy });
-      return '[ENERGY_DROP] Insufficient energy to spawn';
+  private review(p: ThoughtPacket, calls: ExternalCall[], energy: number, dropped: boolean): void {
+    const currentEpoch = this.blackboard.getEpoch();
+    const details = calls.map(c => c.name + ' ' + canonicalizeArgs(c.args)).join('\n');
+    const focus = 'Epoch upgraded from ' + p.observedEpoch + ' to ' + currentEpoch +
+      '. Re-evaluate these blocked writes against the newest user_impulse before taking any action:\n' + details;
+    const review = dropped ? undefined : this.peer(p, energy, focus, ['user_impulse', ...p.contextTags], 'review');
+    if (review) this.enqueue(review);
+    for (const call of calls) {
+      this.trace(p, 'TOOL_BLOCKED_STALE_WRITE', call.name, { originThoughtId: p.id, toolName: call.name,
+        args: call.args, parentBaseEpoch: p.baseEpoch, observedEpoch: p.observedEpoch,
+        currentEpoch, reviewThoughtId: review?.id, allocatedEnergy: energy });
     }
-    const epoch = this.blackboard.getEpoch();
-    const duplicate = this.findDuplicateFocus(epoch, focusPrompt);
-    if (duplicate) {
-      this.totalThoughtsDeduped++;
-      this.trace(p, 'THOUGHT_DEDUP', focusPrompt, { ...duplicate });
-      return '[THOUGHT_DEDUP] Already delegated to ' + duplicate.thoughtId;
-    }
-    if (!this.unlimitedEnergy) f.remainingEnergy -= energy;
-    const role = str(args.role) || undefined;
-    const child = this.createThoughtPacket({
-      role, parentId: p.id, rootIntentId: p.rootIntentId, enqueuedEpoch: epoch, baseEpoch: epoch,
-      energy, focusPrompt, contextTags: strings(args.contextTags),
-    });
-    child.maxSteps = Math.min(50, Math.max(1, Math.floor(numberOr(args.maxSteps, this.defaultMaxSteps))));
-    f.childrenIds.push(child.id);
-    this.registerFocusFingerprint(epoch, child.id, focusPrompt);
-    const childState = this.enqueue(child);
-    childState.silent = args.silent === true;
-    childState.advertisedOneShot = this.implicitGraceMode && args.maxSteps === undefined && child.maxSteps === 2;
-    const notice = 'Spawned child ' + child.id + (role ? ' (' + role + ')' : '') + ' running in parallel';
-    this.trace(child, 'THOUGHT_SPAWN', notice, { childId: child.id, parentId: p.id, focusPrompt, allocatedEnergy: energy, role });
-    queueMicrotask(() => this.pump());
-    return notice;
+    if (review) this.announce(review, p);
   }
 
-  private writeBoard(p: ThoughtPacket, args: Args, allowPlanControl = false, dieSummary = false): string {
-    const canControlPlan = allowPlanControl || p.parentId === null;
-    const requested = str(args.entryType) as BlackboardEntryType;
-    const downgraded = !canControlPlan && requested === 'plan_anchor';
-    const type = downgraded ? 'decision' : requested;
+  private writeBoard(p: ThoughtPacket, args: Args): boolean {
+    const type = str(args.entryType) as BlackboardEntryType;
     const content = str(args.content);
-    if (!writable.includes(type) || !content) return 'Invalid entryType or empty content';
+    if (!writable.includes(type) || !content) return false;
     const stale = p.observedEpoch < this.blackboard.getEpoch();
     if (stale && CONTROL_PLANE_ENTRY_TYPES.has(type)) {
       this.trace(p, 'BOARD_BLOCKED_STALE_CONTROL', type, { entryType: type, observedEpoch: p.observedEpoch });
-      return '[BLOCKED_STALE_CONTROL] Read the latest user impulse before updating ' + type;
+      return false;
     }
     const supersedes = strings(args.supersedes).filter(id => {
       const target = this.blackboard.getEntry(id);
-      if (!canControlPlan && target?.type === 'plan_anchor') return false;
       return target && (!stale || (target.epoch === p.observedEpoch && !CONTROL_PLANE_ENTRY_TYPES.has(target.type)));
     });
     const entry = this.blackboard.write({
@@ -2044,84 +1665,141 @@ export class FluxEngine {
     for (const entryId of entry.supersedes ?? []) {
       this.trace(p, 'BOARD_SUPERSEDE', entryId, { entryId, supersededBy: entry.id });
     }
-    if (dieSummary) this.dieSummaryEntryIds.add(entry.id);
-    if (downgraded) return 'Wrote ' + entry.id + ' [decision] (worker sub-plan; global plan_anchor preserved)';
-    return 'Wrote ' + entry.id + ' [' + type + ']';
+    return type === 'plan_anchor';
   }
 
-  private surface(p: ThoughtPacket, args: Args): string {
+  private surface(p: ThoughtPacket, args: Args, passed: (urgency: SurfaceUrgency) => void): void {
     const currentEpoch = this.blackboard.getEpoch();
     const assets = sanitizeAssets(Array.isArray(args.assets) ? args.assets as AssetRef[] : undefined);
-    const decision = this.gate.evaluate({
+    this.gate.submit({
       thoughtId: p.id, baseEpoch: p.observedEpoch, currentEpoch, message: str(args.message),
       reasoning: typeof args.reasoning === 'string' ? args.reasoning : undefined,
       urgency: args.urgency === 'milestone' || args.urgency === 'stream_chunk' ? args.urgency : 'final',
       tags: strings(args.tags), confidence: numberOr(args.confidence, 0.9), assets,
       supersedesPrevious: args.supersedesPrevious === true,
+    }, this.activeThoughts > 1 || this.gate.getPendingCount() > 0, decision => {
+      if (this.stopped || this.disposed) return;
+      if (!decision.passed) {
+        this.trace(p, 'SURFACE_BLOCKED', decision.record.detail, { ...decision.record });
+        return;
+      }
+      const out = decision.output;
+      this.lastSurfacePassSeqByEpoch.set(currentEpoch, ++this.monotonicSeq);
+      this.lastSurfaceUrgencyByEpoch.set(currentEpoch, out.urgency);
+      const speakers = this.surfacedThoughtsByEpoch.get(currentEpoch) ?? new Set<string>();
+      speakers.add(p.id);
+      this.surfacedThoughtsByEpoch.set(currentEpoch, speakers);
+      this.trace(p, 'SURFACE_PASS', truncate(out.message, 80), { ...out, surfaceId: out.id });
+      this.echoSurfaceOutputToBoard(out);
+      passed(out.urgency);
     });
-    if (!decision.passed) {
-      const { reason, detail } = decision.record;
-      this.trace(p, 'SURFACE_BLOCKED', detail, { ...decision.record });
-      return '[SURFACE_BLOCKED:' + reason + '] ' + detail;
-    }
-    const out = decision.output;
-    const runtime = this.active.get(p.id) ?? this.queue.find(q => q.packet.id === p.id);
-    if (runtime) runtime.hasSurfaced = true;
-    if (assets) out.assets = assets;
-    this.lastSurfacePassSeqByEpoch.set(currentEpoch, ++this.monotonicSeq);
-    this.lastSurfaceUrgencyByEpoch.set(currentEpoch, out.urgency);
-    const speakers = this.surfacedThoughtsByEpoch.get(currentEpoch) ?? new Set<string>();
-    speakers.add(p.id);
-    this.surfacedThoughtsByEpoch.set(currentEpoch, speakers);
-    if (out.urgency === 'final') this.lastFinalSurfaceThoughtByEpoch.set(currentEpoch, p.id);
-    this.trace(p, 'SURFACE_PASS', truncate(out.message, 80), { ...out, surfaceId: out.id });
-    this.echoSurfaceOutputToBoard(out);
-    return 'Surfaced ' + out.id + ' (' + out.urgency + ')';
   }
 
-  private submitTool(p: ThoughtPacket, call: LLMToolCall): Promise<{ output: string; parts?: ContentPart[]; assets?: AssetRef[] }> {
-    const { name: toolName, args } = call;
-    const tool = this.tools.get(toolName);
-    const effect = tool?.effect ?? 'read';
-    const version = tool?.cacheVersion?.();
-    const dispatchId = 'D' + ++this.dispatchSeq;
-    const canonicalArgs = canonicalizeArgs(args);
-    const job: ToolDispatchJob = {
-      dispatchId, toolName, args, effect, canonicalArgs, signal: this.runAbortController.signal,
-      cacheKey: effect === 'read' ? toolName + ':' + canonicalArgs + (version === undefined ? '' : ':' + version) : dispatchId,
-      originThoughtId: p.id, dispatchedEpoch: p.observedEpoch, rootIntentId: p.rootIntentId,
-      allocatedEnergy: 0, relayFocusPrompt: p.focusPrompt, relayContextTags: p.contextTags,
-    };
-    const tags = [toolName, ...p.contextTags];
-    const data = { toolName, dispatchId, args, effect };
-    return new Promise<{ output: string; parts?: ContentPart[]; assets?: AssetRef[] }>((resolve) => {
+  private dispatch(p: ThoughtPacket, calls: ExternalCall[], energy: number, requestedEnergy: number, scaled: boolean): void {
+    const id = 'T' + ++this.thoughtSeq;
+    const focus = strings(calls.map(c => c.focus)).join('\n');
+    const batch: RelayBatch = { id, origin: p, energy, requestedEnergy, scaled, focus, remaining: calls.length, pending: new Set(), outcomes: [] };
+    this.batches.set(id, batch);
+    this.activeTools += calls.length;
+    const lateWrites: ExternalCall[] = [];
+    for (const [index, call] of calls.entries()) {
+      if (!this.batches.has(id)) return;
+      const { name: toolName, args, effect } = call;
+      const dispatchId = 'D' + ++this.dispatchSeq;
+      const canonicalArgs = canonicalizeArgs(args);
+      let cacheKey = dispatchId;
+      if (effect === 'read') {
+        try {
+          const version = this.tools.get(toolName)?.cacheVersion?.();
+          cacheKey = JSON.stringify([toolName, canonicalArgs, version]);
+        } catch {
+          // A broken cache version hook must not strand the batch.
+        }
+      }
+      const job: ToolDispatchJob = {
+        dispatchId, toolName, args, canonicalArgs, effect, allocatedEnergy: energy,
+        cacheKey,
+        originThoughtId: p.id, rootIntentId: p.rootIntentId, dispatchedEpoch: p.observedEpoch,
+        relayFocusPrompt: focus, relayContextTags: p.contextTags,
+      };
+      const tags = [...new Set([toolName, ...p.contextTags])];
+      const data = { toolName, dispatchId, args, effect, originThoughtId: p.id, relayThoughtId: id, allocatedEnergy: energy };
+      // Each logical submission owns a pending marker, including shared reads.
+      const pending = this.blackboard.write({ type: 'pending_tool', tags, createdBy: p.id,
+        epoch: p.observedEpoch, content: toolName + ' ' + canonicalArgs }, entry => batch.pending.add(entry.id));
+      if (!this.batches.has(id)) return;
+      // Subscribers can steer synchronously even during publication of the pending marker.
+      if (effect === 'write' && p.observedEpoch < this.blackboard.getEpoch()) {
+        this.activeTools--;
+        batch.remaining--;
+        batch.pending.delete(pending.id);
+        this.supersedeEntry(pending.id, 'stale_write');
+        lateWrites.push(call);
+        continue;
+      }
+      job.pendingEntryId = pending.id;
       const status = this.toolRunner.submit(job, {
-        onWritePending: () => {
-          const entry = this.blackboard.write({ type: 'pending_tool', tags, createdBy: p.id,
-            epoch: job.dispatchedEpoch, content: toolName + ' ' + canonicalArgs });
-          this.totalToolsExecuted++;
-          this.trace(p, 'TOOL_DISPATCH', toolName, { ...data, pendingEntryId: entry.id });
-          return entry.id;
-        },
-        onWriteResult: (_, ok, output, pendingEntryId, assets) => {
-          const entry = this.blackboard.write({ type: 'tool_result', tags, createdBy: p.id,
-            epoch: job.dispatchedEpoch, content: output, supersedes: [pendingEntryId], assets });
-          this.trace(p, 'BOARD_SUPERSEDE', pendingEntryId, { entryId: pendingEntryId, supersededBy: entry.id });
+        onWritePending: () => pending.id,
+        onWriteResult: (leader, ok, output, pendingId, assets, pendingIds = [pendingId]) => {
+          // Retire every waiter atomically before resonance evaluates the shared evidence.
+          const entry = this.blackboard.write({ type: 'tool_result', tags: [toolName, ...leader.relayContextTags],
+            createdBy: leader.originThoughtId, epoch: leader.dispatchedEpoch, content: output, supersedes: pendingIds, assets });
+          for (const entryId of pendingIds) {
+            this.trace(p, 'BOARD_SUPERSEDE', entryId, { entryId, supersededBy: entry.id, ok });
+          }
           return entry.id;
         },
         onComplete: outcome => {
-          if (!job.signal?.aborted) {
-            this.trace(p, 'TOOL_DONE', toolName, { ...data, ok: outcome.ok, durationMs: outcome.durationMs,
-              boardEntryId: outcome.boardEntryId, dedupMode: outcome.dedupMode });
+          if (!this.batches.has(id)) return;
+          batch.pending.delete(pending.id);
+          if (this.blackboard.markSuperseded(pending.id)) {
+            this.trace(p, 'BOARD_SUPERSEDE', pending.id, { entryId: pending.id, supersededBy: outcome.boardEntryId });
           }
-          resolve({ output: outcome.output, ...(outcome.parts ? { parts: outcome.parts } : {}), ...(outcome.assets ? { assets: outcome.assets } : {}) });
+          this.settleTool(batch, index, { ...outcome, supersededPendingId: pending.id });
         },
       });
-      if (status.kind !== 'dispatched') {
+      if (status.kind === 'dispatched') {
+        this.totalToolsExecuted++;
+        this.trace(p, 'TOOL_DISPATCH', toolName, { ...data, pendingEntryId: status.pendingEntryId });
+      } else {
         this.totalToolsDeduped++;
-        this.trace(p, 'TOOL_DEDUP', toolName, { ...data, ...status });
+        this.trace(p, 'TOOL_DEDUP', toolName, { ...data, ...status, pendingEntryId: pending.id });
       }
-    }).catch(error => ({ output: '[TOOL_ERROR] ' + String(error) }));
+    }
+    if (lateWrites.length && this.batches.has(id)) {
+      const grant = batch.remaining ? this.allocateSessionEnergy(Math.max(this.cThink, this.eMin), 'review') : energy;
+      if (!batch.remaining) this.batches.delete(id);
+      this.review(p, lateWrites, grant, !this.unlimitedEnergy && grant < this.eMin);
+    }
+  }
+
+  private settleTool(batch: RelayBatch, index: number, outcome: ToolCompletionOutcome): void {
+    if (!this.batches.has(batch.id)) return;
+    batch.outcomes[index] = outcome;
+    this.activeTools--;
+    if (--batch.remaining) return;
+    const { origin: p, energy, id, focus } = batch;
+    const results = batch.outcomes.filter(Boolean);
+    const next = this.peer(p, energy, focus || 'Review the completed tools on the blackboard and continue: ' + p.focusPrompt,
+      [...p.contextTags, ...results.map(r => r.job.toolName)], p.role, id);
+    next.pinnedEntryIds = [...new Set(results.map(r => r.boardEntryId))];
+    next.incomingRelay = {
+      fromThoughtId: p.id, previousFocus: p.focusPrompt, onResultFocus: focus || undefined,
+      completedTools: results.map(({ job, boardEntryId, ok }) => ({
+        toolName: job.toolName, dispatchId: job.dispatchId, args: job.args, boardEntryId, ok,
+      })),
+    };
+    // Results publish individually. Commit the DAG edges together at the successor's actual epoch.
+    for (const { job, ok, durationMs, boardEntryId, supersededPendingId, dedupMode } of results) {
+      this.trace(p, 'TOOL_DONE', job.toolName, { toolName: job.toolName, dispatchId: job.dispatchId,
+        args: job.args, effect: job.effect, ok, durationMs, boardEntryId, supersededPendingId, dedupMode,
+        originThoughtId: p.id, relayThoughtId: id, relayEnergy: energy, relayEpoch: next.baseEpoch });
+      if (!this.batches.has(id)) return;
+    }
+    this.batches.delete(id);
+    this.enqueue(next, results.flatMap(r => r.parts ?? []));
+    this.announce(next, p, batch.requestedEnergy, batch.scaled);
+    this.pump();
   }
 
   private echoSurfaceOutputToBoard(output: SurfaceOutput): void {
@@ -2349,22 +2027,11 @@ export class FluxEngine {
     const epoch = this.blackboard.getEpoch();
     if (this.quiescenceGuardFiredEpochs.has(epoch)) return false;
 
-    const lastSurfaceSeq = this.lastSurfacePassSeqByEpoch.get(epoch);
-    const unsurfacedEvidence = this.blackboard.getActiveEntries().filter((entry) => {
-      if (entry.epoch !== epoch) return false;
-      if (entry.type !== 'fact' && entry.type !== 'conclusion' && entry.type !== 'tool_result') {
-        return false;
-      }
-      if (this.dieSummaryEntryIds.has(entry.id) && this.surfacedThoughtsByEpoch.get(epoch)?.has(entry.createdBy)) return false;
-      if (entry.type === 'conclusion' && this.lastSurfaceUrgencyByEpoch.get(epoch) === 'final' &&
-          entry.createdBy === this.lastFinalSurfaceThoughtByEpoch.get(epoch)) return false;
-      if (lastSurfaceSeq === undefined) return true;
-      const writeSeq = this.entryWriteSeq.get(entry.id) ?? 0;
-      return writeSeq > lastSurfaceSeq;
-    });
-
+    if (this.surfacedThoughtsByEpoch.get(epoch)?.size || this.lastSurfacePassSeqByEpoch.has(epoch)) return false;
+    const unsurfacedEvidence = this.blackboard.getActiveEntries().filter(entry =>
+      entry.epoch === epoch && ['fact', 'decision', 'conclusion', 'tool_result'].includes(entry.type));
     if (unsurfacedEvidence.length === 0) return false;
-    if (!this.unlimitedEnergy && this.resonanceEnergyPool < this.cThink) return false;
+    if (!this.unlimitedEnergy && this.resonanceEnergyPool < Math.max(this.eMin, this.cThink)) return false;
 
     const desired = this.unlimitedEnergy ? 100 : Math.min(this.quiescenceGuardEnergy, this.resonanceEnergyPool);
     const sessionGrant = this.unlimitedEnergy
@@ -2374,7 +2041,7 @@ export class FluxEngine {
           epoch,
           unsurfacedCount: unsurfacedEvidence.length,
         });
-    if (!this.unlimitedEnergy && sessionGrant < this.cThink) return false;
+    if (!this.unlimitedEnergy && sessionGrant < Math.max(this.eMin, this.cThink)) return false;
 
     this.quiescenceGuardFiredEpochs.add(epoch);
     if (!this.unlimitedEnergy) {
@@ -2389,12 +2056,13 @@ export class FluxEngine {
       enqueuedEpoch: epoch,
       baseEpoch: epoch,
       energy: sessionGrant,
-      focusPrompt: `[静默兜底汇聚] 全网分支已执行完毕，当前 epoch=${epoch} 在最近一次对外汇报之后仍有 ${unsurfacedEvidence.length} 条未汇总的活跃证据（fact/conclusion/tool_result）。请勿调用外部工具或派生新分支，请直接基于当前黑板全部最新证据与活跃用户指令，输出一份完整清晰的最终总结 surface（必须设置 urgency: "final", supersedesPrevious: true）。`,
-      contextTags: ['resonance', 'quiescence_synthesis', 'conclusion', 'fact', 'tool_result'],
+      focusPrompt: '请依据当前黑板证据向用户报告已核实的发现或进度检查点，明确未完成事项，不得虚构后续阶段。请直接 surface。',
+      pinnedEntryIds: latestEvidence ? [latestEvidence.id] : [],
+      contextTags: ['resonance', 'quiescence_synthesis', 'conclusion', 'decision', 'fact', 'tool_result'],
     });
 
-    synthesisPacket.maxSteps = 1;
-    this.enqueue(synthesisPacket).keepSnapshot = false;
+    this.enqueue(synthesisPacket);
+    this.announce(synthesisPacket);
 
     this.recordTrace({
       type: 'RESONANCE_FIRE',
@@ -2402,10 +2070,10 @@ export class FluxEngine {
       thoughtId: synthesisPacket.id,
       parentId: synthesisPacket.parentId,
       energy: sessionGrant,
-      summary: `rule="静默兜底终局汇聚" triggered by ${latestEvidence?.id ?? 'board'} (${unsurfacedEvidence.length} unsurfaced) -> woke ${synthesisPacket.id} (E=${sessionGrant}, poolRem=${this.resonanceEnergyPool})`,
+      summary: `rule="静默进度检查" triggered by ${latestEvidence?.id ?? 'board'} (${unsurfacedEvidence.length} unsurfaced) -> woke ${synthesisPacket.id} (E=${sessionGrant}, poolRem=${this.resonanceEnergyPool})`,
       data: {
         ruleId: 'quiescence_synthesis',
-        ruleName: '静默兜底终局汇聚',
+        ruleName: '静默进度检查',
         triggerEntryId: latestEvidence?.id ?? null,
         unsurfacedCount: unsurfacedEvidence.length,
         thoughtId: synthesisPacket.id,
@@ -2419,12 +2087,12 @@ export class FluxEngine {
   }
 
   private checkQuiescence(): void {
-    // The last tool callback can resolve before Promise.all resumes its fiber.
+    if (!this.queue.length && !this.activeThoughts && !this.activeTools && this.gate.getPendingCount()) {
+      this.gate.flushAll();
+    }
     if (this.disposed || !this.hasBeenActive || this.active.size || !this.isQuiescent()) return;
 
-    const epoch = this.blackboard.getEpoch();
-    if (!this.stoppedEpochs.has(epoch)) {
-      if (!this.isQuiescent()) return;
+    if (!this.stopped) {
       // Universal Quiescence-Guard: prevent high-value conclusions from dying silently on the blackboard.
       if (this.tryFireQuiescenceGuard()) {
         return;
@@ -2479,11 +2147,12 @@ export class FluxEngine {
       return event;
     }
 
+    if (event.type === 'ENERGY_DROP') this.lastEnergyDropSeqByEpoch.set(event.epoch, ++this.monotonicSeq);
     this.traceEvents.push(event);
 
     const formatted = formatTraceLine(event);
     if (this.onLogLine) {
-      this.onLogLine(formatted, event);
+      try { this.onLogLine(formatted, event); } catch { /* Isolate subscribers. */ }
     } else if (!this.quiet) {
       console.log(formatted);
     }

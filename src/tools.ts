@@ -243,6 +243,20 @@ function workspacePath(value: string): string {
 export class InMemoryWorkspace {
   private readonly docs = new Map<string, WorkspaceDocInfo>();
   private revision = 0;
+  private readonly maxDocs: number;
+  private readonly maxDocChars: number;
+
+  constructor(options: { maxDocs?: number; maxDocChars?: number } = {}) {
+    this.maxDocs = options.maxDocs ?? 256;
+    this.maxDocChars = options.maxDocChars ?? 200_000;
+  }
+
+  delete(docPath: string): boolean {
+    if (!this.docs.delete(workspacePath(docPath))) return false;
+    this.revision++;
+    return true;
+  }
+
   get version(): number { return this.revision; }
 
   list(): WorkspaceDocInfo[] {
@@ -257,11 +271,11 @@ export class InMemoryWorkspace {
   write(input: { path: string; title?: string; content: string; mode?: 'overwrite' | 'append'; updatedBy?: string }): WorkspaceDocInfo {
     const path = workspacePath(input.path);
     const old = this.docs.get(path);
-    if (!old && this.docs.size >= 32) throw new Error('Workspace limit of 32 documents reached');
+    if (!old && this.docs.size >= this.maxDocs) throw new Error(`Workspace limit of ${this.maxDocs} documents reached`);
     if (typeof input.content !== 'string') throw new Error('Document content must be a string');
     if (input.mode !== undefined && input.mode !== 'append' && input.mode !== 'overwrite') throw new Error('Invalid write mode');
     const prefix = input.mode === 'append' ? old?.content ?? '' : '';
-    if (prefix.length + input.content.length > 200_000) throw new Error('Document exceeds 200000 characters');
+    if (prefix.length + input.content.length > this.maxDocChars) throw new Error(`Document exceeds ${this.maxDocChars} characters`);
     const content = prefix + input.content;
     const title = input.title?.trim() || old?.title || path.split('/').at(-1) || path;
     if (title.length > 2048) throw new Error('Document title too long');
@@ -394,6 +408,13 @@ export function createLiveDemoTools(options: LiveDemoToolsOptions = {}): { tools
       const doc = workspace.read(args.path as string);
       if (!doc) throw new Error('Workspace document not found');
       return doc.content;
+    },
+  });
+  tools.register({
+    name: 'delete_workspace_doc', effect: 'write', description: '删除本会话指定的内存文档。',
+    parametersSchema: { type: 'object', properties: { path }, required: ['path'] },
+    async execute(args) {
+      return JSON.stringify({ deleted: workspace.delete(args.path as string) });
     },
   });
   tools.register({

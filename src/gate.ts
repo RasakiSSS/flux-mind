@@ -9,6 +9,9 @@ import type {
 export interface SurfaceGateOptions {
   dedupWindowMs?: number;
   similarityThreshold?: number;
+  debounceWindowMs?: number;
+  mergeSimilarityThreshold?: number;
+  getCurrentEpoch?: () => number;
   onSurface?: (output: SurfaceOutput) => void;
 }
 
@@ -82,7 +85,18 @@ function novelBigramRatio(candidate: string, previous: string): number {
   return totalNew === 0 ? 0 : novelCount / totalNew;
 }
 
+type Settle = (decision: SurfaceDecision) => void;
+interface Candidate {
+  req: SurfaceRequest;
+  settle: Settle;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 export class SurfaceGate {
+  private readonly pending = new Set<Candidate>();
+  private readonly debounceWindowMs: number;
+  private readonly mergeSimilarityThreshold: number;
+  private readonly getCurrentEpoch?: () => number;
   private readonly dedupWindowMs: number;
   private readonly similarityThreshold: number;
   private readonly onSurface?: (output: SurfaceOutput) => void;
@@ -95,9 +109,71 @@ export class SurfaceGate {
     this.dedupWindowMs = options.dedupWindowMs ?? 8000;
     this.similarityThreshold = options.similarityThreshold ?? 0.8;
     this.onSurface = options.onSurface;
+    this.debounceWindowMs = options.debounceWindowMs ?? 300;
+    this.mergeSimilarityThreshold = options.mergeSimilarityThreshold ?? 0.55;
+    this.getCurrentEpoch = options.getCurrentEpoch;
+  }
+
+  getPendingCount(): number { return this.pending.size; }
+
+  private reject(req: SurfaceRequest, settle: Settle, detail: string): void {
+    const record: SurfaceBlockedRecord = {
+      thoughtId: req.thoughtId, baseEpoch: req.baseEpoch, currentEpoch: req.currentEpoch,
+      message: req.message.trim(), urgency: req.urgency ?? 'milestone',
+      reason: 'debounced_merged', detail, timestamp: Date.now(),
+    };
+    this.blockedRecords.push(record);
+    settle({ passed: false, record });
+  }
+
+  private finish(candidate: Candidate, cancel = false): void {
+    if (!this.pending.delete(candidate)) return;
+    clearTimeout(candidate.timer);
+    const { req, settle } = candidate;
+    if (cancel) this.reject(req, settle, 'cancelled');
+    else settle(this.evaluate({ ...req, currentEpoch: this.getCurrentEpoch?.() ?? req.currentEpoch }));
+  }
+
+  flushAll(): void { for (const item of [...this.pending]) this.finish(item); }
+  cancelAll(): void { for (const item of [...this.pending]) this.finish(item, true); }
+
+  evaluateAsync(req: SurfaceRequest, options?: { concurrentActive?: boolean }): Promise<SurfaceDecision> {
+    return new Promise(resolve => this.submit(req, !!options?.concurrentActive, resolve));
+  }
+
+  // A synchronous callback lets the scheduler commit a flush before announcing quiescence.
+  submit(req: SurfaceRequest, concurrent: boolean, settle: Settle): void {
+    if (!concurrent || this.debounceWindowMs <= 0 || req.urgency === 'stream_chunk') {
+      settle(this.evaluate(req));
+      return;
+    }
+    const blocked = this.decide(req, false);
+    if (blocked) return settle(blocked);
+    const normalized = normalizeMessage(req.message);
+    for (const item of this.pending) {
+      const prev = item.req;
+      if (prev.currentEpoch !== req.currentEpoch || prev.thoughtId === req.thoughtId) continue;
+      const similar = bigramDiceSimilarity(normalized, normalizeMessage(prev.message));
+      const bothFinal = req.urgency === 'final' && prev.urgency === 'final';
+      if (similar < this.mergeSimilarityThreshold && !(bothFinal && similar >= 0.4)) continue;
+      const score = Number(req.urgency === 'final') - Number(prev.urgency === 'final') ||
+        (req.confidence ?? 0.85) - (prev.confidence ?? 0.85) ||
+        buildBigrams(normalized).size - buildBigrams(normalizeMessage(prev.message)).size;
+      if (score <= 0) return this.reject(req, settle, 'merged into ' + prev.thoughtId);
+      const loser = item.settle;
+      Object.assign(item, { req, settle });
+      return this.reject(prev, loser, 'merged into ' + req.thoughtId);
+    }
+    const timer = setTimeout(() => this.finish(candidate), this.debounceWindowMs);
+    const candidate = { req, settle, timer };
+    this.pending.add(candidate);
   }
 
   evaluate(req: SurfaceRequest): SurfaceDecision {
+    return this.decide(req, true)!;
+  }
+
+  private decide(req: SurfaceRequest, commit: boolean): SurfaceDecision | undefined {
     const now = Date.now();
     const trimmed = req.message.trim();
     const urgency: SurfaceUrgency = req.urgency ?? 'milestone';
@@ -191,6 +267,7 @@ export class SurfaceGate {
       return { passed: false, record };
     }
 
+    if (!commit) return undefined;
     this.seq += 1;
     const output: SurfaceOutput = {
       id: `surf_${this.seq}`,
@@ -204,6 +281,7 @@ export class SurfaceGate {
       supersedesPrevious,
       ...(upgradedFrom ? { upgradedFrom } : {}),
       ...(breakoutReason ? { breakoutReason } : {}),
+      ...(req.assets ? { assets: req.assets } : {}),
       ...(req.reasoning ? { reasoning: req.reasoning } : {}),
       timestamp: now,
     };

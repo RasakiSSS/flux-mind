@@ -511,7 +511,118 @@ body {
   color: var(--text-secondary);
 }
 
-/* ==================== Left Column: Full-Duplex Chat ==================== */
+/* ==================== Left Column: Full-Duplex Chat & Semi-Transparent Thought Ripples ==================== */
+.thought-ripples {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: rgba(10, 18, 32, 0.78);
+  border-bottom: 1px dashed rgba(34, 211, 238, 0.28);
+  backdrop-filter: blur(6px);
+  max-height: 92px;
+  overflow-y: auto;
+}
+
+.thought-ripples.hidden {
+  display: none;
+}
+
+.ripples-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--cyan);
+  letter-spacing: 0.03em;
+  margin-right: 2px;
+  white-space: nowrap;
+}
+
+.ripple-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px 2px 8px;
+  border-radius: 99px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  background: rgba(34, 211, 238, 0.09);
+  border: 1px solid rgba(34, 211, 238, 0.34);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: all 0.15s ease;
+  max-width: 100%;
+}
+
+.ripple-chip:hover {
+  background: rgba(34, 211, 238, 0.17);
+  border-color: var(--cyan);
+}
+
+.ripple-chip.ripple-tool {
+  background: rgba(245, 158, 11, 0.1);
+  border-color: rgba(245, 158, 11, 0.42);
+}
+
+.ripple-chip.ripple-queued {
+  opacity: 0.76;
+  border-style: dashed;
+}
+
+.ripple-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--cyan);
+  box-shadow: 0 0 6px var(--cyan);
+  animation: pulseDot 1s infinite;
+  flex-shrink: 0;
+}
+
+.ripple-chip.ripple-tool .ripple-dot {
+  background: var(--amber);
+  box-shadow: 0 0 6px var(--amber);
+}
+
+.ripple-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 185px;
+}
+
+.ripple-kill-btn,
+.stream-kill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(244, 63, 94, 0.42);
+  background: rgba(244, 63, 94, 0.14);
+  color: #fda4af;
+  border-radius: 99px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 5px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  flex-shrink: 0;
+}
+
+.ripple-kill-btn:hover,
+.stream-kill-btn:hover {
+  background: var(--red);
+  border-color: var(--red);
+  color: #fff;
+}
+
+.stream-kill-btn {
+  margin-left: auto;
+}
+
 .chat-stream {
   flex: 1;
   min-height: 0;
@@ -1540,6 +1651,37 @@ body {
   white-space: nowrap;
 }
 
+.inspector-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-kill-node {
+  background: rgba(244, 63, 94, 0.16);
+  color: #fda4af;
+  border: 1px solid rgba(244, 63, 94, 0.5);
+  border-radius: 5px;
+  height: 24px;
+  padding: 0 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  white-space: nowrap;
+}
+
+.btn-kill-node:hover {
+  background: var(--red);
+  border-color: var(--red);
+  color: #fff;
+}
+
+.btn-kill-node.hidden {
+  display: none;
+}
+
 .inspector-body {
   flex: 1;
   min-height: 0;
@@ -1551,7 +1693,38 @@ body {
   font-size: 11.5px;
 }
 
-.node-inspector.collapsed .inspector-body {
+.node-inspector.collapsed .inspector-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-kill-node {
+  background: rgba(244, 63, 94, 0.16);
+  color: #fda4af;
+  border: 1px solid rgba(244, 63, 94, 0.5);
+  border-radius: 5px;
+  height: 24px;
+  padding: 0 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  white-space: nowrap;
+}
+
+.btn-kill-node:hover {
+  background: var(--red);
+  border-color: var(--red);
+  color: #fff;
+}
+
+.btn-kill-node.hidden {
+  display: none;
+}
+
+.inspector-body {
   display: none;
 }
 
@@ -2028,6 +2201,8 @@ body {
 .ev-THOUGHT_START .trace-type { color: var(--cyan); }
 .ev-THOUGHT_DIE { border-left-color: var(--slate); }
 .ev-THOUGHT_DIE .trace-type { color: #94a3b8; }
+.ev-THOUGHT_KILL { border-left-color: var(--red); background: rgba(244, 63, 94, 0.11); }
+.ev-THOUGHT_KILL .trace-type { color: #fda4af; }
 .ev-THOUGHT_SPAWN { border-left-color: var(--blue); }
 .ev-THOUGHT_SPAWN .trace-type { color: var(--blue); }
 .ev-THOUGHT_ERROR { border-left-color: var(--red); background: rgba(244, 63, 94, 0.1); }

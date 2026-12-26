@@ -4,6 +4,7 @@ export interface BlackboardOptions {
   halfLifeMs?: number;
   salienceFloor?: number;
   maxPinnedImpulses?: number;
+  maxUnpinnedToolResultChars?: number;
   maxPinnedSurfaceLogs?: number;
 }
 
@@ -86,6 +87,7 @@ export class Blackboard {
   private readonly halfLifeMs: number;
   private readonly salienceFloor: number;
   private readonly maxPinnedImpulses: number;
+  private readonly maxUnpinnedToolResultChars: number;
   private readonly maxPinnedSurfaceLogs: number;
   private readonly entries: BlackboardEntry[] = [];
   private readonly entryMap = new Map<string, BlackboardEntry>();
@@ -95,8 +97,9 @@ export class Blackboard {
   constructor(options: BlackboardOptions = {}) {
     this.halfLifeMs = Math.max(1000, options.halfLifeMs ?? 30_000);
     this.salienceFloor = clamp(options.salienceFloor ?? 0.05, 0.01, 0.5);
-    this.maxPinnedImpulses = Math.max(1, options.maxPinnedImpulses ?? 5);
-    this.maxPinnedSurfaceLogs = Math.max(0, options.maxPinnedSurfaceLogs ?? 2);
+    this.maxPinnedImpulses = Math.max(1, options.maxPinnedImpulses ?? 6);
+    this.maxPinnedSurfaceLogs = Math.max(0, options.maxPinnedSurfaceLogs ?? 3);
+    this.maxUnpinnedToolResultChars = Math.max(0, Math.floor(options.maxUnpinnedToolResultChars ?? 1600));
   }
 
   exportState(): BlackboardSerializedState {
@@ -234,13 +237,13 @@ export class Blackboard {
                 ? 0.92
                 : input.type === 'pending_tool'
                   ? 0.9
-                  : 0.75;
+                  : input.type === 'tool_result' ? 0.68 : 0.78;
 
     const entry: BlackboardEntry = {
       id,
       epoch: input.epoch ?? this.epoch,
       type: input.type,
-      content: input.content.trim(),
+      content: input.type === 'tool_result' ? input.content : input.content.trim(),
       tags: normalizeTags(input.tags),
       salience: clamp(input.salience ?? defaultSalience, this.salienceFloor, 1.0),
       ...(supersedes ? { supersedes } : {}),
@@ -352,8 +355,6 @@ export class Blackboard {
     nowOrOptions: number | { now?: number; pinnedEntryIds?: string[] } = Date.now(),
     extraPinnedEntryIds?: string[]
   ): BlackboardEntry[] {
-    if (maxEntries <= 0) return [];
-
     const now =
       typeof nowOrOptions === 'number' ? nowOrOptions : (nowOrOptions.now ?? Date.now());
     const explicitPinnedIds =
@@ -361,6 +362,7 @@ export class Blackboard {
         ? extraPinnedEntryIds
         : (nowOrOptions.pinnedEntryIds ?? extraPinnedEntryIds);
 
+    if (maxEntries <= 0 && !explicitPinnedIds?.length) return [];
     const active = this.entries.filter((entry) => !this.supersededIds.has(entry.id));
     if (active.length === 0) return [];
 
@@ -383,7 +385,7 @@ export class Blackboard {
         }
       }
     }
-    if (rootEntry) {
+    if (rootEntry && maxEntries > 0) {
       pinned.push(project(rootEntry));
       pinnedIds.add(rootEntry.id);
     }
@@ -501,6 +503,15 @@ export class Blackboard {
       .map((item) => item.entry)
       .sort((a, b) => a.timestamp - b.timestamp);
 
+    const limit = this.maxUnpinnedToolResultChars;
+    for (const entry of selected) {
+      if (entry.type !== 'tool_result' || entry.content.length <= limit) continue;
+      const omitted = entry.content.length - limit;
+      const head = Math.ceil(limit / 2);
+      entry.content = entry.content.slice(0, head) +
+        `...[AMBIENT_TOOL_RESULT_EXCERPT_OMITTED_${omitted}_CHARS | id=${entry.id}]...` +
+        entry.content.slice(head + omitted);
+    }
     return [...pinned, ...selected];
   }
 }

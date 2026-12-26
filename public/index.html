@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Flux-Mind Studio — 无主从意识流实时遥测控制台</title>
+  <title>Flux-Mind Studio — 众念平权 · 一步即焚实时遥测控制台</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -30,7 +30,7 @@
         <div id="scenario-wrap" class="control-select-wrap">
           <label class="ctrl-label" for="scenario-select">剧本</label>
           <select id="scenario-select" class="hud-select">
-            <option value="s2" selected>v2.3 弹性 Fiber 全景剧本</option>
+            <option value="s2" selected>v3.0 平权念头流全景剧本</option>
           </select>
         </div>
 
@@ -73,13 +73,13 @@
           />
         </div>
 
-        <div id="budget-wrap" class="control-select-wrap" style="display: none;" title="Live 能量模式（默认 ∞ 无限能量直跑到底；也可选有限预算档位做能量守恒压测）">
-          <label class="ctrl-label" for="budget-select">预算</label>
+        <div id="budget-wrap" class="control-select-wrap" style="display: none;" title="热力学能量预算（每跳固定扣除 C_think=10，低于 E_min=10 自然消亡；单线工具接力线性扣能，盲目并行分叉几何衰减）">
+          <label class="ctrl-label" for="budget-select">能量</label>
           <select id="budget-select" class="hud-select">
-            <option value="unlimited" selected>∞ 无限能量 (默认)</option>
-            <option value="100">标准 100 (≤10步)</option>
-            <option value="200">长任务 200 (≤20步)</option>
-            <option value="300">深度 300 (≤30步)</option>
+            <option value="150">轻量 150 (≈15跳)</option>
+            <option value="400" selected>标准 400 (≈40跳 · 默认)</option>
+            <option value="1000">长篇 1000 (≈100跳)</option>
+            <option value="unlimited">∞ 无限沙盒</option>
           </select>
         </div>
 
@@ -135,19 +135,21 @@
             <span class="title-dot cyan"></span>
             <span>全双工对话流</span>
           </div>
-          <label class="toggle-chip" title="以半透明删除线透视被 SurfaceGate 拦下的过时/重复发言">
+          <label class="toggle-chip" title="以半透明删除线透视被 SurfaceGate 拦下的过时/重复/300ms合并发言">
             <input id="toggle-ghost-surfaces" type="checkbox" checked />
             <span>透视拦截</span>
             <span id="blocked-count-badge" class="mini-badge red">0</span>
           </label>
         </div>
 
+        <div id="thought-ripples" class="thought-ripples hidden" aria-live="polite"></div>
+
         <div id="chat-stream" class="chat-stream">
           <div class="empty-hint">
-            <div class="empty-title">意识流引擎已就绪</div>
+            <div class="empty-title">众念平权意识流引擎已就绪 (v3.0)</div>
             <p>
-              点击下方 <strong>启动意识流</strong>（默认 6x 慢放），观察右侧念头分叉与工具接力；
-              运转期间可随时点击快捷胶囊或直接敲回车<strong>中途插话</strong>，无需等待、绝不中断。
+              点击下方 <strong>启动意识流</strong>（默认 6x 慢放），观察右侧<strong>一步即焚</strong>念头分叉与<strong>工具自动异步接力</strong>；
+              运转期间可点住任意跑偏念头<strong>定点拍死</strong>，或直接敲回车<strong>中途插话</strong>，无需等待、绝不中断。
             </p>
           </div>
         </div>
@@ -228,13 +230,12 @@
         </div>
 
         <div class="dag-legend">
-          <span class="legend-item"><i class="swatch running"></i>活跃 Fiber</span>
-          <span class="legend-item"><i class="swatch archived"></i>📦 快照可Fork</span>
-          <span class="legend-item"><i class="swatch dead"></i>完结(草稿GC)</span>
-          <span class="legend-item"><i class="swatch tool"></i>异步工具</span>
+          <span class="legend-item"><i class="swatch running"></i>活跃念头</span>
+          <span class="legend-item"><i class="swatch dead"></i>一步即焚</span>
+          <span class="legend-item"><i class="swatch tool"></i>异步工具接力</span>
           <span class="legend-item"><i class="swatch dedup"></i>单飞合并</span>
-          <span class="legend-item"><i class="swatch write-block"></i>写拦截</span>
-          <span class="legend-item"><i class="swatch resonance"></i>🧬 Fork/联想</span>
+          <span class="legend-item"><i class="swatch write-block"></i>写护栏拦截</span>
+          <span class="legend-item"><i class="swatch resonance"></i>✦ 联想唤醒</span>
           <span class="legend-item"><i class="swatch epoch"></i>Epoch冲击波</span>
         </div>
 
@@ -299,7 +300,10 @@
               <span id="inspector-badge" class="inspector-badge">NODE</span>
               <span id="inspector-title" class="inspector-title">点击画布中任意节点查看详情</span>
             </div>
-            <button id="btn-close-inspector" class="icon-btn" type="button" title="折叠检视抽屉">✕</button>
+            <div class="inspector-actions">
+              <button id="btn-kill-node" class="btn-kill-node hidden" type="button" title="定点拍死此在途念头或取消其异步工具接力（不影响其他并行支线）">✕ 拍死此分支</button>
+              <button id="btn-close-inspector" class="icon-btn" type="button" title="折叠检视抽屉">✕</button>
+            </div>
           </div>
           <div id="inspector-body" class="inspector-body"></div>
         </aside>
@@ -362,7 +366,7 @@
           <div id="docs-tabs" class="docs-file-bar hidden"></div>
           <div id="docs-scroll" class="board-scroll docs-scroll">
             <div class="mini-empty">
-              暂无虚拟画布文档。在 Live 模式开启「沙箱工具」后，Fiber 调用 <code>write_workspace_doc</code> 产出的架构方案、调研报告或草稿将实时在此渲染（中途插话可触发 <code>Epoch</code> 过时写护栏拦截）。
+              暂无虚拟画布文档。在 Live 模式开启「沙箱工具」后，平权念头调用 <code>write_workspace_doc</code> / <code>delete_workspace_doc</code> 产出的长篇章节、架构方案或草稿将实时在此渲染（上限 256 篇，中途插话可触发 <code>Epoch</code> 过时写护栏拦截）。
             </div>
           </div>
         </div>
@@ -372,12 +376,12 @@
           <div class="sub-toolbar">
             <select id="trace-filter-select" class="hud-select compact">
               <option value="ALL">全部事件 (ALL)</option>
-              <option value="THOUGHT">Fiber 生命周期 (FIBER_* / THOUGHT_*)</option>
-              <option value="TOOL">工具与安全护栏 (TOOL_*)</option>
+              <option value="THOUGHT">念头生灭 (THOUGHT_*)</option>
+              <option value="TOOL">异步工具与写护栏 (TOOL_*)</option>
               <option value="BOARD">黑板与记忆手术 (BOARD_*)</option>
-              <option value="EPOCH_RESONANCE">Epoch · Fork · 联想 · 掐断</option>
+              <option value="EPOCH_RESONANCE">Epoch · 联想 · 定点拍死</option>
               <option value="SURFACE">表层意识闸门 (SURFACE_*)</option>
-              <option value="ENERGY">能量丢弃与封顶</option>
+              <option value="ENERGY">热力学能量代谢 (ENERGY)</option>
             </select>
             <label class="toggle-chip">
               <input id="toggle-trace-autoscroll" type="checkbox" checked />

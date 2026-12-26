@@ -79,15 +79,17 @@ export interface BlackboardWriteInput {
   assets?: AssetRef[];
 }
 
-export type FiberStatus = 'queued' | 'running' | 'waiting_tool' | 'dead' | 'stopped' | 'evicted';
-export type ForkReason = 'join_completed' | 'user_continuation' | 'explicit_fork' | 'self_fork' | 'step_limit_relay';
+export interface IncomingRelay {
+  fromThoughtId: string;
+  previousFocus: string;
+  onResultFocus?: string;
+  completedTools: Array<{ toolName: string; dispatchId: string; boardEntryId: string; ok: boolean; args: Record<string, unknown> }>;
+}
 
 export interface ActiveSiblingInfo {
   id: string;
   role?: string;
-  status: 'running' | 'waiting_tool';
-  step: number;
-  maxSteps: number;
+  status: 'running';
   baseEpoch: number;
   energy: number;
   focusPrompt: string;
@@ -98,12 +100,8 @@ export interface ThoughtPacket {
   id: string;
   role?: string;
   observedEpoch: number;
-  step: number;
-  maxSteps: number;
-  status: FiberStatus;
-  forkedFromId?: string;
-  forkReason?: ForkReason;
-  compacted?: boolean;
+  status: 'queued' | 'running' | 'dead' | 'stopped' | 'evicted';
+  incomingRelay?: IncomingRelay;
   relayDepth?: number;
   parentId: string | null;
   rootIntentId: string;
@@ -117,8 +115,6 @@ export interface ThoughtPacket {
   activeSiblings?: ActiveSiblingInfo[];
 }
 
-export type FiberPacket = ThoughtPacket;
-
 export interface InjectUserInputResult {
   epoch: number;
   deduplicated: boolean;
@@ -127,9 +123,7 @@ export interface InjectUserInputResult {
 export type SurfaceUrgency = 'stream_chunk' | 'milestone' | 'final';
 
 export type TraceEventType =
-  | 'FIBER_FORK'
-  | 'FIBER_ARCHIVE_EVICT'
-  | 'FIBER_STEP'
+  | 'THOUGHT_KILL'
   | 'THOUGHT_START'
   | 'THOUGHT_DIE'
   | 'THOUGHT_SPAWN'
@@ -242,7 +236,7 @@ export interface SurfaceOutput {
   reasoning?: string;
 }
 
-export type SurfaceBlockReason = 'stale_epoch' | 'duplicate_window' | 'empty_message';
+export type SurfaceBlockReason = 'stale_epoch' | 'duplicate_window' | 'empty_message' | 'debounced_merged';
 
 export interface SurfaceBlockedRecord {
   thoughtId: string;
@@ -313,8 +307,6 @@ export interface EngineSnapshot {
   isQuiescent: boolean;
   isStopped: boolean;
   activeThoughts: ThoughtPacket[];
-  archivedFibers: ArchivedFiberInfo[];
-  pendingJoins: PendingJoinInfo[];
   queuedThoughts: ThoughtPacket[];
   inFlightTools: InFlightToolInfo[];
   energyLedger: EngineEnergyLedger;
@@ -331,28 +323,6 @@ export interface EngineSnapshot {
     blockedCount: number;
   };
   recentTraces: TraceEvent[];
-}
-
-export interface ArchivedFiberInfo {
-  id: string;
-  role?: string;
-  parentId: string | null;
-  forkedFromId?: string;
-  isMainline: boolean;
-  epoch: number;
-  stepsExecuted: number;
-  messageCount: number;
-  contextChars: number;
-  releasedAt: number;
-}
-
-export interface PendingJoinInfo {
-  sourceFiberId: string;
-  joinFibers: string[];
-  remainingFibers: string[];
-  forkPrompt?: string;
-  reservedEnergy: number;
-  enqueuedEpoch: number;
 }
 
 export type WsClientMessage =
@@ -372,6 +342,7 @@ export type WsClientMessage =
       stream?: boolean;
     }
   | { type: 'impulse'; text: string; energy?: number; parts?: ContentPart[] }
+  | { type: 'kill_thought'; thoughtId: string; reason?: string }
   | { type: 'stop'; reason?: string }
   | { type: 'supersede_entry'; entryId: string; reason?: string }
   | { type: 'snapshot' };

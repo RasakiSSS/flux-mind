@@ -8,7 +8,7 @@ export { OpenAICompatProvider, OpenAIResponsesProvider, AnthropicMessagesProvide
 export { createFluxServer, loadDotEnv } from './server.js';
 export type * from './types.js';
 export type { AssetKind, AssetRef, ContentPart, ToolExecutionResult, UserInputOptions } from './types.js';
-export type { ForkReason, ArchivedFiberInfo, PendingJoinInfo } from './types.js';
+export type { SurfaceGateOptions } from './gate.js';
 export type * from './engine.js';
 export type * from './blackboard.js';
 export type * from './llm.js';

@@ -7,11 +7,11 @@ import type { TraceEventType } from './types.js';
 
 const engine = new FluxEngine({
   provider: new MockScenarioProvider(), tools: createDefaultTools(),
-  resonanceRules: [createProdSlowQueryResonanceRule()], traceFilePath: null,
+  maxSessionEnergy: 500, resonanceRules: [createProdSlowQueryResonanceRule()], traceFilePath: null,
   onSurface: output => console.log(output.message),
 });
 installMockImpulses(engine);
-engine.startIntent('订单服务延迟飙升，请调查原因并给出方案。');
+engine.startIntent('订单服务延迟飙升，请调查原因并给出方案。', 120);
 await engine.waitForQuiescence(5000);
 const traces = engine.getTraceEvents();
 const events = (type: TraceEventType, id?: string) =>
@@ -21,19 +21,22 @@ function check(label: string, ok: unknown) {
   assert.ok(ok, label);
   console.log('[PASS]', label);
 }
-check('Coordinator published a plan', board.some(e => e.type === 'plan_anchor'));
-check('Two parallel children', events('THOUGHT_SPAWN').filter(e => e.parentId === 'T1').length === 2);
-check('Parent continued while probes ran', events('FIBER_STEP', 'T1')[0]?.data?.step === 2 &&
-  traces.findIndex(e => e.type === 'FIBER_STEP') < traces.findIndex(e => e.type === 'THOUGHT_DIE'));
-check('Single-flight log read', events('TOOL_DEDUP').some(e => e.data?.kind === 'dedup_inflight'));
-check('Both steering impulses', events('EPOCH_BUMP').length === 2);
-check('Coordinator released and forked after join', events('THOUGHT_DIE', 'T1').length === 1 &&
-  events('FIBER_FORK').some(e => e.data?.forkedFromId === 'T1' && e.data?.forkReason === 'join_completed'));
-check('Stale write blocked and revised', events('TOOL_BLOCKED_STALE_WRITE', 'T3').length === 1 &&
-  board.some(e => e.content.includes('已拦截写入')) && !board.some(e => e.content.includes('WRITE_APPLIED')));
+check('T1 published a plan', board.some(e => e.type === 'plan_anchor' && e.createdBy === 'T1'));
+check('Two independent peers', events('THOUGHT_SPAWN').filter(e => e.parentId === 'T1').length === 2);
+check('Root released before peers started', traces.indexOf(events('THOUGHT_DIE', 'T1')[0]!) < traces.indexOf(events('THOUGHT_START', 'T2')[0]!));
+check('Single-flight log read', events('TOOL_DEDUP').some(e => e.data?.kind === 'dedup_inflight' && e.data.toolName === 'query_logs'));
+check('Two impulses', events('EPOCH_BUMP').length === 2);
+const done = events('TOOL_DONE');
+check('Three jobs, two successors', done.length === 3 && new Set(done.map(e => e.data?.relayThoughtId)).size === 2);
+check('Relays outlive origin', done.every(e => traces.indexOf(events('THOUGHT_DIE', e.thoughtId)[0]!) < traces.indexOf(e)));
+check('All relay edges resolve', done.every(e => events('THOUGHT_START', String(e.data?.relayThoughtId)).length === 1));
+const blocked = events('TOOL_BLOCKED_STALE_WRITE')[0];
+check('DDL blocked', blocked?.data?.toolName === 'execute_ddl' && !events('TOOL_DISPATCH').some(e => e.data?.toolName === 'execute_ddl'));
+check('Fresh review', events('THOUGHT_START', String(blocked?.data?.reviewThoughtId)).some(e => e.epoch === 3 && e.data?.role === 'review'));
+check('Review recorded decision', board.some(e => e.content.includes('已拦截写入')));
 check('Evidence triggered resonance', events('RESONANCE_FIRE').length === 1);
-check('Scratchpads cleared', events('THOUGHT_DIE').length >= 6 &&
-  events('THOUGHT_DIE').every(e => Number(e.data?.scratchpadClearedMessages) > 0));
-check('Tail delta and final delivery', events('FIBER_FORK').some(e => e.data?.forkReason === 'join_completed' && Number(e.data?.inheritedMessages) > 0) &&
-  events('SURFACE_PASS').some(e => e.data?.urgency === 'final') && !events('THOUGHT_ERROR').length);
+check('No pending I/O', !board.some(e => e.type === 'pending_tool'));
+check('Scratchpads cleared', events('THOUGHT_DIE').every(e => e.data?.scratchpadClearedMessages === 2));
+check('One final delivery', events('SURFACE_PASS').length === 1 && events('SURFACE_PASS')[0]?.data?.urgency === 'final');
+check('Clean shutdown', !events('THOUGHT_ERROR').length && engine.isQuiescent());
 engine.dispose();

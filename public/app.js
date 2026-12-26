@@ -24,12 +24,12 @@ const MODE_PRESETS = {
   },
   live: {
     defaultPrompt:
-      '并行派两个后台工作纤程分别起草「高并发订单防超卖架构方案（写入虚拟画布 specs/architecture.md）」与「故障压测演练清单（写入 specs/chaos-plan.md）」，主干汇聚后向我交付精简实施路线图',
+      '生发两条平行念头分别起草「高并发订单防超卖架构方案（写入虚拟画布 specs/architecture.md）」与「故障压测演练清单（写入 specs/chaos-plan.md）」，落盘后自动接力整合向我交付精简实施路线图',
     capsules: [
       {
         label: '⚡ 禁引入 Redis Lua，改用 PG 乐观版本锁并更新画布',
         impulse: '存储层严禁引入 Redis Lua 脚本，统一改用 PostgreSQL 行级锁 + 乐观版本号方案，请修订 specs/architecture.md！',
-        title: '实时插话触发 Epoch++，拦截过时画布写入并让工作纤程热转向',
+        title: '实时插话触发 Epoch++，拦截过时画布写入并让后继接力念头顺势拐弯',
       },
       {
         label: '🛡 压测只允许只读流量回放，严禁生产注入写故障',
@@ -39,7 +39,7 @@ const MODE_PRESETS = {
       {
         label: '✨ 读取当前两份画布文档，补写上线回滚 Runbook',
         impulse: '读取当前虚拟画布里的两份方案，补写一份 5 分钟快速回滚 Runbook 到 specs/rollback.md 并向我总结要点',
-        title: '静默后延续主干快照与内存画布继续推进',
+        title: '静默后从温热黑板与内存画布再次激起认知波继续推进',
       },
     ],
   },
@@ -78,6 +78,7 @@ const el = {
 
   toggleGhostSurfaces: document.getElementById('toggle-ghost-surfaces'),
   blockedCountBadge: document.getElementById('blocked-count-badge'),
+  thoughtRipples: document.getElementById('thought-ripples'),
   chatStream: document.getElementById('chat-stream'),
   chatForm: document.getElementById('chat-form'),
   chatFileInput: document.getElementById('chat-file-input'),
@@ -107,6 +108,7 @@ const el = {
   inspectorBadge: document.getElementById('inspector-badge'),
   inspectorTitle: document.getElementById('inspector-title'),
   inspectorBody: document.getElementById('inspector-body'),
+  btnKillNode: document.getElementById('btn-kill-node'),
   btnCloseInspector: document.getElementById('btn-close-inspector'),
 
   tabBoard: document.getElementById('tab-board'),
@@ -154,7 +156,7 @@ const state = {
   customReasoningEffort: '',
   liveStream: true,
   liveSandboxTools: true,
-  liveBudget: 'unlimited',
+  liveBudget: 400,
   selectedDocPath: null,
   hasStarted: false,
   isActive: false,
@@ -202,6 +204,7 @@ function createEmptyGraph() {
     shocks: [],
     toolNodeByDispatchId: new Map(),
     latestToolByCacheKey: new Map(),
+    relayToolsByThoughtId: new Map(),
     impulseNodeByEpoch: new Map(),
     blockedNodeByReviewId: new Map(),
     dropSeq: 0,
@@ -511,8 +514,13 @@ function resetSessionVisuals() {
   if (el.btnCopyDoc) el.btnCopyDoc.disabled = true;
   if (el.docsScroll) {
     el.docsScroll.innerHTML =
-      '<div class="mini-empty">暂无虚拟画布文档。在 Live 模式开启「沙箱工具」后，Fiber 调用 <code>write_workspace_doc</code> 产出的架构方案、调研报告或草稿将实时在此渲染（中途插话可触发 <code>Epoch</code> 过时写护栏拦截）。</div>';
+      '<div class="mini-empty">暂无虚拟画布文档。在 Live 模式开启「沙箱工具」后，平权念头调用 <code>write_workspace_doc</code> / <code>delete_workspace_doc</code> 产出的长篇章节、架构方案或草稿将实时在此渲染（上限 256 篇，中途插话可触发 <code>Epoch</code> 过时写护栏拦截）。</div>';
   }
+  if (el.thoughtRipples) {
+    el.thoughtRipples.classList.add('hidden');
+    el.thoughtRipples.innerHTML = '';
+  }
+  el.btnKillNode?.classList.add('hidden');
   el.traceCountBadge.textContent = '0';
   el.traceList.innerHTML = '';
   el.chatStream.innerHTML = '';
@@ -567,6 +575,17 @@ async function loadServerConfig() {
       state.config.defaultSandboxTools = cfg.defaultSandboxTools;
       state.liveSandboxTools = cfg.defaultSandboxTools;
       if (el.toggleSandbox) el.toggleSandbox.checked = cfg.defaultSandboxTools;
+    }
+    if (cfg.liveDefaults) {
+      if (cfg.liveDefaults.unlimitedEnergy === true) {
+        state.liveBudget = 'unlimited';
+        if (el.budgetSelect) el.budgetSelect.value = 'unlimited';
+      } else if (typeof cfg.liveDefaults.initialEnergy === 'number' && cfg.liveDefaults.initialEnergy > 0) {
+        state.liveBudget = cfg.liveDefaults.initialEnergy;
+        if (el.budgetSelect && Array.from(el.budgetSelect.options).some((o) => o.value === String(state.liveBudget))) {
+          el.budgetSelect.value = String(state.liveBudget);
+        }
+      }
     }
     if (typeof cfg.defaultTimeScale === 'number') {
       state.timeScale = cfg.defaultTimeScale;
@@ -667,10 +686,6 @@ function handleServerMessage(msg) {
 function applySnapshot(snapshot) {
   const prevEpoch = state.epoch;
   state.snapshot = snapshot;
-  const archivedList = Array.isArray(snapshot.archivedFibers) ? snapshot.archivedFibers : [];
-  const pendingJoinList = Array.isArray(snapshot.pendingJoins) ? snapshot.pendingJoins : [];
-  const archivedCount = archivedList.length;
-  const joinCount = pendingJoinList.length;
   state.epoch = snapshot.epoch ?? 1;
   state.hasStarted = Boolean(snapshot.rootIntentId);
   state.isActive = state.hasStarted && !snapshot.isQuiescent;
@@ -685,17 +700,15 @@ function applySnapshot(snapshot) {
   el.engineStatePill.classList.remove('engine-active', 'engine-quiescent', 'engine-stopped');
   if (!snapshot.isQuiescent && state.hasStarted) {
     el.engineStatePill.classList.add('engine-active');
-    const activeT = snapshot.activeThoughts?.length ?? 0;
+    const activeT = (snapshot.activeThoughts?.length ?? 0) + (snapshot.queuedThoughts?.length ?? 0);
     const inFlight = snapshot.inFlightTools?.length ?? 0;
-    const joinPart = joinCount > 0 ? ` · ⏳汇聚:${joinCount}` : '';
-    el.engineStateText.textContent = `ACTIVE 运转中 (F:${activeT}${joinPart} · Tool:${inFlight})`;
+    el.engineStateText.textContent = `ACTIVE 流淌中 (念头:${activeT} · 工具接力:${inFlight})`;
   } else if (state.isStopped) {
     el.engineStatePill.classList.add('engine-stopped');
     el.engineStateText.textContent = 'STOPPED 已手动掐断';
   } else {
     el.engineStatePill.classList.add('engine-quiescent');
-    const snapPart = state.hasStarted && archivedCount > 0 ? ` (📦快照:${archivedCount})` : '';
-    el.engineStateText.textContent = `QUIESCENT 全网静默${snapPart}`;
+    el.engineStateText.textContent = state.hasStarted ? 'QUIESCENT 认知波平息 (温热黑板)' : 'QUIESCENT 全网静默';
   }
 
   // Energy ledger bar
@@ -709,7 +722,7 @@ function applySnapshot(snapshot) {
       el.energyBarFill.classList.remove('warn', 'capped');
       el.energyBarFill.classList.add('unlimited');
       if (energyHud) {
-        energyHud.title = '无限能量模式：无思考扣费与会话预算上限（随时可点 ⏹ 掐断手动停机）';
+        energyHud.title = '无限能量沙盒：无思考扣费与会话预算上限（随时可定点拍死单个念头或点 ⏹ 掐断全网）';
       }
       el.resonancePoolText.textContent = '∞';
     } else {
@@ -725,7 +738,7 @@ function applySnapshot(snapshot) {
         el.energyBarFill.classList.add('warn');
       }
       if (energyHud) {
-        energyHud.title = '会话总能量账本 (totalEnergyInjected / maxSessionEnergy)';
+        energyHud.title = `热力学能量账本 (已注能 ${used} / 会话上限 ${max} · C_think=${ledger.cThink ?? 10} · E_min=${ledger.eMin ?? 10})`;
       }
       el.resonancePoolText.textContent = String(ledger.resonanceEnergyPool ?? 0);
     }
@@ -756,30 +769,8 @@ function applySnapshot(snapshot) {
     renderChatStream();
   }
 
-  // Sync live archive & pending join state onto released DAG nodes
-  if (state.graph.nodes.size > 0) {
-    const archivedMap = new Map(archivedList.map((a) => [a.id, a]));
-    const joinMap = new Map(pendingJoinList.map((j) => [j.sourceFiberId, j]));
-    let graphDirty = false;
-    for (const node of state.graph.nodes.values()) {
-      if (node.kind !== 'thought' || node.status !== 'dead') continue;
-      const arch = archivedMap.get(node.id);
-      const pj = joinMap.get(node.id);
-      const nextArchived = Boolean(arch);
-      const nextRemaining = pj?.remainingFibers || [];
-      if (
-        node.isArchived !== nextArchived ||
-        (node.pendingJoinRemaining?.length ?? 0) !== nextRemaining.length
-      ) {
-        if (!nextArchived && node.isArchived) node.archiveEvicted = true;
-        node.isArchived = nextArchived;
-        if (arch) node.contextChars = arch.contextChars;
-        node.pendingJoinRemaining = nextRemaining;
-        graphDirty = true;
-      }
-    }
-    if (graphDirty) scheduleDagRender();
-  }
+  renderThoughtRipples();
+  if (state.selectedNodeId) renderInspector(state.selectedNodeId);
 
   // Render Blackboard & Virtual Workspace Canvas
   renderBlackboard();
@@ -889,34 +880,98 @@ function ingestStreamDelta(ev) {
     slot.surfacePreview = slot.surfacePreview + delta;
   }
 
-  // Only render live chat stream cards for user-facing outputs or mainline fibers
-  if (slot.parentId === null || slot.surfacePreview.length > 0) {
+  // Peer-to-peer equality: every active thought streaming reasoning, text, or surface_preview renders live!
+  if (slot.surfacePreview.length > 0 || slot.text.length > 0 || slot.reasoning.length > 0) {
     scheduleLiveStreamsRender();
   }
+}
+
+function killThoughtById(thoughtId) {
+  const cleanId = String(thoughtId ?? '').trim();
+  if (!cleanId || !state.hasStarted) return;
+  if (sendWs({ type: 'kill_thought', thoughtId: cleanId, reason: 'studio_manual_kill' })) {
+    showToast(`✕ 已发送定点拍死指令：${cleanId}（其余并行念头与温热黑板不受影响）`, 2600);
+  }
+}
+
+function getKillTargetForNode(node) {
+  if (!node) return null;
+  if (node.kind === 'thought' && (node.status === 'running' || node.status === 'queued')) {
+    return node.id;
+  }
+  if (node.kind === 'tool' && node.status === 'running') {
+    return node.relayThoughtId || node.originThoughtId || null;
+  }
+  return null;
+}
+
+function renderThoughtRipples() {
+  if (!el.thoughtRipples) return;
+  const chips = [];
+  const seenIds = new Set();
+
+  for (const node of state.graph.nodes.values()) {
+    if (node.kind === 'thought' && (node.status === 'running' || node.status === 'queued')) {
+      seenIds.add(node.id);
+      const eTag = state.isUnlimitedEnergy ? '∞' : (node.energy ?? node.initialEnergy ?? 0);
+      const queuedCls = node.status === 'queued' ? ' ripple-queued' : '';
+      const statusHint = node.status === 'queued' ? '排队' : '思考';
+      chips.push(`
+        <div class="ripple-chip${queuedCls}" data-select-node="${escapeHtml(node.id)}" title="${escapeHtml(node.id)} (${statusHint} · E=${eTag}): ${escapeHtml(node.focusPrompt || node.subtitle || '')}">
+          <span class="ripple-dot"></span>
+          <span class="ripple-text"><strong>${escapeHtml(node.id)}</strong> · E=${eTag} · ${escapeHtml(truncate(node.focusPrompt || node.subtitle || statusHint, 18))}</span>
+          <button class="ripple-kill-btn" type="button" data-kill-thought="${escapeHtml(node.id)}" title="定点拍死念头 ${escapeHtml(node.id)}">✕</button>
+        </div>
+      `);
+    } else if (node.kind === 'tool' && node.status === 'running') {
+      const killId = node.relayThoughtId || node.originThoughtId || '';
+      const killBtn = killId && !seenIds.has(`tool_${node.id}`)
+        ? `<button class="ripple-kill-btn" type="button" data-kill-thought="${escapeHtml(killId)}" title="取消 ${escapeHtml(node.toolName)} 待唤醒的接盘念头">✕</button>`
+        : '';
+      seenIds.add(`tool_${node.id}`);
+      chips.push(`
+        <div class="ripple-chip ripple-tool" data-select-node="${escapeHtml(node.id)}" title="异步工具接力执行中 (${escapeHtml(node.toolName)})：原念头 ${escapeHtml(node.originThoughtId || '?')} 已即焚释放槽位">
+          <span class="ripple-dot"></span>
+          <span class="ripple-text">⚙ ${escapeHtml(node.toolName)} → 待接力</span>
+          ${killBtn}
+        </div>
+      `);
+    }
+  }
+
+  if (chips.length === 0) {
+    el.thoughtRipples.classList.add('hidden');
+    el.thoughtRipples.innerHTML = '';
+    return;
+  }
+
+  el.thoughtRipples.classList.remove('hidden');
+  el.thoughtRipples.innerHTML = `<span class="ripples-label">💭 活跃念头流</span>${chips.join('')}`;
 }
 
 function buildLiveStreamsHtml() {
   const cards = [];
   for (const slot of state.activeStreams.values()) {
-    const bodyText = slot.surfacePreview || (slot.parentId === null ? slot.text : '');
-    const showInChat = bodyText.length > 0 || (slot.parentId === null && slot.reasoning.length > 0);
+    const bodyText = slot.surfacePreview || slot.text;
+    const showInChat = bodyText.length > 0 || slot.reasoning.length > 0;
     if (!showInChat) continue;
 
     const reasoningHtml = slot.reasoning
       ? `<details class="msg-reasoning" open>
-           <summary>💭 正在深度思考… (${slot.reasoning.length} 字)</summary>
+           <summary>💭 正在闪现思考… (${slot.reasoning.length} 字)</summary>
            <div class="msg-reasoning-body">${escapeHtml(slot.reasoning)}</div>
          </details>`
       : '';
     const mdHtml = bodyText
       ? `<div class="msg-body md-body">${renderMarkdown(bodyText)}<span class="stream-cursor"></span></div>`
-      : `<div class="msg-footnote">💭 正在推理并构思动作 (Step ${slot.step})…<span class="stream-cursor"></span></div>`;
+      : `<div class="msg-footnote">💭 一步即焚推理与动作构思中…<span class="stream-cursor"></span></div>`;
 
     cards.push(`
       <div class="msg-card stream-live" data-stream-id="${escapeHtml(slot.thoughtId)}">
         <div class="msg-meta">
-          <span class="pill-tag cyan">⚡ STREAMING 实时生成</span>
-          <span>${escapeHtml(slot.thoughtId)}${slot.role ? ` · ${escapeHtml(slot.role)}` : ''} · Step ${slot.step} · E${slot.epoch}</span>
+          <span class="pill-tag cyan">⚡ STREAMING 念头闪现</span>
+          <span>${escapeHtml(slot.thoughtId)}${slot.role ? ` · ${escapeHtml(slot.role)}` : ''} · 一步即焚 · E${slot.epoch}</span>
+          <button class="stream-kill-btn" type="button" data-kill-thought="${escapeHtml(slot.thoughtId)}" title="定点拍死此念头（不影响其他支线）">✕ 拍死</button>
         </div>
         ${reasoningHtml}
         ${mdHtml}
@@ -981,10 +1036,10 @@ function renderChatStream() {
     if (!state.hasStarted) {
       el.chatStream.innerHTML = `
         <div class="empty-hint">
-          <div class="empty-title">意识流引擎已就绪</div>
+          <div class="empty-title">众念平权意识流引擎已就绪 (v3.0)</div>
           <p>
-            点击下方 <strong>启动意识流</strong>（默认 6x 慢放），观察右侧念头分叉与工具接力；
-            运转期间可随时点击快捷胶囊或直接敲回车<strong>中途插话</strong>，无需等待、绝不中断。
+            点击下方 <strong>启动意识流</strong>（默认 6x 慢放），观察右侧<strong>一步即焚</strong>念头分叉与<strong>工具自动异步接力</strong>；
+            运转期间可点住任意跑偏念头<strong>定点拍死</strong>，或直接敲回车<strong>中途插话</strong>，无需等待、绝不中断。
           </p>
         </div>
       `;
@@ -1064,9 +1119,11 @@ function renderChatStream() {
         const reasonLabel =
           rec.reason === 'stale_epoch'
             ? `过时前提拦截 (baseE=${rec.baseEpoch} < curE=${rec.currentEpoch})`
-            : rec.reason === 'duplicate_window'
-              ? '短窗口去重防刷屏'
-              : rec.reason;
+            : rec.reason === 'debounced_merged'
+              ? '300ms 并发窗口择优合并'
+              : rec.reason === 'duplicate_window'
+                ? '8s 滑窗去重防复读'
+                : rec.reason;
         return `
           <div class="msg-card surface-blocked">
             <div class="msg-meta">
@@ -1161,37 +1218,23 @@ function ingestTraceEvent(event, deferRender = false) {
       },
       deferRender
     );
-  } else if (event.type === 'FIBER_FORK') {
-    const d = event.data || {};
-    const reason = String(d.forkReason ?? '');
-    const fromId = String(d.forkedFromId ?? '');
-    const childId = String(d.childId ?? event.thoughtId ?? '?');
-    if (fromId) {
-      const inherited = Number(d.inheritedMessages ?? 0);
-      const compacted = Boolean(d.compacted);
-      const modeNote = compacted
-        ? '上下文达水位线或快照已淘汰，自动切换黑板轻装换血'
-        : `克隆冻结前缀 ${inherited} 条消息，100% 命中 Prefix KV Cache`;
-      const labelMap = {
-        join_completed: '🧬 汇聚续接 FIBER_FORK',
-        user_continuation: '🧬 多轮续接 FIBER_FORK',
-        explicit_fork: '🧬 共享前缀分叉 FIBER_FORK',
-        self_fork: '🧬 主动自Fork续步 FIBER_FORK',
-        step_limit_relay: '🧬 步数接力 FIBER_FORK',
-      };
-      addChatItem(
-        `fork_${event.elapsedMs}_${childId}_${fromId}`,
-        {
-          kind: 'callout',
-          badge: labelMap[reason] || '🧬 快照分叉 FIBER_FORK',
-          badgeColor: 'purple',
-          epoch: event.epoch,
-          elapsedMs: event.elapsedMs,
-          text: `从已释放快照 ${fromId} 派生 ${childId}（${modeNote}）。`,
-        },
-        deferRender
-      );
-    }
+  } else if (event.type === 'THOUGHT_KILL') {
+    const killedId = String(event.thoughtId ?? event.data?.thoughtId ?? '?');
+    state.activeStreams.delete(killedId);
+    scheduleLiveStreamsRender();
+    addChatItem(
+      `kill_${event.elapsedMs}_${killedId}`,
+      {
+        kind: 'callout',
+        variant: 'guard',
+        badge: '✕ 定点拍死念头 THOUGHT_KILL',
+        badgeColor: 'red',
+        epoch: event.epoch,
+        elapsedMs: event.elapsedMs,
+        text: `已定点拍死念头分支 ${killedId}（${event.data?.status ?? 'cancelled'}），其余并行念头与温热黑板不受影响。`,
+      },
+      deferRender
+    );
   } else if (event.type === 'RESONANCE_FIRE') {
     addChatItem(
       `res_${event.elapsedMs}_${event.thoughtId}`,
@@ -1276,6 +1319,7 @@ function ingestTraceEvent(event, deferRender = false) {
   }
 
   if (!deferRender) {
+    renderThoughtRipples();
     scheduleDagRender();
   }
 }
@@ -1353,67 +1397,52 @@ function applyTraceToGraph(event) {
   if (event.type === 'THOUGHT_SPAWN') {
     const childId = String(d.childId ?? event.thoughtId ?? '');
     if (!childId) return;
+    const existing = g.nodes.get(childId);
     const parentId = d.parentId ? String(d.parentId) : null;
     const baseEpoch = Number(d.baseEpoch ?? event.epoch);
     const energy = Number(d.allocatedEnergy ?? event.energy ?? 0);
-    const focusPrompt = String(d.focusPrompt ?? '');
+    const focusPrompt = String(d.focusPrompt ?? existing?.focusPrompt ?? '');
     const upgraded = Boolean(d.inheritedFromStaleParent);
+    const relayTools = g.relayToolsByThoughtId.get(childId);
 
     const eStr = state.isUnlimitedEnergy ? '∞' : energy;
-    const forkedFromId = d.forkedFromId ? String(d.forkedFromId) : '';
-    const forkReason = d.forkReason ? String(d.forkReason) : '';
-    let col = 0;
+    let col = existing?.col ?? 0;
     const reviewSource = g.blockedNodeByReviewId.get(childId);
     if (reviewSource && g.nodes.has(reviewSource)) {
-      col = g.nodes.get(reviewSource).col + 1;
+      col = Math.max(col, g.nodes.get(reviewSource).col + 1);
       addEdge(reviewSource, childId, 'blocked', `复核 E=${eStr}`);
-    } else if (forkedFromId && g.nodes.has(forkedFromId)) {
-      if (parentId && g.nodes.has(parentId)) {
-        col = Math.max(g.nodes.get(parentId).col + 1, g.nodes.get(forkedFromId).col + 1);
-        if (parentId !== forkedFromId) {
-          addEdge(parentId, childId, 'spawn', `派发 E=${eStr}`);
-        }
-      } else {
-        col = Math.max(g.nodes.get(forkedFromId).col + 1, getMaxGraphCol());
-        if (forkReason === 'user_continuation' && baseEpoch > 1 && g.impulseNodeByEpoch.has(baseEpoch)) {
-          const impId = g.impulseNodeByEpoch.get(baseEpoch);
-          const impNode = g.nodes.get(impId);
-          col = Math.max(col, (impNode?.col ?? 1) + 1);
-          addEdge(impId, childId, 'impulse', `续接 E=${eStr}`);
-        }
+    } else if (relayTools && relayTools.size > 0) {
+      for (const tNodeId of relayTools) {
+        const tNode = g.nodes.get(tNodeId);
+        if (tNode) col = Math.max(col, tNode.col + 1);
       }
     } else if (!parentId && baseEpoch > 1 && g.impulseNodeByEpoch.has(baseEpoch)) {
       const impId = g.impulseNodeByEpoch.get(baseEpoch);
       const impNode = g.nodes.get(impId);
-      col = (impNode?.col ?? 1) + 1;
-      addEdge(impId, childId, 'impulse', `转向 E=${eStr}`);
+      col = Math.max(col, (impNode?.col ?? 1) + 1);
+      addEdge(impId, childId, 'impulse', `激起 E=${eStr}`);
     } else if (parentId && g.nodes.has(parentId)) {
-      col = g.nodes.get(parentId).col + 1;
-      const edgeLabel = `E=${eStr}${upgraded ? ` · E${baseEpoch}` : ''}${d.scaled ? '↓' : ''}`;
+      col = Math.max(col, g.nodes.get(parentId).col + 1);
+      const edgeLabel = `E=${eStr}${upgraded ? ` · ↻E${baseEpoch}` : ''}${d.scaled ? '↓' : ''}`;
       addEdge(parentId, childId, 'spawn', edgeLabel, { upgraded });
     }
 
-    const role = d.role ? String(d.role) : '';
+    const role = d.role ? String(d.role) : existing?.role || '';
     const node = ensureNode(childId, {
       kind: 'thought',
-      status: 'queued',
+      status: existing?.status === 'running' || existing?.status === 'dead' ? existing.status : 'queued',
       label: role ? `${childId} · ${truncate(role, 10)}` : childId,
       role,
-      step: 1,
-      maxSteps: Number(d.maxSteps ?? 12),
-      subtitle: truncate(focusPrompt, 24),
+      subtitle: truncate(focusPrompt || existing?.subtitle || '', 24),
       focusPrompt,
       parentId,
-      forkedFromId: forkedFromId || null,
-      forkReason: forkReason || '',
       baseEpoch,
       observedEpoch: baseEpoch,
       epoch: event.epoch,
       energy,
       initialEnergy: energy,
       upgraded,
-      reallocated: Boolean(d.reallocated),
-      isResonance: false,
+      isResonance: Boolean(existing?.isResonance),
       col,
     });
     node.traces.push(event);
@@ -1491,89 +1520,24 @@ function applyTraceToGraph(event) {
     return;
   }
 
-  if (event.type === 'FIBER_STEP') {
-    const id = String(event.thoughtId ?? '');
+  if (event.type === 'THOUGHT_KILL') {
+    const id = String(event.thoughtId ?? d.thoughtId ?? '');
+    if (!id) return;
+    if (state.activeStreams.delete(id)) {
+      scheduleLiveStreamsRender();
+    }
     const node = g.nodes.get(id);
     if (node) {
-      node.status = 'running';
-      node.step = Number(d.step ?? (node.step || 1) + 1);
-      node.maxSteps = Number(d.maxSteps ?? node.maxSteps ?? 12);
-      node.observedEpoch = Number(d.observedEpoch ?? event.epoch);
+      node.status = 'stopped';
+      node.wasStopped = true;
+      node.wasKilled = true;
       node.traces.push(event);
     }
-    return;
-  }
-
-  if (event.type === 'FIBER_FORK') {
-    const childId = String(d.childId ?? event.thoughtId ?? '');
-    const fromId = d.forkedFromId ? String(d.forkedFromId) : '';
-    const reason = String(d.forkReason ?? '');
-    const compacted = Boolean(d.compacted);
-    const inherited = Number(d.inheritedMessages ?? 0);
-    if (!childId) return;
-
-    const srcNode = fromId ? g.nodes.get(fromId) : null;
-    if (srcNode) {
-      srcNode.forkCount = (srcNode.forkCount ?? 0) + 1;
-      if (reason === 'join_completed') {
-        srcNode.pendingJoinRemaining = [];
+    for (const other of g.nodes.values()) {
+      if (other.kind === 'tool' && other.status === 'running' && (other.originThoughtId === id || other.relayThoughtId === id)) {
+        other.status = 'stopped';
+        other.traces.push(event);
       }
-      srcNode.traces.push(event);
-    }
-
-    const existing = g.nodes.get(childId);
-    const minCol = srcNode ? srcNode.col + 1 : 1;
-    const targetCol =
-      reason === 'join_completed' || reason === 'self_fork' || reason === 'step_limit_relay'
-        ? Math.max(existing?.col ?? 0, minCol, getMaxGraphCol())
-        : Math.max(existing?.col ?? 0, minCol);
-
-    const node = ensureNode(childId, {
-      kind: 'thought',
-      status: existing?.status ?? 'queued',
-      label: existing?.label ?? childId,
-      subtitle: existing?.subtitle || truncate(d.focusPrompt ?? event.summary ?? '', 24),
-      focusPrompt: existing?.focusPrompt || String(d.focusPrompt ?? event.summary ?? ''),
-      forkedFromId: fromId || null,
-      forkReason: reason,
-      compacted,
-      inheritedMessages: inherited,
-      contextChars: Number(d.contextChars ?? existing?.contextChars ?? 0),
-      epoch: event.epoch,
-      col: targetCol,
-    });
-    node.traces.push(event);
-
-    if (fromId && fromId !== childId && srcNode) {
-      const forkLabelMap = {
-        join_completed: compacted ? '🧬 汇聚换血' : '🧬 汇聚Fork',
-        user_continuation: compacted ? '🧬 续接换血' : '🧬 续接Fork',
-        self_fork: compacted ? '🧬 自Fork换血' : '🧬 自Fork续步',
-        step_limit_relay: compacted ? '🧬 接力换血' : '🧬 接力Fork',
-        explicit_fork: compacted ? '🧬 分叉换血' : '🧬 前缀Fork',
-      };
-      addEdge(fromId, childId, 'fork', forkLabelMap[reason] || '🧬 Fork');
-      // Connect joined child fibers visually into the join-fork convergence node
-      if (reason === 'join_completed' && Array.isArray(srcNode.joinFibers)) {
-        for (const joinedChildId of srcNode.joinFibers) {
-          if (g.nodes.has(joinedChildId)) {
-            const jNode = g.nodes.get(joinedChildId);
-            node.col = Math.max(node.col, (jNode?.col ?? 0) + 1);
-            addEdge(joinedChildId, childId, 'dedup', '汇聚');
-          }
-        }
-      }
-    }
-    return;
-  }
-
-  if (event.type === 'FIBER_ARCHIVE_EVICT') {
-    const evictedId = String(d.evictedFiberId ?? event.thoughtId ?? '');
-    const node = g.nodes.get(evictedId);
-    if (node) {
-      node.isArchived = false;
-      node.archiveEvicted = true;
-      node.traces.push(event);
     }
     return;
   }
@@ -1587,30 +1551,16 @@ function applyTraceToGraph(event) {
     const node = g.nodes.get(id);
     if (node) {
       node.status = 'dead';
-      node.wasStopped = Boolean(d.stopped);
+      node.wasStopped = Boolean(d.stopped) || Boolean(node.wasStopped);
       node.hasError = Boolean(d.error) || Boolean(node.hasError);
       node.durationMs = Number(d.durationMs ?? (node.startedAt ? Math.max(0, event.timestamp - node.startedAt) : 0));
-      node.stepsExecuted = Number(d.stepsExecuted ?? node.step ?? 1);
-      node.scratchpadClearedMessages = Number(d.scratchpadClearedMessages ?? 0);
-      node.isArchived = d.archived !== undefined ? Boolean(d.archived) : node.role !== 'steering';
-      node.contextChars = Number(d.contextChars ?? node.contextChars ?? 0);
-      node.joinFibers = Array.isArray(d.joinFibers) ? d.joinFibers : [];
-      node.pendingJoinRemaining = node.joinFibers.filter((fid) => {
-        const target = g.nodes.get(fid);
-        return !target || (target.status !== 'dead' && target.status !== 'evicted' && target.status !== 'stopped');
-      });
+      node.scratchpadClearedMessages = Number(d.scratchpadClearedMessages ?? 1);
       node.initialEnergy = Number(d.initialEnergy ?? node.initialEnergy ?? 0);
       node.thinkCost = Number(d.thinkCost ?? 10);
       node.remainingEnergy = Number(d.remainingEnergy ?? 0);
       node.allocatedEnergy = Number(d.allocatedEnergy ?? 0);
-      node.actionCount = Number(d.actionCount ?? 0);
       node.dieEpoch = Number(d.currentEpoch ?? event.epoch);
       node.traces.push(event);
-    }
-    for (const other of g.nodes.values()) {
-      if (other.pendingJoinRemaining?.length) {
-        other.pendingJoinRemaining = other.pendingJoinRemaining.filter((fid) => fid !== id);
-      }
     }
     return;
   }
@@ -1688,6 +1638,7 @@ function applyTraceToGraph(event) {
       dispatchId,
       pendingEntryId: d.pendingEntryId,
       originThoughtId: originId,
+      relayThoughtId: d.relayThoughtId ? String(d.relayThoughtId) : '',
       epoch: event.epoch,
       energy: Number(d.allocatedEnergy ?? event.energy ?? 0),
       dedupCount: 0,
@@ -1697,7 +1648,8 @@ function applyTraceToGraph(event) {
     g.toolNodeByDispatchId.set(dispatchId, toolNodeId);
     g.latestToolByCacheKey.set(cacheKey, toolNodeId);
 
-    const edgeLabel = `E=${d.allocatedEnergy ?? event.energy ?? ''}${d.scaled ? '↓' : ''}`;
+    const eDisp = state.isUnlimitedEnergy ? '∞' : (d.allocatedEnergy ?? event.energy ?? '');
+    const edgeLabel = `E=${eDisp}${d.scaled ? '↓' : ''}`;
     addEdge(originId, toolNodeId, 'tool', edgeLabel, { flowing: true, toolNodeId });
     attachTraceToNode(originId, event);
     return;
@@ -1745,29 +1697,43 @@ function applyTraceToGraph(event) {
     }
 
     if (relayId && relayId !== originId) {
-      const relayCol = (toolNode?.col ?? getMaxGraphCol()) + 1;
+      if (toolNodeId) {
+        const set = g.relayToolsByThoughtId.get(relayId) || new Set();
+        set.add(toolNodeId);
+        g.relayToolsByThoughtId.set(relayId, set);
+      }
+      // Remove any redundant direct spawn chord originId -> relayId so the DAG cleanly shows origin -> tool -> relay
+      for (const [edgeKey, edgeVal] of g.edges.entries()) {
+        if (edgeVal.from === originId && edgeVal.to === relayId && edgeVal.kind === 'spawn') {
+          g.edges.delete(edgeKey);
+        }
+      }
+      const existingRelay = g.nodes.get(relayId);
+      const relayCol = Math.max(existingRelay?.col ?? 0, (toolNode?.col ?? getMaxGraphCol()) + 1);
+      const rEnergy = Number(d.relayEnergy ?? existingRelay?.energy ?? event.energy ?? 0);
       const relayNode = ensureNode(relayId, {
         kind: 'thought',
-        status: 'queued',
-        label: relayId,
-        subtitle: `接力 ${d.toolName ?? ''}`,
-        focusPrompt: '',
+        status: existingRelay?.status ?? 'queued',
+        label: existingRelay?.label ?? relayId,
+        subtitle: existingRelay?.subtitle || `接力 ${d.toolName ?? ''}`,
+        focusPrompt: existingRelay?.focusPrompt || '',
         parentId: originId,
-        baseEpoch: Number(d.relayEpoch ?? event.epoch),
+        baseEpoch: Number(d.relayEpoch ?? existingRelay?.baseEpoch ?? event.epoch),
         epoch: event.epoch,
-        energy: Number(d.relayEnergy ?? event.energy ?? 0),
-        initialEnergy: Number(d.relayEnergy ?? event.energy ?? 0),
+        energy: rEnergy,
+        initialEnergy: rEnergy,
         isResonance: false,
         col: relayCol,
       });
       relayNode.traces.push(event);
 
       if (toolNodeId) {
+        const rStr = state.isUnlimitedEnergy ? '∞' : (d.relayEnergy ?? rEnergy);
         addEdge(
           toolNodeId,
           relayId,
           d.dedupMode ? 'dedup' : 'tool',
-          `${d.dedupMode ? '复用' : '接力'} E=${d.relayEnergy ?? ''}`
+          `${d.dedupMode ? '复用' : '接力'} E=${rStr}`
         );
       }
     } else if (originId) {
@@ -2167,8 +2133,6 @@ function buildNodeSvg(node) {
       classes.push('thought-evicted');
     } else if (node.status === 'stopped' || node.wasStopped) {
       classes.push('thought-dead', 'thought-stopped');
-    } else if (node.status === 'dead' && node.isArchived) {
-      classes.push('thought-dead', 'thought-archived');
     } else {
       classes.push(node.status === 'dead' ? 'thought-dead' : 'thought-running');
     }
@@ -2242,10 +2206,9 @@ function buildNodeSvg(node) {
 
     // Top-right badge (Epoch / Energy / Spinner)
     if (node.kind === 'thought') {
-      const stepTag = `S${node.stepsExecuted ?? node.step ?? 1}`;
       const eBadge = state.isUnlimitedEnergy ? '∞' : (node.initialEnergy ?? node.energy ?? 0);
       const ep = node.observedEpoch ?? node.baseEpoch ?? node.epoch ?? 1;
-      const metaText = state.isUnlimitedEnergy ? `${stepTag} · E${ep}` : `${stepTag} · E=${eBadge}`;
+      const metaText = `E=${eBadge} · E${ep}`;
       const meta = svgEl('text', {
         x: node.w - 10,
         y: 19,
@@ -2283,92 +2246,53 @@ function buildNodeSvg(node) {
     if (node.kind === 'thought') {
       if (node.status === 'evicted') {
         foot.setAttribute('fill', '#a78bfa');
-        foot.textContent = `⊘ 僵尸淘汰 (滞后 ${node.evictedLag ?? 2}E)`;
-      } else if (node.status === 'stopped') {
+        foot.textContent = `⊘ 过时淘汰 (滞后 ${node.evictedLag ?? 2}E)`;
+      } else if (node.wasKilled) {
+        foot.setAttribute('fill', '#fda4af');
+        foot.textContent = '✕ 已定点拍死';
+      } else if (node.status === 'stopped' || node.wasStopped) {
         foot.setAttribute('fill', '#fbbf24');
-        foot.textContent = '⏹ 已取消（手动掐断）';
-      } else if (node.wasStopped) {
-        foot.setAttribute('fill', '#fbbf24');
-        foot.textContent = `⏹ 已手动掐断 (S${node.step ?? 1})`;
+        foot.textContent = '⏹ 已手动掐断';
       } else if (node.hasError) {
         foot.setAttribute('fill', '#fb7185');
         foot.textContent = `⚠ 故障隔离 (${node.durationMs ?? 0}ms)`;
       } else if (node.status === 'dead') {
-        const stepsDone = node.stepsExecuted ?? node.step ?? 1;
-        const gcCount = node.scratchpadClearedMessages ?? 0;
-        if (node.isArchived) {
-          foot.setAttribute('fill', '#a5b4fc');
-          if (node.pendingJoinRemaining?.length > 0) {
-            foot.textContent = `📦 已释放 · 待汇聚[${node.pendingJoinRemaining.join(',')}]`;
-          } else {
-            foot.textContent = `📦 快照可Fork (${stepsDone}步 · ${gcCount}条)`;
-          }
-        } else {
-          foot.setAttribute('fill', '#94a3b8');
-          foot.textContent = node.archiveEvicted
-            ? `${stepsDone}步完结 · 快照LRU淘汰`
-            : `${stepsDone}步完结 · 草稿GC(${gcCount}条)`;
-        }
+        const gcCount = node.scratchpadClearedMessages ?? 1;
+        foot.setAttribute('fill', '#94a3b8');
+        foot.textContent = `1跳即焚 · 草稿GC(${gcCount}条)`;
+      } else if (node.status === 'queued') {
+        foot.setAttribute('fill', '#93c5fd');
+        foot.textContent = '◌ 队列待唤醒…';
       } else {
         foot.setAttribute('fill', node.isResonance ? '#d8b4fe' : '#22d3ee');
-        foot.textContent = node.isResonance
-          ? `✦ 联想唤醒 Step ${node.step ?? 1}…`
-          : `● Step ${node.step ?? 1}/${node.maxSteps ?? 12} 推理中…`;
+        foot.textContent = node.isResonance ? '✦ 联想唤醒推理中…' : '● 一步即焚推理中…';
       }
     } else if (node.kind === 'tool') {
       if (node.status === 'stopped') {
         foot.setAttribute('fill', '#fbbf24');
-        foot.textContent = `⏹ ${node.effect} 已手动掐断`;
+        foot.textContent = `⏹ ${node.effect} 已取消接力`;
       } else {
         foot.setAttribute('fill', node.status === 'running' ? '#fbbf24' : '#86efac');
         foot.textContent =
           node.status === 'running'
-            ? `⏳ ${node.effect} 执行中`
-            : `✓ ${node.effect} 已写入 ${node.boardEntryId ?? ''}`;
+            ? `⏳ ${node.effect} 异步IO中(0槽位)`
+            : `✓ ${node.effect} 写入 ${node.boardEntryId ?? ''} 并接力`;
       }
     } else if (node.kind === 'tool_blocked') {
       foot.setAttribute('fill', '#fb7185');
       foot.textContent = node.reviewThoughtId
-        ? `拦截降级 → ${node.reviewThoughtId}`
-        : `步间拦截 · 热转向 E${node.currentEpoch ?? ''}`;
+        ? `拦截转复核 → ${node.reviewThoughtId}`
+        : `过时写拦截 · E${node.currentEpoch ?? ''}`;
     } else if (node.kind === 'impulse') {
       foot.setAttribute('fill', '#fde68a');
       foot.textContent = state.isUnlimitedEnergy
-        ? '乐观并发插话 (E=∞)'
-        : `乐观并发插话 (+E=${node.energy ?? 0})`;
+        ? '全双工插话 (E=∞)'
+        : `全双工插话 (+E=${node.energy ?? 0})`;
     } else if (node.kind === 'resonance_anchor') {
       foot.setAttribute('fill', '#e9d5ff');
       foot.textContent = '跨分支证据集齐触发';
     }
     g.appendChild(foot);
-
-    // Corner badge for Archived Snapshot / Fork Count on Thought nodes
-    if (node.kind === 'thought' && node.status === 'dead' && (node.isArchived || (node.forkCount ?? 0) > 0)) {
-      const hasForked = (node.forkCount ?? 0) > 0;
-      const badgeLabel = hasForked ? `🧬 已Fork×${node.forkCount}` : '📦 快照';
-      const badgeW = hasForked ? 74 : 54;
-      g.appendChild(
-        svgEl('rect', {
-          x: node.w - badgeW + 4,
-          y: -11,
-          width: badgeW,
-          height: 17,
-          class: 'node-badge-bg',
-          fill: hasForked ? '#4c1d95' : '#1e1b4b',
-          stroke: hasForked ? '#c084fc' : '#818cf8',
-          'stroke-width': '1',
-        })
-      );
-      const bt = svgEl('text', {
-        x: node.w - badgeW / 2 + 4,
-        y: 1,
-        'text-anchor': 'middle',
-        class: 'node-badge-text',
-        fill: '#f3e8ff',
-      });
-      bt.textContent = badgeLabel;
-      g.appendChild(bt);
-    }
 
     // Corner badge for Single-Flight Dedup on Tool nodes
     if (node.kind === 'tool' && (node.dedupCount ?? 0) > 0) {
@@ -2538,57 +2462,43 @@ function renderInspector(nodeId) {
   el.inspectorBadge.textContent = node.kind.toUpperCase();
   el.inspectorTitle.textContent = `${node.label} · ${node.subtitle || ''}`;
 
+  const killTargetId = getKillTargetForNode(node);
+  if (el.btnKillNode) {
+    if (killTargetId) {
+      el.btnKillNode.classList.remove('hidden');
+      el.btnKillNode.setAttribute('data-kill-thought', killTargetId);
+      el.btnKillNode.textContent = node.kind === 'tool' ? `✕ 取消接力 (${killTargetId})` : `✕ 拍死 ${killTargetId}`;
+    } else {
+      el.btnKillNode.classList.add('hidden');
+      el.btnKillNode.removeAttribute('data-kill-thought');
+    }
+  }
+
   let leftHtml = '';
   if (node.kind === 'thought') {
-    const statusLabel =
-      node.status === 'stopped'
-        ? '已取消（手动掐断）'
-        : node.wasStopped
-          ? `已手动掐断 (Step ${node.step ?? 1})`
-          : node.status === 'dead'
-            ? node.isArchived
-              ? `📦 已释放 · 快照可Fork (${node.stepsExecuted ?? node.step ?? 1} 步 · ${node.contextChars ?? 0} chars)`
-              : `已完结 (${node.stepsExecuted ?? node.step ?? 1} 步 · 草稿已 GC ${node.scratchpadClearedMessages ?? 0} 条)`
-            : `运行中 (Step ${node.step ?? 1}/${node.maxSteps ?? 12})`;
+    const statusLabel = node.wasKilled
+      ? '✕ 已定点拍死'
+      : node.status === 'stopped' || node.wasStopped
+        ? '⏹ 已手动掐断'
+        : node.status === 'dead'
+          ? `1跳即焚完结 (${node.durationMs ?? 0}ms · 草稿已 GC ${node.scratchpadClearedMessages ?? 1} 条)`
+          : node.status === 'queued'
+            ? '队列待唤醒 (一步即焚)'
+            : '一步即焚推理中…';
     const energyFlow = state.isUnlimitedEnergy
-      ? '∞ 无限能量模式（无思考扣费与预算上限）'
+      ? '∞ 无限能量沙盒（无思考扣费与预算上限）'
       : node.status === 'dead'
-        ? `E_in=${node.initialEnergy ?? 0} → C_think(${node.thinkCost ?? 10}/步) → E_rem=${node.remainingEnergy ?? 0}`
-        : `当前能量 E=${node.energy ?? 0}（推理中）`;
-    const forkReasonMap = {
-      join_completed: '子分支汇聚续接 (join_completed)',
-      user_continuation: '静默多轮续接 (user_continuation)',
-      explicit_fork: '显式共享前缀分叉 (explicit_fork)',
-      self_fork: '主动自Fork重置步数 (self_fork)',
-      step_limit_relay: '步数上限接力 (step_limit_relay)',
-    };
-    const lineageParts = [];
-    if (node.forkedFromId) {
-      const rLabel = forkReasonMap[node.forkReason] || node.forkReason || 'fork';
-      const modeDesc = node.compacted
-        ? '黑板压缩换血'
-        : `继承 ${node.inheritedMessages ?? 0} 条冻结前缀`;
-      lineageParts.push(`Fork 自 ${node.forkedFromId} · ${rLabel} (${modeDesc})`);
-    }
-    if (node.joinFibers?.length) {
-      lineageParts.push(`汇聚合约 joinFibers=[${node.joinFibers.join(', ')}]`);
-    }
-    if ((node.forkCount ?? 0) > 0) {
-      lineageParts.push(`已被 Fork ${node.forkCount} 次`);
-    }
-    const lineageInfo = lineageParts.length
-      ? `<div class="inspector-kv"><span>快照/Fork 血统: <strong>${escapeHtml(lineageParts.join(' · '))}</strong></span></div>`
-      : '';
+        ? `E_in=${node.initialEnergy ?? 0} − C_think(${node.thinkCost ?? 10}) → E_rem=${node.remainingEnergy ?? 0} (已分配=${node.allocatedEnergy ?? 0})`
+        : `当前携带能量 E=${node.energy ?? 0}`;
     leftHtml = `
       <div class="inspector-kv">
         <span>状态: <strong>${statusLabel}</strong></span>
-        ${node.role ? `<span>角色: <strong>${escapeHtml(node.role)}</strong></span>` : ''}
+        ${node.role ? `<span>标签: <strong>${escapeHtml(node.role)}</strong></span>` : ''}
         <span>Epoch: <strong>E${node.observedEpoch ?? node.baseEpoch ?? 1}</strong></span>
-        <span>parent: <strong>${escapeHtml(node.parentId ?? 'root')}</strong></span>
+        <span>因果前驱: <strong>${escapeHtml(node.parentId ?? 'external_stimulus')}</strong></span>
       </div>
-      ${lineageInfo}
       <div class="inspector-kv">
-        <span>能量收支: <strong>${escapeHtml(energyFlow)}</strong></span>
+        <span>热力学收支: <strong>${escapeHtml(energyFlow)}</strong></span>
       </div>
       ${
         node.reasoningText
@@ -2793,7 +2703,7 @@ function renderWorkspaceDocs() {
     }
     if (el.btnCopyDoc) el.btnCopyDoc.disabled = true;
     el.docsScroll.innerHTML =
-      '<div class="mini-empty">暂无虚拟画布文档。在 Live 模式开启「沙箱工具」后，Fiber 调用 <code>write_workspace_doc</code> 产出的架构方案、调研报告或草稿将实时在此渲染（中途插话可触发 <code>Epoch</code> 过时写护栏拦截）。</div>';
+      '<div class="mini-empty">暂无虚拟画布文档。在 Live 模式开启「沙箱工具」后，平权念头调用 <code>write_workspace_doc</code> / <code>delete_workspace_doc</code> 产出的长篇章节、架构方案或草稿将实时在此渲染（上限 256 篇，中途插话可触发 <code>Epoch</code> 过时写护栏拦截）。</div>';
     return;
   }
 
@@ -2859,7 +2769,7 @@ function tickBlackboardSalienceBars() {
 function matchesTraceFilter(event, filterValue) {
   if (filterValue === 'ALL') return true;
   if (filterValue === 'THOUGHT') {
-    return event.type.startsWith('THOUGHT_') || event.type.startsWith('FIBER_');
+    return event.type.startsWith('THOUGHT_');
   }
   if (filterValue === 'TOOL') return event.type.startsWith('TOOL_');
   if (filterValue === 'BOARD') return event.type.startsWith('BOARD_');
@@ -2868,8 +2778,7 @@ function matchesTraceFilter(event, filterValue) {
       event.type === 'EPOCH_BUMP' ||
       event.type === 'IMPULSE_DEDUP' ||
       event.type === 'RESONANCE_FIRE' ||
-      event.type === 'FIBER_FORK' ||
-      event.type === 'FIBER_ARCHIVE_EVICT' ||
+      event.type === 'THOUGHT_KILL' ||
       event.type === 'ENGINE_STOPPED'
     );
   }
@@ -3025,7 +2934,7 @@ function startNewSession(promptText) {
     unlimitedEnergy: isUnlimited,
     ...(isUnlimited
       ? {}
-      : { energy: state.mode === 'live' && typeof state.liveBudget === 'number' ? state.liveBudget : 100 }),
+      : { energy: state.mode === 'live' && typeof state.liveBudget === 'number' ? state.liveBudget : 120 }),
     timeScale: state.timeScale,
   });
 }
@@ -3184,12 +3093,12 @@ function bindUiEvents() {
     const raw = el.budgetSelect.value;
     if (raw === 'unlimited') {
       state.liveBudget = 'unlimited';
-      showToast('Live 已设为 ∞ 无限能量模式（零心智负担直跑到底，运转中随时可点 ⏹ 掐断）', 2400);
+      showToast('Live 已设为 ∞ 无限能量沙盒（运转中仍可定点拍死单个念头或点 ⏹ 掐断全网）', 2400);
       return;
     }
     const val = Number(raw);
-    state.liveBudget = Number.isFinite(val) && val >= 50 ? val : 100;
-    showToast(`Live 单轮任务预算已设为 ${state.liveBudget}（约 ${Math.floor(state.liveBudget / 10)} 步串行接力）`, 2200);
+    state.liveBudget = Number.isFinite(val) && val >= 50 ? val : 400;
+    showToast(`Live 热力学初始能量已设为 ${state.liveBudget}（约支撑 ${Math.floor(state.liveBudget / 10)} 跳单线接力）`, 2400);
   });
 
   el.scenarioSelect.addEventListener('change', () => {
@@ -3306,8 +3215,42 @@ function bindUiEvents() {
 
   el.btnCloseInspector.addEventListener('click', () => {
     el.nodeInspector.classList.add('collapsed');
+    el.btnKillNode?.classList.add('hidden');
     state.selectedNodeId = null;
     scheduleDagRender();
+  });
+
+  el.btnKillNode?.addEventListener('click', () => {
+    const targetId = el.btnKillNode.getAttribute('data-kill-thought');
+    if (targetId) killThoughtById(targetId);
+  });
+
+  el.thoughtRipples?.addEventListener('click', (ev) => {
+    const target = ev.target;
+    if (!(target instanceof HTMLElement)) return;
+    const killBtn = target.closest('[data-kill-thought]');
+    if (killBtn) {
+      ev.stopPropagation();
+      const tid = killBtn.getAttribute('data-kill-thought');
+      if (tid) killThoughtById(tid);
+      return;
+    }
+    const chip = target.closest('[data-select-node]');
+    if (chip) {
+      const nid = chip.getAttribute('data-select-node');
+      if (nid && state.graph.nodes.has(nid)) selectNode(nid);
+    }
+  });
+
+  el.chatStream?.addEventListener('click', (ev) => {
+    const target = ev.target;
+    if (!(target instanceof HTMLElement)) return;
+    const killBtn = target.closest('[data-kill-thought]');
+    if (killBtn) {
+      ev.stopPropagation();
+      const tid = killBtn.getAttribute('data-kill-thought');
+      if (tid) killThoughtById(tid);
+    }
   });
 
   // Right column tabs
