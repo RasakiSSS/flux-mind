@@ -794,12 +794,44 @@ function applySnapshot(snapshot) {
     renderChatStream();
   }
 
+  reconcileGraphWithSnapshot(snapshot);
   renderThoughtRipples();
   if (state.selectedNodeId) renderInspector(state.selectedNodeId);
 
   // Render Blackboard & Virtual Workspace Canvas
   renderBlackboard();
   renderWorkspaceDocs();
+}
+
+function reconcileGraphWithSnapshot(snapshot) {
+  if (!snapshot || !state.graph.nodes.size) return;
+  const liveActiveIds = new Set((snapshot.activeThoughts || []).map((p) => p.id));
+  const liveQueuedIds = new Set((snapshot.queuedThoughts || []).map((p) => p.id));
+  const liveToolDispatches = new Set((snapshot.inFlightTools || []).map((t) => t.dispatchId));
+  const snapTs = Number(snapshot.timestamp ?? 0);
+  let changed = false;
+
+  for (const node of state.graph.nodes.values()) {
+    const lastTraceTs = node.traces?.length ? Number(node.traces[node.traces.length - 1].timestamp ?? 0) : 0;
+    const isCoveredBySnapshot = Boolean(snapshot.isQuiescent) || (snapTs > 0 && lastTraceTs > 0 && snapTs > lastTraceTs);
+    if (!isCoveredBySnapshot) continue;
+
+    if (node.kind === 'tool' && node.status === 'running') {
+      if (!node.dispatchId || !liveToolDispatches.has(node.dispatchId)) {
+        node.status = snapshot.isStopped ? 'stopped' : 'done';
+        changed = true;
+      }
+    } else if (node.kind === 'thought' && (node.status === 'running' || node.status === 'queued')) {
+      if (!liveActiveIds.has(node.id) && !liveQueuedIds.has(node.id)) {
+        node.status = snapshot.isStopped ? 'stopped' : 'dead';
+        changed = true;
+      }
+    }
+  }
+
+  if (changed) {
+    scheduleDagRender();
+  }
 }
 
 function updateSendButtonAppearance() {
@@ -1234,7 +1266,17 @@ function renderChatStream() {
 
 // ==================== Trace Ingestion & Incremental DAG ====================
 function ingestTraceEvent(event, deferRender = false) {
-  const dedupKey = `${event.timestamp}_${event.elapsedMs}_${event.type}_${event.thoughtId ?? ''}_${event.summary}`;
+  const d = event.data || {};
+  const discriminator = [
+    d.dispatchId ?? '',
+    d.entryId ?? '',
+    d.childId ?? '',
+    d.surfaceId ?? '',
+    d.ruleId ?? '',
+    d.target ?? '',
+    d.supersededBy ?? '',
+  ].join('|');
+  const dedupKey = `${event.timestamp}_${event.elapsedMs}_${event.type}_${event.thoughtId ?? ''}_${discriminator}_${event.summary}`;
   if (state.seenTraceKeys.has(dedupKey)) return;
   state.seenTraceKeys.add(dedupKey);
   state.traces.push(event);

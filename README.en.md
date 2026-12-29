@@ -1,6 +1,6 @@
 # flux-mind
 
-[![Version](https://img.shields.io/badge/version-3.0.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-202%2F202_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
+[![Version](https://img.shields.io/badge/version-3.0.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-221%2F221_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
 
 [简体中文](./README.md) | **English**
 
@@ -17,6 +17,7 @@
 1. **Single-Step Peer Nodes**
    - Every node runs a single stateless model call (`[system, user] -> [assistant]`) and immediately releases its concurrency slot and local message buffer. There is no coordinator/worker hierarchy: any node can update `plan_anchor`, `spawn` follow-up nodes, invoke external tools, or emit output via `surface`.
    - The kernel exposes 3 syscalls: `write_board`, `spawn`, and `surface`.
+   - Supports per-thought physical constraints (`ThoughtConstraints`: `allowSurface`, `allowedTools`, `maxSliceEntries`, and `maxTokens` with monotonic narrowing and runtime enforcement), same-epoch fan-out (`engine.spawnThought`), and per-thought heterogeneous routing (`resolveProvider(packet)` to route atomic probes and final synthesis to different models or budgets).
 2. **Asynchronous Tool Relays (`Tool-as-Relay`)**
    - Registered tools are exposed as native `tool_calls` (non-invasively augmented with optional `onResultFocus`, stripped before `tool.execute`).
    - A node exits and frees its slot as soon as it submits tool calls (`0` active node slots held during async I/O). Once `ToolRunner` (with single-flight read deduplication and TTL caching) finishes the batch and writes `tool_result` entries to the blackboard, it automatically enqueues a successor node carrying those results.
@@ -77,7 +78,7 @@ Open `http://localhost:3210/`:
 npm test
 ```
 
-Compiles `dist/`, runs strict TypeScript typechecking, checks `public/app.js` syntax, and runs `demo:mock` (16/16) plus the offline unit test suite (186/186) — **202/202 checks** with zero network calls.
+Compiles `dist/`, runs strict TypeScript typechecking, checks `public/app.js` syntax, and runs `demo:mock` (16/16) plus the offline unit test suite (205/205) — **221/221 checks** with zero network calls.
 
 ---
 

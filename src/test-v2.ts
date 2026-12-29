@@ -10,7 +10,7 @@ import { InMemoryWorkspace, ToolRegistry, createLiveDemoTools } from './tools.js
 import { OpenAICompatProvider, OpenAIResponsesProvider, AnthropicMessagesProvider, GeminiProvider, createLLMProvider } from './llm.js';
 import { createFluxServer } from './server.js';
 import type { FiberStreamEvent, LLMStreamDelta, ContentPart, LLMInferInput, LLMInferOutput,
-  LLMToolCall, SpawnPriority, UserInputOptions, TraceEventType, WsServerMessage } from './types.js';
+  LLMProvider, LLMToolCall, SpawnPriority, UserInputOptions, TraceEventType, WsServerMessage } from './types.js';
 
 let checks = 0;
 function check(label: string, condition: unknown) {
@@ -246,18 +246,100 @@ for (const call of [write('plan_anchor', 'plan'), surface('stage', 'milestone'),
 let writes = 0;
 tools.register({ name: 'mutate', effect: 'write', description: '', parametersSchema: { properties: {} },
   async execute() { writes++; return 'changed'; } });
+const restricted = { allowSurface: false, allowedTools: ['lookup'], maxSliceEntries: 2, maxTokens: 256 };
+const limited = scenario(({ packet }) => {
+  if (packet.incomingRelay) return [surface('relay'), action('mutate')];
+  if (packet.parentId) return 'implicit child answer';
+  return [write('fact', 'one'), write('fact', 'two'), surface('explicit'), action('mutate'),
+    action('spawn', { focusPrompt: 'child', constraints: { allowSurface: true, allowedTools: ['mutate'] } }),
+    action('lookup', { key: 'allowed' })];
+}, { constraints: restricted }, { tools });
+const limitedState = await limited.finish();
+check('spawn and relay inherit limits', limited.inputs.length === 3 &&
+  limited.inputs.some(i => i.packet.incomingRelay) && limited.inputs.some(i => i.packet.focusPrompt === 'child'));
+for (const input of limited.inputs) {
+  assert.deepEqual(input.packet.constraints, restricted);
+  check('physical tool and inference limits', input.tools.map(t => t.name).join() === 'write_board,spawn,lookup' &&
+    input.maxTokens === 256 && envelope(input).blackboard.length <= 2);
+}
+const denied = events(limited.engine, 'SURFACE_BLOCKED');
+check('explicit and implicit answers blocked', denied.length === 3 &&
+  denied.every(e => e.data?.reason === 'surface_disallowed') && !limitedState.surfaces.passed.length);
+check('unauthorized calls never dispatched', writes === 0 && events(limited.engine, 'TOOL_DISPATCH').length === 1);
+
+const verified: string[] = [];
+const synthesized: LLMInferInput[] = [];
+const smallProvider: LLMProvider = { name: 'small', async inferStep({ packet }) {
+  verified.push(packet.focusPrompt);
+  return { content: '', toolCalls: [write('fact', packet.focusPrompt)] };
+} };
+const strongProvider: LLMProvider = { name: 'strong', async inferStep(input) {
+  synthesized.push(input);
+  return { content: '', toolCalls: [action('lookup'), surface('confirmed')] };
+} };
+const fanout = new FluxEngine({ quiet: true, traceFilePath: null, tools, provider: smallProvider,
+  resolveProvider: p => p.role === 'synthesizer' ? strongProvider : smallProvider,
+  resonanceRules: [{
+    id: 'join', name: 'join', description: 'combine evidence', role: 'synthesizer',
+    match: (entries, latest) => latest.type === 'fact' && entries.filter(e => e.type === 'fact').length === 2,
+    cooldownMs: 1000, triggerEnergy: 50, focusPrompt: 'combine', contextTags: [],
+    constraints: { allowSurface: true, allowedTools: [] },
+  }],
+});
+const worker = { allowSurface: false, allowedTools: ['lookup'] };
+const fanoutRoot = fanout.startIntent('check A', { constraints: worker });
+const branch = fanout.spawnThought({ focusPrompt: 'check B', role: 'verifier', priority: 'high',
+  depth: 'quick', constraints: worker });
+check('same epoch and root', branch?.rootIntentId === fanoutRoot && branch.baseEpoch === 1 &&
+  branch.energy === 30 && branch.priority === 'high' && verified.join() === 'check A,check B');
+await fanout.waitForQuiescence(2000);
+const joined = fanout.getSnapshot();
+check('convergence can only use system calls', synthesized.length === 1 &&
+  synthesized[0]!.tools.map(t => t.name).join() === 'write_board,surface,spawn' && !events(fanout, 'TOOL_DISPATCH').length);
+check('single epoch convergence', joined.epoch === 1 && joined.surfaces.passed.length === 1 &&
+  joined.surfaces.passed[0]?.message === 'confirmed');
+const starts = events(fanout, 'THOUGHT_START');
+check('per-node providers traced', starts.map(e => e.data?.provider).join() === 'small,small,strong');
+assert.deepEqual(starts[1]?.data?.constraints, worker);
+
+const directInputs: LLMInferInput[] = [];
+const direct = new FluxEngine({ quiet: true, traceFilePath: null, maxSessionEnergy: 30,
+  resolveProvider: () => null, provider: { name: 'fallback', async inferStep(input) {
+    directInputs.push(input);
+    return { content: '', toolCalls: [] };
+  } },
+});
+check('empty spawn ignored', direct.spawnThought({ focusPrompt: ' ' }) === null);
+const initial = direct.spawnThought({ focusPrompt: '', parts: [imagePart], depth: 'quick',
+  constraints: { allowedTools: [' lookup ', '', 'lookup'], maxTokens: 128.9, maxSliceEntries: Infinity } });
+await direct.waitForQuiescence(2000);
+check('attachment starts root with fallback provider', initial?.baseEpoch === 1 &&
+  initial.rootIntentId === direct.getSnapshot().rootIntentId && Array.isArray(directInputs[0]?.messages[0]?.content));
+assert.deepEqual(directInputs[0]?.packet.constraints, { allowedTools: ['lookup'], maxTokens: 128 });
+check('same epoch spawn respects session budget', direct.spawnThought({ focusPrompt: 'over budget' }) === null &&
+  events(direct, 'ENERGY_DROP').length === 1);
+
 const pivot = deferred<LLMToolCall[]>();
-const stale = scenario(i => i.packet.id === 'T1' ? pivot.promise : [], 100, { tools });
-stale.engine.injectUserInput('new instructions');
+const stale = scenario(i => i.packet.id === 'T1' ? pivot.promise : [],
+  { constraints: { maxTokens: 400, maxSliceEntries: 2 } }, { tools });
+stale.engine.injectUserInput('new instructions', { constraints: restricted });
 pivot.resolve([write('fact', 'evidence'), write('plan_anchor', 'obsolete'), write('steering_summary', 'obsolete'),
-  surface('obsolete'), spawn('fresh'), action('mutate'), action('lookup', { key: 'safe' })]);
+  surface('obsolete'), spawn('fresh'), action('mutate'), action('lookup', { key: huge })]);
 const fresh = await stale.finish();
+const staleRelay = stale.inputs.find(i => i.packet.incomingRelay)!;
+const relaySlice = envelope(staleRelay).blackboard;
+check('two regular entries plus the full pinned relay result', relaySlice.length === 3 &&
+  relaySlice[0].type === 'root_intent' && relaySlice[1].type === 'user_impulse' &&
+  relaySlice[2].type === 'tool_result' && relaySlice[2].id === staleRelay.packet.pinnedEntryIds?.[0] &&
+  relaySlice[2].content === huge);
 check('default impulse grant', stale.inputs[1]?.packet.energy === 200);
 check('old fact allowed', fresh.blackboard.activeEntries.some(e => e.content === 'evidence' && e.epoch === 1));
 check('control rejected', events(stale.engine, 'BOARD_BLOCKED_STALE_CONTROL').length === 2);
 check('surface rejected', fresh.surfaces.blocked[0]?.reason === 'stale_epoch');
 check('write never executed', writes === 0 && events(stale.engine, 'TOOL_BLOCKED_STALE_WRITE').length === 1);
 const review = stale.inputs.find(i => i.packet.role === 'review')!.packet;
+check('review inherits its origin and impulse has separate limits', review.constraints?.maxTokens === 400 &&
+  stale.inputs[1]?.maxTokens === 256);
 check('spawn, relay and review split equally', stale.inputs.slice(2).map(i => i.packet.energy).join() === '30,30,30' &&
   fresh.energyLedger.totalEnergyInjected === 300);
 const death = events(stale.engine, 'THOUGHT_DIE').find(e => e.thoughtId === 'T1')?.data;
@@ -535,6 +617,19 @@ function followUp(result: LLMInferOutput): LLMInferInput {
     { role: 'user', content: [imagePart] }] };
 }
 const chatEvent = (delta: unknown) => ({ choices: [{ delta }] });
+function interruptedChat(mode: 'terminated' | 'idle', ...events: unknown[]) {
+  const data = events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('');
+  return new Response(new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(Buffer.from(data)); },
+    pull(controller) {
+      if (mode === 'terminated') {
+        controller.error(new TypeError('terminated', {
+          cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }),
+        }));
+      }
+    },
+  }, { highWaterMark: 0 }), { headers: { 'Content-Type': 'text/event-stream' } });
+}
 const chatReply = eventsReply(chatEvent({ reasoning_content: '思考' }), chatEvent({ content: 'intro' }),
   chatEvent({ tool_calls: [{ index: 0, id: 'c1', function: { name: 'surface', arguments: '{"message":"hi\\u4' } }] }),
   chatEvent({ tool_calls: [{ index: 0, function: { arguments: 'e16\\n\\"ok\\""}' } },
@@ -553,6 +648,36 @@ try {
     req.body.stream && req.body.reasoning_effort === 'high' && !('temperature' in req.body) &&
     first.reasoning === '思考' && first.content === 'intro' && first.toolCalls[0]?.args.message === message &&
     deltas.filter(d => d.toolName === 'surface').length === 2);
+
+  const thinking = chatEvent({ reasoning_content: 'why' });
+  deltas.length = 0;
+  const beforeRetry = captured.length;
+  reply = () => captured.length === beforeRetry + 1
+    ? interruptedChat('terminated', thinking, chatEvent({ tool_calls: [
+        { index: 0, id: 'doc', function: { name: 'write_workspace_doc', arguments: '{"content":"' } },
+      ] }))
+    : eventsReply(chatEvent({ content: 'recovered' }))();
+  const recovered = await chat.inferStep(sample);
+  check('terminated retries after reasoning and internal tool arguments with a fresh decoder',
+    captured.length === beforeRetry + 2 && deltas.map(d => d.kind).join() === 'reasoning,tool_args,text' &&
+    deltas[1]?.toolName === 'write_workspace_doc' && recovered.content === 'recovered' &&
+    !recovered.reasoning && recovered.toolCalls.length === 0);
+
+  const beforeText = captured.length;
+  reply = () => interruptedChat('terminated', chatEvent({ content: 'hello' }));
+  await assert.rejects(chat.inferStep(sample), (err: unknown) =>
+    err instanceof Error && err.name === 'TypeError' && err.cause instanceof Error &&
+    err.cause.message === 'other side closed' && ['terminated', 'cause=UND_ERR_SOCKET: other side closed',
+      'textChars=5', 'sseEvents=1', 'protocol=openai-chat'].every(field => err.message.includes(field)));
+  check('terminated after visible text reports diagnostics without retry', captured.length === beforeText + 1);
+
+  const beforeIdle = captured.length;
+  reply = () => interruptedChat('idle', thinking);
+  const idleChat = new OpenAICompatProvider({ ...options, timeoutMs: 30, timeoutRetries: 0 });
+  await assert.rejects(idleChat.inferStep(sample), (err: unknown) =>
+    err instanceof Error && err.name === 'TimeoutError' &&
+    ['sseEvents=1', 'reasoningChars=3', 'protocol=openai-chat'].every(field => err.message.includes(field)));
+  check('idle timeout reports the consumed reasoning event', captured.length === beforeIdle + 1);
 
   const responses = new OpenAIResponsesProvider({ ...options, reasoningEffort: 'medium' });
   const item = { type: 'function_call', id: 'item', call_id: 'call', name: 'surface' };
@@ -630,18 +755,22 @@ try {
     follow.body.contents[2].parts[2].inlineData.data === 'AAAA' && g3.content === 'next');
 
   const offBodies: Record<string, any>[] = [];
+  const cappedInput = { ...sample, maxTokens: 321 };
   reply = jsonReply({ choices: [{ message: { content: 'ok' } }] });
-  await new OpenAICompatProvider({ ...options, reasoningEffort: 'off' }).inferStep(sample);
+  await new OpenAICompatProvider({ ...options, reasoningEffort: 'off' }).inferStep(cappedInput);
   offBodies.push(lastRequest().body);
   reply = jsonReply({ output: [], output_text: 'ok' });
-  await new OpenAIResponsesProvider({ ...options, reasoningEffort: 'off' }).inferStep(sample);
+  await new OpenAIResponsesProvider({ ...options, reasoningEffort: 'off' }).inferStep(cappedInput);
   offBodies.push(lastRequest().body);
   reply = jsonReply({ content: [{ type: 'text', text: 'ok' }] });
-  await new AnthropicMessagesProvider({ ...options, reasoningEffort: 'off' }).inferStep(sample);
+  await new AnthropicMessagesProvider({ ...options, reasoningEffort: 'off', maxTokens: 512 }).inferStep(cappedInput);
   offBodies.push(lastRequest().body);
   reply = jsonReply({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] });
-  await new GeminiProvider({ ...options, reasoningEffort: 'off' }).inferStep(sample);
+  await new GeminiProvider({ ...options, reasoningEffort: 'off' }).inferStep(cappedInput);
   offBodies.push(lastRequest().body);
+  check('per-step token limits across all four protocols', offBodies[0]!.max_tokens === 321 &&
+    offBodies[1]!.max_output_tokens === 321 && offBodies[2]!.max_tokens === 321 &&
+    offBodies[3]!.generationConfig.maxOutputTokens === 321);
   check('off omits reasoning fields across all four protocols', !('reasoning_effort' in offBodies[0]!) && !('reasoning' in offBodies[1]!) &&
     !('thinking' in offBodies[2]!) && !('thinkingConfig' in offBodies[3]!.generationConfig));
 

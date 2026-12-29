@@ -7,7 +7,7 @@ export type { LiveDemoToolsOptions } from './tools.js';
 export { OpenAICompatProvider, OpenAIResponsesProvider, AnthropicMessagesProvider, GeminiProvider, createLLMProvider, resolveLLMConfigFromEnv, parseReasoningEffort, PRESET_REASONING_EFFORTS, MockScenarioProvider } from './llm.js';
 export { createFluxServer, loadDotEnv } from './server.js';
 export type * from './types.js';
-export type { AssetKind, AssetRef, ContentPart, ToolExecutionResult, UserInputOptions } from './types.js';
+export type { AssetKind, AssetRef, ContentPart, ToolExecutionResult, UserInputOptions, ThoughtConstraints, SpawnThoughtOptions } from './types.js';
 export type { SurfaceGateOptions } from './gate.js';
 export type * from './engine.js';
 export type * from './blackboard.js';

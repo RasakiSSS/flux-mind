@@ -42,7 +42,28 @@ export interface ToolExecutionResult {
 export type SpawnPriority = 'high' | 'normal' | 'low';
 export type DepthPreset = 'quick' | 'standard' | 'deep' | 'long';
 
+export interface ThoughtConstraints {
+  allowSurface?: boolean;
+  allowedTools?: string[];
+  maxSliceEntries?: number;
+  maxTokens?: number;
+}
+
+export interface SpawnThoughtOptions {
+  focusPrompt: string;
+  role?: string;
+  contextTags?: string[];
+  energy?: number;
+  depth?: DepthPreset;
+  priority?: SpawnPriority;
+  constraints?: ThoughtConstraints;
+  pinnedEntryIds?: string[];
+  parts?: ContentPart[];
+  assets?: AssetRef[];
+}
+
 export interface UserInputOptions {
+  constraints?: ThoughtConstraints;
   depth?: DepthPreset;
   energy?: number;
   parts?: ContentPart[];
@@ -101,6 +122,7 @@ export interface ActiveSiblingInfo {
 }
 
 export interface ThoughtPacket {
+  constraints?: ThoughtConstraints;
   priority?: SpawnPriority;
   id: string;
   role?: string;
@@ -191,6 +213,7 @@ export type ChatMessage =
   | { role: 'tool'; toolCallId: string; name: string; content: string };
 
 export interface LLMInferInput {
+  maxTokens?: number;
   packet: ThoughtPacket;
   step: number;
   maxSteps: number;
@@ -241,7 +264,7 @@ export interface SurfaceOutput {
   reasoning?: string;
 }
 
-export type SurfaceBlockReason = 'stale_epoch' | 'duplicate_window' | 'empty_message' | 'debounced_merged';
+export type SurfaceBlockReason = 'stale_epoch' | 'duplicate_window' | 'empty_message' | 'debounced_merged' | 'surface_disallowed';
 
 export interface SurfaceBlockedRecord {
   thoughtId: string;
@@ -259,6 +282,8 @@ export type SurfaceDecision =
   | { passed: false; record: SurfaceBlockedRecord };
 
 export interface ResonanceRule {
+  role?: string;
+  constraints?: ThoughtConstraints;
   id: string;
   name: string;
   description: string;

@@ -1,6 +1,6 @@
 # flux-mind
 
-[![Version](https://img.shields.io/badge/version-3.0.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-202%2F202_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
+[![Version](https://img.shields.io/badge/version-3.0.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-221%2F221_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
 
 **简体中文** | [English](./README.en.md)
 
@@ -17,6 +17,7 @@
 1. **无主从单步节点（Single-Step Peer Nodes）**
    - 每个节点仅执行 1 次无状态模型调用（`[system, user] -> [assistant]`），完成后立即释放并发槽位与本地上下文；不存在主代理与子代理的权限区分，所有节点均可读写计划锚点（`plan_anchor`）、派生后续节点（`spawn`）、调用外部工具或输出回复（`surface`）。
    - 内核仅内置 3 个系统调用：`write_board`、`spawn`、`surface`。
+   - 支持节点级物理能力约束（`ThoughtConstraints`：`allowSurface`、`allowedTools`、`maxSliceEntries`、`maxTokens` 单调收窄与运行时越权拦截）、同 `Epoch` 显式并行派生（`engine.spawnThought`），以及按节点异构模型路由（`resolveProvider(packet)`，可将原子查证与收敛拍板分别路由给不同模型与思考档位）。
 2. **异步工具接力（Tool-as-Relay）**
    - 外部工具以原生 `tool_calls` 暴露（自动附加可选参数 `onResultFocus`，执行前由内核剥离）。
    - 节点发起工具调用后立即退出并释放并发槽位，I/O 期间不占用活跃节点槽位；`ToolRunner`（内置只读单飞去重与短时缓存）完成该批工具并将 `tool_result` 写入黑板后，自动创建携带该结果的后继节点继续执行。
@@ -77,7 +78,7 @@ npm run server
 npm test
 ```
 
-串行执行 ESM SDK 构建（`dist/`）、TypeScript 严格类型检查、`public/app.js` 语法检查、`demo:mock` 示例校验（16/16）与离线单测集（186/186），共 **202/202 项检查**，无外网请求。
+串行执行 ESM SDK 构建（`dist/`）、TypeScript 严格类型检查、`public/app.js` 语法检查、`demo:mock` 示例校验（16/16）与离线单测集（205/205），共 **221/221 项检查**，无外网请求。
 
 ---
 

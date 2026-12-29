@@ -19,6 +19,9 @@ import type {
   SurfaceUrgency,
   StopEngineResult,
   ThoughtPacket,
+  ThoughtConstraints,
+  SpawnThoughtOptions,
+  SurfaceBlockedRecord,
   ToolEffect,
   TraceEvent,
   TraceEventType,
@@ -354,6 +357,7 @@ export class ToolRunner {
 
 export interface FluxEngineOptions {
   provider: LLMProvider;
+  resolveProvider?: (packet: ThoughtPacket) => LLMProvider | null | undefined;
   tools?: ToolRegistry;
   maxRelayDepth?: number;
   maxUnpinnedToolResultChars?: number;
@@ -483,6 +487,26 @@ function strings(value: unknown): string[] {
   return Array.isArray(value) ? [...new Set(value.map(str).filter(Boolean))] : [];
 }
 
+function narrowConstraints(parent?: ThoughtConstraints, requested?: ThoughtConstraints): ThoughtConstraints | undefined {
+  if (!parent && !requested) return undefined;
+  const result: ThoughtConstraints = {};
+  const surface = parent?.allowSurface === false ? false : requested?.allowSurface ?? parent?.allowSurface;
+  if (typeof surface === 'boolean') result.allowSurface = surface;
+  const inherited = parent?.allowedTools === undefined ? undefined : strings(parent.allowedTools);
+  const tools = requested?.allowedTools === undefined ? undefined : strings(requested.allowedTools);
+  if (inherited || tools) {
+    result.allowedTools = inherited && tools ? inherited.filter(name => tools.includes(name)) : inherited ?? tools;
+  }
+  for (const key of ['maxSliceEntries', 'maxTokens'] as const) {
+    for (const value of [parent?.[key], requested?.[key]]) {
+      if (value !== undefined && Number.isFinite(value) && value >= 1) {
+        result[key] = Math.min(result[key] ?? Infinity, Math.floor(value));
+      }
+    }
+  }
+  return Object.keys(result).length ? result : undefined;
+}
+
 const writable = ['plan_anchor', 'fact', 'hypothesis', 'decision', 'conclusion', 'steering_summary'];
 const string = { type: 'string' };
 const list = { type: 'array', items: string };
@@ -518,6 +542,8 @@ export class FluxEngine {
   readonly resonance: ResonanceEngine;
 
   private readonly provider: LLMProvider;
+  private readonly resolveProvider: FluxEngineOptions['resolveProvider'];
+  private readonly disallowedSurfaces: SurfaceBlockedRecord[] = [];
   private readonly tools: ToolRegistry;
   private readonly cThink: number;
   private readonly eMin: number;
@@ -594,6 +620,7 @@ export class FluxEngine {
 
   constructor(options: FluxEngineOptions) {
     this.provider = options.provider;
+    this.resolveProvider = options.resolveProvider;
     this.tools = options.tools ?? new ToolRegistry();
     this.maxRelayDepth = Math.max(4, Math.floor(options.maxRelayDepth ?? options.maxAutoRelays ?? 128));
     this.cThink = options.cThink ?? 10;
@@ -833,6 +860,10 @@ export class FluxEngine {
     }));
     const allEntries = this.blackboard.getAllEntries();
     const blocked = this.gate.getBlockedRecords();
+    if (this.disallowedSurfaces.length) {
+      blocked.push(...this.disallowedSurfaces);
+      blocked.sort((a, b) => a.timestamp - b.timestamp);
+    }
 
     return {
       timestamp: now,
@@ -910,21 +941,11 @@ export class FluxEngine {
     return this.queue.length === 0 && this.activeThoughts === 0 && this.activeTools === 0 && this.batches.size === 0 && this.gate.getPendingCount() === 0;
   }
 
-  startIntent(prompt: string, initialEnergyOrOptions: number | UserInputOptions = 100): string {
-    if (this.disposed) return '';
-    const options = typeof initialEnergyOrOptions === 'number' ? {} : initialEnergyOrOptions;
-    const initialEnergy = typeof initialEnergyOrOptions === 'number' ? initialEnergyOrOptions : (options.energy ?? (options.depth ? DEPTH_BUDGETS[options.depth] : 100));
-    const extracted = this.extractMediaAndAssets(options.parts, options.assets);
-    const cleanPrompt = [prompt.trim(), ...extracted.textParts].filter(Boolean).join('\n') ||
-      (extracted.mediaParts.length ? '[用户发送了多模态附件]' : '');
-    const requestedEnergyForTrace =
-      this.unlimitedEnergy && !Number.isFinite(initialEnergy) ? 100 : initialEnergy;
-    this.stopped = false;
+  private writeRootIntent(cleanPrompt: string, epoch: number, assets?: AssetRef[]): string {
     const rootIntentId = `intent_${Date.now().toString(36)}_${this.blackboard.getLatestWriteSeq()}`;
     this.currentRootIntentId = rootIntentId;
     this.hasBeenActive = true;
 
-    const epoch = this.blackboard.getEpoch();
     const rootEntry = this.blackboard.write({
       id: rootIntentId,
       epoch,
@@ -933,7 +954,7 @@ export class FluxEngine {
       tags: ['root_intent'],
       salience: 1.0,
       createdBy: 'user',
-      assets: extracted.assets,
+      assets,
     });
 
     this.recordTrace({
@@ -951,6 +972,55 @@ export class FluxEngine {
         ...(rootEntry.assets?.length ? { assets: rootEntry.assets } : {}),
       },
     });
+
+    return rootIntentId;
+  }
+
+  spawnThought(input: SpawnThoughtOptions): ThoughtPacket | null {
+    if (this.disposed) return null;
+    const { textParts, mediaParts, assets } = this.extractMediaAndAssets(input.parts, input.assets);
+    const focusPrompt = [str(input.focusPrompt), ...textParts.map(str)].filter(Boolean).join('\n') ||
+      (mediaParts.length || assets?.length ? '[用户发送了多模态附件]' : '');
+    if (!focusPrompt) return null;
+    this.stopped = false;
+    const epoch = this.blackboard.getEpoch();
+    const rootIntentId = this.currentRootIntentId ?? this.writeRootIntent(focusPrompt, epoch, assets);
+    const requested = input.energy ?? (input.depth ? DEPTH_BUDGETS[input.depth] : 100);
+    const energy = this.unlimitedEnergy || requested >= this.eMin
+      ? this.allocateSessionEnergy(requested, 'spawn', { rootIntentId }) : 0;
+    if (!this.unlimitedEnergy && energy < this.eMin) {
+      this.recordTrace({ type: 'ENERGY_DROP', epoch, energy, summary: focusPrompt,
+        data: { kind: 'spawn', target: focusPrompt, requestedEnergy: requested, allocatedEnergy: energy } });
+      this.checkQuiescence();
+      return null;
+    }
+    const packet = this.createThoughtPacket({
+      parentId: null, rootIntentId, enqueuedEpoch: epoch, baseEpoch: epoch, energy, focusPrompt,
+      role: str(input.role) || undefined, priority: parsePriority(input.priority),
+      contextTags: strings(input.contextTags), pinnedEntryIds: strings(input.pinnedEntryIds),
+      constraints: narrowConstraints(undefined, input.constraints),
+    });
+    if (!mediaParts.length && assets) {
+      for (const asset of assets) mediaParts.push({ type: 'asset_ref', asset });
+    }
+    this.enqueue(packet, mediaParts);
+    this.announce(packet, undefined, requested, energy < requested);
+    this.pump();
+    return structuredClone(packet);
+  }
+
+  startIntent(prompt: string, initialEnergyOrOptions: number | UserInputOptions = 100): string {
+    if (this.disposed) return '';
+    const options = typeof initialEnergyOrOptions === 'number' ? {} : initialEnergyOrOptions;
+    const initialEnergy = typeof initialEnergyOrOptions === 'number' ? initialEnergyOrOptions : (options.energy ?? (options.depth ? DEPTH_BUDGETS[options.depth] : 100));
+    const extracted = this.extractMediaAndAssets(options.parts, options.assets);
+    const cleanPrompt = [prompt.trim(), ...extracted.textParts].filter(Boolean).join('\n') ||
+      (extracted.mediaParts.length ? '[用户发送了多模态附件]' : '');
+    const requestedEnergyForTrace =
+      this.unlimitedEnergy && !Number.isFinite(initialEnergy) ? 100 : initialEnergy;
+    this.stopped = false;
+    const epoch = this.blackboard.getEpoch();
+    const rootIntentId = this.writeRootIntent(cleanPrompt, epoch, extracted.assets);
 
     if (!this.unlimitedEnergy && initialEnergy < this.eMin) {
       this.recordTrace({
@@ -989,6 +1059,7 @@ export class FluxEngine {
       energy: grantedEnergy,
       focusPrompt: cleanPrompt,
       contextTags: ['root_intent'],
+      constraints: narrowConstraints(undefined, options.constraints),
     });
 
     this.enqueue(packet, extracted.mediaParts);
@@ -1012,7 +1083,7 @@ export class FluxEngine {
     }
 
     if (!this.currentRootIntentId) {
-      this.startIntent(text, { energy, parts: options.parts, assets: options.assets });
+      this.startIntent(text, { ...options, energy });
       return { epoch: this.blackboard.getEpoch(), deduplicated: false };
     }
 
@@ -1172,6 +1243,7 @@ export class FluxEngine {
     const packet = this.createThoughtPacket({
       parentId: null, rootIntentId: this.currentRootIntentId, enqueuedEpoch: newEpoch,
       baseEpoch: newEpoch, energy: grantedEnergy, focusPrompt: cleanText, contextTags: ['user_impulse'],
+      constraints: narrowConstraints(undefined, options.constraints),
     });
     this.enqueue(packet, extracted.mediaParts);
     this.announce(packet, undefined, energy, grantedEnergy < energy);
@@ -1205,7 +1277,7 @@ export class FluxEngine {
 
   private allocateSessionEnergy(
     requested: number,
-    source: 'root_intent' | 'user_impulse' | 'resonance' | 'review',
+    source: 'root_intent' | 'user_impulse' | 'resonance' | 'review' | 'spawn',
     meta: Record<string, unknown> = {}
   ): number {
     if (this.unlimitedEnergy) return 100;
@@ -1302,7 +1374,8 @@ export class FluxEngine {
     }
 
     const resonancePacket = this.createThoughtPacket({
-      role: 'resonance',
+      role: rule.role ?? 'resonance',
+      constraints: narrowConstraints(undefined, rule.constraints),
       parentId: `resonance:${rule.id}`,
       rootIntentId: this.currentRootIntentId,
       enqueuedEpoch: epoch,
@@ -1445,12 +1518,15 @@ export class FluxEngine {
     f.finishStream?.();
   }
 
-  private descriptors(): ToolDescriptor[] {
-    const tools = structuredClone(this.tools.listDescriptors().filter(t => !syscalls.some(s => s.name === t.name)));
+  private descriptors(constraints?: ThoughtConstraints): ToolDescriptor[] {
+    const allowed = constraints?.allowedTools;
+    const tools = structuredClone(this.tools.listDescriptors().filter(t =>
+      !syscalls.some(s => s.name === t.name) && (allowed === undefined || allowed.includes(t.name))));
     for (const { parametersSchema } of tools) {
       parametersSchema.properties = { ...structuredClone(relayFields), ...parametersSchema.properties as Args };
     }
-    return [...structuredClone(syscalls), ...tools];
+    const calls = constraints?.allowSurface === false ? syscalls.filter(s => s.name !== 'surface') : syscalls;
+    return [...structuredClone(calls), ...tools];
   }
 
   private async runThought(f: Runtime): Promise<void> {
@@ -1468,7 +1544,9 @@ export class FluxEngine {
         id: other.packet.id, role: other.packet.role, status: 'running', energy: other.packet.energy,
         baseEpoch: other.packet.baseEpoch, focusPrompt: other.packet.focusPrompt, runningMs: f.startedAt - other.startedAt,
       }));
-      const blackboard = this.blackboard.getSlice(p.rootIntentId, p.contextTags, this.maxSliceEntries,
+      const sliceLimit = p.constraints?.maxSliceEntries
+        ? Math.min(this.maxSliceEntries, p.constraints.maxSliceEntries) : this.maxSliceEntries;
+      const blackboard = this.blackboard.getSlice(p.rootIntentId, p.contextTags, sliceLimit,
         { pinnedEntryIds: p.pinnedEntryIds });
       const text = JSON.stringify({ blackboard, incomingRelay: p.incomingRelay, thought: {
         thoughtId: p.id, parentId: p.parentId, observedEpoch: p.observedEpoch,
@@ -1487,13 +1565,16 @@ export class FluxEngine {
         this.emitStream({ ...meta, kind: 'done', delta: '' });
       };
       f.finishStream = finishStream;
-      this.trace(p, 'THOUGHT_START', p.focusPrompt, { ...p, remainingEnergy, remainingEnergyAfterThink: remainingEnergy });
+      const provider = this.resolveProvider?.(structuredClone(p)) ?? this.provider;
+      this.trace(p, 'THOUGHT_START', p.focusPrompt, { ...structuredClone(p), provider: provider.name,
+        remainingEnergy, remainingEnergyAfterThink: remainingEnergy });
       if (!current()) return;
-      const { content, toolCalls, reasoning } = await this.provider.inferStep({
+      const { content, toolCalls, reasoning } = await provider.inferStep({
         packet: structuredClone(p), step: 1, maxSteps: 1, messages: structuredClone(f.messages),
-        tools: this.descriptors(),
+        tools: this.descriptors(p.constraints), maxTokens: p.constraints?.maxTokens,
         onDelta: (delta: LLMStreamDelta) => {
           if (!current() || f.finishStream !== finishStream) return;
+          if (p.constraints?.allowSurface === false && delta.kind !== 'reasoning') return;
           if (delta.kind !== 'tool_args') {
             this.emitStream({ ...meta, kind: delta.kind, delta: delta.delta });
             return;
@@ -1584,7 +1665,9 @@ export class FluxEngine {
           paths.push({ kind: 'spawn', target, priority: parsePriority(args.priority),
             role: str(args.role) || undefined, tags: strings(args.contextTags) });
         }
-      } else if (this.tools.has(name)) external.push(this.externalCall(call));
+      } else if (this.tools.has(name) && (p.constraints?.allowedTools === undefined || p.constraints.allowedTools.includes(name))) {
+        external.push(this.externalCall(call));
+      }
     }
     if (!this.active.has(p.id)) return allocatedEnergy;
     const depthLimit = (p.relayDepth ?? 0) >= this.maxRelayDepth;
@@ -1634,6 +1717,7 @@ export class FluxEngine {
   private peer(p: ThoughtPacket, energy: number, focusPrompt: string, contextTags: string[], priority: SpawnPriority, role?: string, id?: string) {
     const epoch = this.blackboard.getEpoch();
     return this.createThoughtPacket({ parentId: p.id, rootIntentId: p.rootIntentId, energy, priority, role,
+      constraints: narrowConstraints(p.constraints),
       enqueuedEpoch: epoch, baseEpoch: epoch, relayDepth: (p.relayDepth ?? 0) + 1, focusPrompt,
       contextTags: [...new Set(contextTags)] }, id);
   }
@@ -1681,11 +1765,21 @@ export class FluxEngine {
 
   private surface(p: ThoughtPacket, args: Args, passed: (urgency: SurfaceUrgency) => void): void {
     const currentEpoch = this.blackboard.getEpoch();
+    const urgency = args.urgency === 'milestone' || args.urgency === 'stream_chunk' ? args.urgency : 'final';
+    if (p.constraints?.allowSurface === false) {
+      const record: SurfaceBlockedRecord = {
+        thoughtId: p.id, baseEpoch: p.observedEpoch, currentEpoch, message: str(args.message), urgency,
+        reason: 'surface_disallowed', detail: 'Surface disabled for this thought', timestamp: Date.now(),
+      };
+      this.disallowedSurfaces.push(record);
+      this.trace(p, 'SURFACE_BLOCKED', record.detail, { ...record });
+      return;
+    }
     const assets = sanitizeAssets(Array.isArray(args.assets) ? args.assets as AssetRef[] : undefined);
     this.gate.submit({
       thoughtId: p.id, baseEpoch: p.observedEpoch, currentEpoch, message: str(args.message),
       reasoning: typeof args.reasoning === 'string' ? args.reasoning : undefined,
-      urgency: args.urgency === 'milestone' || args.urgency === 'stream_chunk' ? args.urgency : 'final',
+      urgency,
       tags: strings(args.tags), confidence: numberOr(args.confidence, 0.9), assets,
       supersedesPrevious: args.supersedesPrevious === true,
     }, this.activeThoughts > 1 || this.gate.getPendingCount() > 0, decision => {
