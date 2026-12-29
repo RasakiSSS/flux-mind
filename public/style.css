@@ -359,6 +359,36 @@ body {
   display: none;
 }
 
+.session-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.hud-action-btn {
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 4px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.hud-action-btn:hover:not(:disabled) {
+  color: var(--cyan);
+  border-color: rgba(34, 211, 238, 0.45);
+  background: var(--cyan-soft);
+}
+
+.hud-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .energy-hud-top {
   display: flex;
   justify-content: space-between;

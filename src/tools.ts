@@ -257,6 +257,23 @@ export class InMemoryWorkspace {
     return true;
   }
 
+  importDocs(docs: WorkspaceDocInfo[]): void {
+    if (!Array.isArray(docs) || docs.length > this.maxDocs) throw new Error('Invalid workspace document count');
+    const staged = new Map<string, WorkspaceDocInfo>();
+    for (const doc of docs) {
+      const path = workspacePath(doc.path);
+      if (staged.has(path) || path.includes('\0') || typeof doc.content !== 'string' ||
+          doc.content.length > this.maxDocChars || typeof doc.title !== 'string' || doc.title.length > 2048 ||
+          !Number.isSafeInteger(doc.version) || doc.version < 1 || !Number.isFinite(doc.updatedAt)) {
+        throw new Error('Invalid workspace document: ' + path);
+      }
+      staged.set(path, { ...doc, path, chars: doc.content.length });
+    }
+    this.docs.clear();
+    for (const [path, doc] of staged) this.docs.set(path, doc);
+    this.revision++;
+  }
+
   get version(): number { return this.revision; }
 
   list(): WorkspaceDocInfo[] {

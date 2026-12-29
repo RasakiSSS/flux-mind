@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import { sessionCounters } from './session.js';
+import type { SessionArchiveData, SessionArchiveMeta, WorkspaceDocInfo } from './types.js';
 import { Blackboard, sanitizeAssets } from './blackboard.js';
 import { bigramDiceSimilarity, SurfaceGate } from './gate.js';
 import { ResonanceEngine } from './resonance.js';
@@ -80,6 +82,8 @@ const EVENT_COLORS: Record<TraceEventType, string> = {
   ENGINE_QUIESCENT: `${ANSI.bold}${ANSI.brightCyan}`,
 };
 
+const AUTO_CONTINUE_PREFIX = '[自动续接]';
+const DEFAULT_RELAY_PREFIX = 'Review the completed tools on the blackboard and continue: ';
 const CONTROL_PLANE_ENTRY_TYPES = new Set<BlackboardEntryType>([
   'root_intent',
   'user_impulse',
@@ -200,6 +204,8 @@ export class ToolRunner {
       slot.controller.abort();
     }
   }
+
+  clearCache(): void { this.resultCache.clear(); }
 
   cancelAll(): number {
     let cancelledWaiters = 0;
@@ -617,6 +623,7 @@ export class FluxEngine {
   private resonanceEnergyUsed = 0;
   private currentRootIntentId: string | null = null;
   private hasBeenActive = false;
+  private sessionMeta?: SessionArchiveMeta;
 
   constructor(options: FluxEngineOptions) {
     this.provider = options.provider;
@@ -725,6 +732,63 @@ export class FluxEngine {
   private emitStream(event: FiberStreamEvent): void {
     if (this.disposed) return;
     for (const listener of this.streamListeners) { try { listener(event); } catch { /* isolate listeners */ } }
+  }
+
+  exportSession(meta: Partial<SessionArchiveMeta> = {}, workspaceDocs: WorkspaceDocInfo[] = []): SessionArchiveData {
+    const now = Date.now();
+    const blackboard = this.blackboard.exportState();
+    const root = blackboard.entries.find(entry => entry.type === 'root_intent');
+    const { thoughtSeq, dispatchSeq, assetSeq, monotonicSeq } = this;
+    return {
+      format: 'flux-mind-session-archive', formatVersion: 1, exportedAt: new Date(now).toISOString(),
+      session: {
+        id: root?.id ?? 'session_' + this.startedAt, title: root?.content.trim().slice(0, 80) || 'Untitled',
+        createdAt: this.startedAt, ...this.sessionMeta, updatedAt: now, ...meta,
+        rootIntentId: this.currentRootIntentId, epoch: blackboard.epoch,
+      },
+      energyLedger: this.getEnergyLedger(), blackboard, surfaces: this.gate.exportState(),
+      disallowedSurfaces: structuredClone(this.disallowedSurfaces), traces: structuredClone(this.traceEvents),
+      workspaceDocs: structuredClone(workspaceDocs), counters: { thoughtSeq, dispatchSeq, assetSeq, monotonicSeq },
+    };
+  }
+
+  importSession(archive: SessionArchiveData): void {
+    if (this.disposed) throw new Error('Cannot import session into disposed FluxEngine.');
+    this.stop('import_session');
+    this.stopped = this.hasBeenActive = false;
+    this.recentImpulses.length = 0;
+    this.toolRunner.clearCache();
+    this.resonance.resetCooldowns();
+    for (const history of [this.surfacedThoughtsByEpoch, this.lastSurfacePassSeqByEpoch,
+      this.lastSurfaceUrgencyByEpoch, this.lastEnergyDropSeqByEpoch, this.lastThoughtDieRemEnergyByEpoch,
+      this.energyNoticeEmittedSeqByEpoch, this.thoughtErrorsByEpoch, this.quiescenceGuardFiredEpochs]) history.clear();
+
+    this.monotonicSeq = 0;
+    this.importBlackboard(archive.blackboard);
+    this.sessionMeta = structuredClone(archive.session);
+    this.currentRootIntentId = archive.session.rootIntentId ?? this.currentRootIntentId;
+    this.gate.importState(archive.surfaces);
+    this.disallowedSurfaces.length = this.traceEvents.length = 0;
+    for (const record of structuredClone(archive.disallowedSurfaces ?? [])) this.disallowedSurfaces.push(record);
+    for (const event of structuredClone(archive.traces)) this.traceEvents.push(event);
+    const ledger = archive.energyLedger;
+    this.totalEnergyInjected = ledger.totalEnergyInjected;
+    this.resonanceEnergyPool = ledger.resonanceEnergyPool;
+    this.resonanceEnergyUsed = ledger.resonanceEnergyUsed;
+    const counters = sessionCounters(archive);
+    this.thoughtSeq = counters.thoughtSeq;
+    this.dispatchSeq = counters.dispatchSeq;
+    this.assetSeq = counters.assetSeq;
+    this.monotonicSeq = counters.monotonicSeq;
+    const counts = new Map<string, number>();
+    for (const { type } of this.traceEvents) counts.set(type, (counts.get(type) ?? 0) + 1);
+    this.totalThoughtsExecuted = counts.get('THOUGHT_START') ?? 0;
+    this.totalToolsExecuted = counts.get('TOOL_DISPATCH') ?? 0;
+    this.totalThoughtsDeduped = counts.get('THOUGHT_DEDUP') ?? 0;
+    this.totalThoughtsEvicted = counts.get('THOUGHT_EVICTED_STALE') ?? 0;
+    this.totalThoughtErrors = counts.get('THOUGHT_ERROR') ?? 0;
+    this.totalImpulsesDeduped = counts.get('IMPULSE_DEDUP') ?? 0;
+    this.totalToolsDeduped = counts.get('TOOL_DEDUP') ?? 0;
   }
 
   exportBlackboard(): BlackboardSerializedState {
@@ -1673,8 +1737,12 @@ export class FluxEngine {
     const depthLimit = (p.relayDepth ?? 0) >= this.maxRelayDepth;
     if (!paths.length && !external.length && !this.queue.length && this.activeThoughts <= 1 && !this.activeTools) {
       this.gate.flushAll();
-      if (!final && progress && !depthLimit && (this.unlimitedEnergy || remaining >= this.eMin)) {
-        paths.push({ kind: 'spawn', priority: 'normal', target: '[自动续接] 上一念头已立下阶段蓝图或里程碑但未派发下一跳；请对照黑板最新进度直接执行下一步工具或派生念头，若任务已全部完成请调用 surface(urgency: "final") 收尾。' });
+      const currentEpoch = this.blackboard.getEpoch();
+      if (!final && this.lastSurfaceUrgencyByEpoch.get(currentEpoch) !== 'final' &&
+          !p.focusPrompt.startsWith(AUTO_CONTINUE_PREFIX) && progress && p.constraints?.allowSurface !== false &&
+          p.observedEpoch === currentEpoch && !depthLimit && (this.unlimitedEnergy || remaining >= this.eMin)) {
+        paths.push({ kind: 'spawn', priority: 'normal',
+          target: `${AUTO_CONTINUE_PREFIX} 上一念头已向黑板写入进度或发出阶段汇报但未派发下一跳；请对照黑板最新内容继续执行下一步工具或派生念头，若任务已全部完成请调用 surface(urgency: "final") 收尾。` });
       }
     }
 
@@ -1760,7 +1828,7 @@ export class FluxEngine {
     for (const entryId of entry.supersedes ?? []) {
       this.trace(p, 'BOARD_SUPERSEDE', entryId, { entryId, supersededBy: entry.id });
     }
-    return type === 'plan_anchor';
+    return !stale;
   }
 
   private surface(p: ThoughtPacket, args: Args, passed: (urgency: SurfaceUrgency) => void): void {
@@ -1885,7 +1953,11 @@ export class FluxEngine {
     if (--batch.remaining) return;
     const { origin: p, energy, id, focus } = batch;
     const results = batch.outcomes.filter(Boolean);
-    const next = this.peer(p, energy, focus || 'Review the completed tools on the blackboard and continue: ' + p.focusPrompt,
+    const trimmedFocus = p.focusPrompt.trimStart();
+    const fallbackFocus = trimmedFocus.startsWith(DEFAULT_RELAY_PREFIX)
+      ? trimmedFocus
+      : DEFAULT_RELAY_PREFIX + p.focusPrompt;
+    const next = this.peer(p, energy, focus || fallbackFocus,
       [...p.contextTags, ...results.map(r => r.job.toolName)], 'normal', p.role, id);
     next.pinnedEntryIds = [...new Set(results.map(r => r.boardEntryId))];
     next.incomingRelay = {
@@ -2159,6 +2231,7 @@ export class FluxEngine {
     const latestEvidence = unsurfacedEvidence[unsurfacedEvidence.length - 1];
     const synthesisPacket = this.createThoughtPacket({
       parentId: 'resonance:quiescence_synthesis',
+      constraints: { allowSurface: true, allowedTools: [] },
       rootIntentId: this.currentRootIntentId,
       enqueuedEpoch: epoch,
       baseEpoch: epoch,

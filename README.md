@@ -1,6 +1,6 @@
 # flux-mind
 
-[![Version](https://img.shields.io/badge/version-3.0.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-221%2F221_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
+[![Version](https://img.shields.io/badge/version-3.0.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-252%2F252_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
 
 **简体中文** | [English](./README.en.md)
 
@@ -33,8 +33,9 @@
    - 运行期间输入新指令会递增全局 `epoch`、向黑板写入高权重 `user_impulse` 并启动新节点，无需中止在途任务。旧 `epoch` 节点的客观事实写入照常保留，派生的后继节点自动同步至最新 `epoch`；旧 `epoch` 的 `effect: "write"` 外部写工具会被拦截（`TOOL_BLOCKED_STALE_WRITE`）并转交新 `epoch` 节点重审，过期 `surface` 直接拦截（`stale_epoch`）。
    - `SurfaceGate` 在单节点运行时 0ms 直接输出；存在并发节点时启用 `300ms` 合并窗口过滤近似重复输出（`debounced_merged`）。
    - 支持 `engine.killThought(id)` 在运行中单独终止指定排队/运行节点或取消在途工具接力，不影响其余并发分支。
-6. **多协议流式适配与多模态引用**
+6. **多协议流式适配、多模态引用与会话归档导入导出**
    - 基于 Node.js 原生 `fetch` + `ReadableStream` 支持 `openai-chat`、`openai-responses`、`anthropic`、`gemini` 四种协议，统一支持 `reasoningEffort`（默认 `off`，支持 `low | medium | high | xhigh | max` 及自定义值）、`engine.onStream` 增量流式事件与 `ContentPart[] / AssetRef` 多模态输入。
+   - 内置零依赖 PKZIP 会话归档（`engine.exportSession()` / `importSession()`、`encodeSessionArchiveZip()` / `decodeSessionArchiveZip()`，导出 `manifest.json`、`main.jsonl`、`blackboard.jsonl`、`traces.jsonl`、`nodes/*.jsonl` 与 `workspace/*`），导入后自动恢复黑板、执行图、工作区与计数器并支持无缝续聊；同时兼容导入 `allmind-session-archive` `.zip` 归档在 Studio 中回放排障。
 
 ---
 
@@ -70,7 +71,7 @@ npm run server
 
 访问 `http://localhost:3210/`：
 - **Mock 模式**：无需 API Key，演示并行探测、只读工具单飞去重、异步工具接力、运行中追加约束拦截写操作以及跨分支规则触发。
-- **Live 模式**：复制 `.env.example` 为 `.env` 并配置任一协议密钥，在顶栏选择协议、思考档位与单次深度预算（`快速 30` / `标准 100` / `深度 250` / `长任务 400` / 自定义 / 不限），可使用内置内存工作区工具（`list/read/write/delete_workspace_doc`，上限 256 个文件，以及带 SSRF 防护的 `fetch_url_excerpt`），也可运行 `npm run demo:live` 使用命令行交互（支持 `/status`、`/board`、`/docs`、`/kill <id>`、`/stop`）。
+- **Live 模式**：复制 `.env.example` 为 `.env` 并配置任一协议密钥，在顶栏选择协议、思考档位与单次深度预算（`快速 30` / `标准 100` / `深度 250` / `长任务 400` / 自定义 / 不限），可使用内置内存工作区工具（`list/read/write/delete_workspace_doc`，上限 256 个文件，以及带 SSRF 防护的 `fetch_url_excerpt`），顶栏支持一键**导出 / 导入** `.zip` 会话归档（兼容 `ALLMIND` 归档），也可运行 `npm run demo:live` 使用命令行交互（支持 `/status`、`/board`、`/docs`、`/kill <id>`、`/stop`）。
 
 ### 构建与离线测试
 
@@ -78,7 +79,7 @@ npm run server
 npm test
 ```
 
-串行执行 ESM SDK 构建（`dist/`）、TypeScript 严格类型检查、`public/app.js` 语法检查、`demo:mock` 示例校验（16/16）与离线单测集（205/205），共 **221/221 项检查**，无外网请求。
+串行执行 ESM SDK 构建（`dist/`）、TypeScript 严格类型检查、`public/app.js` 语法检查、`demo:mock` 示例校验（16/16）与离线单测集（236/236），共 **252/252 项检查**，无外网请求。
 
 ---
 
@@ -139,7 +140,8 @@ await devtools.close();
 - `src/blackboard.ts`：共享黑板（半衰期权重衰减、分层 `tool_result` 截断与状态序列化）。
 - `src/gate.ts` / `src/resonance.ts` / `src/tools.ts`：`SurfaceGate` 输出过滤与合并、`ResonanceEngine` 规则触发器、`ToolRegistry`、内存工作区与防 SSRF 网页摘要工具。
 - `src/llm.ts`：四种原生协议流式适配器与离线 Mock 驱动。
-- `src/server.ts`：WebSocket 调试服务（可独立运行或通过 `flux-mind/devtools` 挂载）。
+- `src/session.ts`：零依赖 PKZIP 会话归档编解码器（支持 `flux-mind` 与 `ALLMIND` 归档导入，内置路径穿越与解压炸弹防护）。
+- `src/server.ts`：WebSocket 调试服务与 `/api/session/export`、`/api/session/import` 归档接口（可独立运行或通过 `flux-mind/devtools` 挂载）。
 - `public/`：Flux-Mind Studio 前端（对话面板 / SVG 执行图与节点详情 / 黑板、工作区与事件日志）。
 
 ---

@@ -1,6 +1,6 @@
 # flux-mind
 
-[![Version](https://img.shields.io/badge/version-3.0.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-221%2F221_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
+[![Version](https://img.shields.io/badge/version-3.0.0-0969da?style=flat-square)](./package.json) ![Node.js](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-5.7_%C2%B7_ESM-3178c6?style=flat-square&logo=typescript&logoColor=white) ![Runtime Deps](https://img.shields.io/badge/deps-ws_only-0e8a16?style=flat-square) ![Protocols](https://img.shields.io/badge/protocols-OpenAI_%C2%B7_Anthropic_%C2%B7_Gemini-7c3aed?style=flat-square) ![Tests](https://img.shields.io/badge/tests-252%2F252_passing-2da44e?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/license-MIT_%2B_NO_CLAUDE-d97706?style=flat-square)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
 
 [简体中文](./README.md) | **English**
 
@@ -33,8 +33,9 @@
    - New user input during execution increments `epoch`, writes a high-priority `user_impulse`, and enqueues a new node without aborting in-flight work. Finishing old-epoch nodes can still record objective facts, and their spawned/relayed successors automatically adopt the latest `epoch`; stale `effect: "write"` tools are blocked (`TOOL_BLOCKED_STALE_WRITE`) and routed to a fresh-epoch review node, and stale `surface` calls are dropped (`stale_epoch`).
    - `SurfaceGate` delivers outputs in 0ms when no sibling nodes are active, and opens a `300ms` merge window during concurrent execution to deduplicate similar parallel outputs (`debounced_merged`).
    - Call `engine.killThought(id)` to cancel an individual queued/running node or pending tool relay without affecting sibling branches.
-6. **Four Native Streaming Adapters & Multimodal References**
+6. **Four Native Streaming Adapters, Multimodal Refs & Session Archives**
    - Uses native `fetch` + `ReadableStream` for `openai-chat`, `openai-responses`, `anthropic`, and `gemini`, supporting `reasoningEffort` (`off` default, `low | medium | high | xhigh | max`, and custom values), `engine.onStream` incremental deltas, and Base64-free `AssetRef` blackboard pointers.
+   - Includes a zero-dependency PKZIP session archiver (`engine.exportSession()` / `importSession()`, `encodeSessionArchiveZip()` / `decodeSessionArchiveZip()`, packing `manifest.json`, `main.jsonl`, `blackboard.jsonl`, `traces.jsonl`, `nodes/*.jsonl`, and `workspace/*`) for lossless state restoration and seamless continuation, plus native import compatibility for `allmind-session-archive` `.zip` files in Studio.
 
 ---
 
@@ -70,7 +71,7 @@ npm run server
 
 Open `http://localhost:3210/`:
 - **Mock Mode**: Runs offline without an API key, demonstrating parallel probes, single-flight read deduplication, async tool relays, mid-run `Epoch` write interception, and rule-based convergence.
-- **Live Mode**: Copy `.env.example` to `.env`, configure any supported provider, and switch to `Live` (select protocol, reasoning effort, and per-turn depth budget `30 / 100 / 250 / 400 / custom / unlimited`; includes optional in-memory workspace tools `list/read/write/delete_workspace_doc` up to 256 files and SSRF-protected `fetch_url_excerpt`). Or run `npm run demo:live` for terminal interaction (`/status`, `/board`, `/docs`, `/kill <id>`, `/stop`).
+- **Live Mode**: Copy `.env.example` to `.env`, configure any supported provider, and switch to `Live` (select protocol, reasoning effort, and per-turn depth budget `30 / 100 / 250 / 400 / custom / unlimited`; includes optional in-memory workspace tools `list/read/write/delete_workspace_doc` up to 256 files and SSRF-protected `fetch_url_excerpt`, plus header **Export / Import** `.zip` session buttons compatible with `ALLMIND` archives). Or run `npm run demo:live` for terminal interaction (`/status`, `/board`, `/docs`, `/kill <id>`, `/stop`).
 
 ### Build & Offline Verification
 
@@ -78,7 +79,7 @@ Open `http://localhost:3210/`:
 npm test
 ```
 
-Compiles `dist/`, runs strict TypeScript typechecking, checks `public/app.js` syntax, and runs `demo:mock` (16/16) plus the offline unit test suite (205/205) — **221/221 checks** with zero network calls.
+Compiles `dist/`, runs strict TypeScript typechecking, checks `public/app.js` syntax, and runs `demo:mock` (16/16) plus the offline unit test suite (236/236) — **252/252 checks** with zero network calls.
 
 ---
 
@@ -139,7 +140,8 @@ await devtools.close();
 - `src/blackboard.ts`: Shared blackboard with half-life decay, tiered `tool_result` excerpting, and snapshot import/export.
 - `src/gate.ts` / `src/resonance.ts` / `src/tools.ts`: `SurfaceGate` output filtering/merging, `ResonanceEngine` rule triggers, `ToolRegistry`, 256-file in-memory workspace, and SSRF-safe URL excerpt tool.
 - `src/llm.ts`: Native streaming adapters for all four protocols and the deterministic mock provider.
-- `src/server.ts`: Standalone and attachable (`flux-mind/devtools`) WebSocket telemetry server.
+- `src/session.ts`: Zero-dependency PKZIP session archive codec (`flux-mind` and `ALLMIND` archive import, with path-traversal and zip-bomb guards).
+- `src/server.ts`: Standalone and attachable (`flux-mind/devtools`) WebSocket telemetry server with `/api/session/export` and `/api/session/import`.
 - `public/`: Bundler-free Flux-Mind Studio web UI (dialogue, SVG execution graph & node inspector, blackboard, workspace, and event log).
 
 ---

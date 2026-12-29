@@ -75,6 +75,9 @@ const el = {
   energyLedgerText: document.getElementById('energy-ledger-text'),
   energyBarFill: document.getElementById('energy-bar-fill'),
   resonancePoolText: document.getElementById('resonance-pool-text'),
+  btnExportSession: document.getElementById('btn-export-session'),
+  btnImportSession: document.getElementById('btn-import-session'),
+  sessionFileInput: document.getElementById('session-file-input'),
   hudToast: document.getElementById('hud-toast'),
 
   toggleGhostSurfaces: document.getElementById('toggle-ghost-surfaces'),
@@ -160,6 +163,8 @@ const state = {
   liveBudget: 250,
   customBudget: '',
   selectedDocPath: null,
+  rootIntentId: null,
+  pendingImportReset: false,
   hasStarted: false,
   isActive: false,
   isStopped: false,
@@ -503,6 +508,7 @@ function resetSessionVisuals() {
   state.graph = createEmptyGraph();
   state.camera.manual = false;
   state.epoch = 1;
+  state.rootIntentId = null;
   state.isStopped = false;
   state.isUnlimitedEnergy = state.mode === 'live' && state.liveBudget === 'unlimited';
 
@@ -697,10 +703,20 @@ function handleServerMessage(msg) {
 
 // ==================== Snapshot & HUD Updates ====================
 function applySnapshot(snapshot) {
+  const nextRootId = snapshot.rootIntentId ?? null;
+  const switchedSession =
+    state.pendingImportReset ||
+    (nextRootId && state.rootIntentId && nextRootId !== state.rootIntentId);
+  if (switchedSession) {
+    resetSessionVisuals();
+    state.pendingImportReset = false;
+  }
+
   const prevEpoch = state.epoch;
   state.snapshot = snapshot;
+  state.rootIntentId = nextRootId;
   state.epoch = snapshot.epoch ?? 1;
-  state.hasStarted = Boolean(snapshot.rootIntentId);
+  state.hasStarted = Boolean(nextRootId);
   state.isActive = state.hasStarted && !snapshot.isQuiescent;
   state.isStopped = Boolean(snapshot.isStopped) && !state.isActive;
 
@@ -837,6 +853,9 @@ function reconcileGraphWithSnapshot(snapshot) {
 function updateSendButtonAppearance() {
   if (el.btnStop) {
     el.btnStop.disabled = !state.isActive;
+  }
+  if (el.btnExportSession) {
+    el.btnExportSession.disabled = !state.hasStarted;
   }
   if (state.isActive) {
     el.btnSend.textContent = '追加指令';
@@ -3466,6 +3485,89 @@ function bindUiEvents() {
       entryId,
       reason: 'manual_supersede',
     });
+  });
+
+  el.btnExportSession?.addEventListener('click', async () => {
+    try {
+      const res = await fetch('/api/session/export');
+      if (!res.ok) {
+        let msg = res.statusText || '导出失败';
+        try {
+          const err = await res.json();
+          if (err?.error) msg = err.error;
+        } catch {
+          // Non-JSON error body.
+        }
+        showToast(`导出失败：${msg}`, 3200);
+        return;
+      }
+      const blob = await res.blob();
+      const cd = res.headers.get('content-disposition') || '';
+      const match = cd.match(/filename="?([^";]+)"?/i);
+      const filename = match?.[1] || `flux-mind-session-${Date.now()}.zip`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast(`已导出 ${filename}`, 2400);
+    } catch (err) {
+      showToast(`导出失败：${err instanceof Error ? err.message : String(err)}`, 3200);
+    }
+  });
+
+  el.btnImportSession?.addEventListener('click', () => {
+    if (!el.sessionFileInput) return;
+    el.sessionFileInput.value = '';
+    el.sessionFileInput.click();
+  });
+
+  el.sessionFileInput?.addEventListener('change', async () => {
+    const file = el.sessionFileInput?.files?.[0];
+    if (!file) return;
+    try {
+      const isJson = file.name.toLowerCase().endsWith('.json') || file.type === 'application/json';
+      const body = isJson ? await file.text() : await file.arrayBuffer();
+      const res = await fetch('/api/session/import', {
+        method: 'POST',
+        headers: { 'Content-Type': isJson ? 'application/json' : 'application/zip' },
+        body,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        showToast(`导入失败：${data?.error || res.statusText || '无效归档'}`, 3800);
+        return;
+      }
+      if (data.mode === 'live' && state.config.liveAvailable) {
+        state.mode = 'live';
+        el.modeLiveBtn.classList.add('active');
+        el.modeMockBtn.classList.remove('active');
+        el.scenarioWrap.style.display = 'none';
+        el.timescaleWrap.style.display = 'none';
+        setLiveHudControlsVisible(true);
+      } else if (data.mode === 'mock') {
+        state.mode = 'mock';
+        el.modeMockBtn.classList.add('active');
+        el.modeLiveBtn.classList.remove('active');
+        el.scenarioWrap.style.display = 'inline-flex';
+        el.timescaleWrap.style.display = 'inline-flex';
+        setLiveHudControlsVisible(false);
+      }
+      state.pendingImportReset = true;
+      sendWs({ type: 'snapshot' });
+      const c = data.counts || {};
+      const fmtTag = data.format === 'allmind-session-archive' ? 'ALLMIND 归档' : '会话归档';
+      showToast(
+        `已导入${fmtTag}（${c.traces ?? 0} 事件 · ${c.entries ?? 0} 黑板 · ${c.docs ?? 0} 文档）`,
+        3200
+      );
+    } catch (err) {
+      state.pendingImportReset = false;
+      showToast(`导入失败：${err instanceof Error ? err.message : String(err)}`, 3800);
+    }
   });
 
   setupCameraControls();

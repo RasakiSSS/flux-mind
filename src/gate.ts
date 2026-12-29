@@ -1,4 +1,5 @@
 import type {
+  SurfaceGateSerializedState,
   SurfaceBlockedRecord,
   SurfaceDecision,
   SurfaceOutput,
@@ -112,6 +113,22 @@ export class SurfaceGate {
     this.debounceWindowMs = options.debounceWindowMs ?? 300;
     this.mergeSimilarityThreshold = options.mergeSimilarityThreshold ?? 0.55;
     this.getCurrentEpoch = options.getCurrentEpoch;
+  }
+
+  exportState(): SurfaceGateSerializedState {
+    return structuredClone({ seq: this.seq, passed: this.passedOutputs, blocked: this.blockedRecords });
+  }
+
+  importState(state: SurfaceGateSerializedState): void {
+    this.cancelAll();
+    this.recentWindow.length = this.passedOutputs.length = this.blockedRecords.length = 0;
+    this.seq = Math.max(0, state.seq ?? 0);
+    for (const output of structuredClone(state.passed)) {
+      this.passedOutputs.push(output);
+      this.seq = Math.max(this.seq, Number(/^(?:surf_|S)(\d+)$/.exec(output.id)?.[1] ?? 0));
+    }
+    if (!Number.isSafeInteger(this.seq) || this.seq >= Number.MAX_SAFE_INTEGER) throw new Error('Invalid surface sequence');
+    for (const record of structuredClone(state.blocked)) this.blockedRecords.push(record);
   }
 
   getPendingCount(): number { return this.pending.size; }

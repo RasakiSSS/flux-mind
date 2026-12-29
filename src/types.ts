@@ -326,6 +326,49 @@ export interface WorkspaceDocInfo {
   updatedBy?: string;
 }
 
+export interface SurfaceGateSerializedState {
+  seq: number;
+  passed: SurfaceOutput[];
+  blocked: SurfaceBlockedRecord[];
+}
+
+export interface SessionArchiveMeta {
+  id: string;
+  title: string;
+  mode?: 'mock' | 'live' | 'idle';
+  scenario?: 's1' | 's2';
+  timeScale?: number;
+  protocol?: LLMProtocol;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  workspaceRoot?: string;
+  gitBranch?: string;
+  depth?: DepthPreset;
+  createdAt: number;
+  updatedAt: number;
+  rootIntentId: string | null;
+  epoch: number;
+}
+
+export interface SessionArchiveData {
+  format: 'flux-mind-session-archive' | 'allmind-session-archive';
+  formatVersion: 1;
+  exportedAt: string;
+  session: SessionArchiveMeta;
+  energyLedger: EngineEnergyLedger;
+  blackboard: BlackboardSerializedState;
+  surfaces: SurfaceGateSerializedState;
+  disallowedSurfaces?: SurfaceBlockedRecord[];
+  traces: TraceEvent[];
+  workspaceDocs: WorkspaceDocInfo[];
+  counters?: {
+    thoughtSeq: number;
+    dispatchSeq: number;
+    assetSeq: number;
+    monotonicSeq: number;
+  };
+}
+
 export interface EngineSnapshot {
   workspaceDocs?: WorkspaceDocInfo[];
   timestamp: number;

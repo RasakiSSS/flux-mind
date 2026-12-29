@@ -9,6 +9,7 @@ import { Blackboard } from './blackboard.js';
 import { InMemoryWorkspace, ToolRegistry, createLiveDemoTools } from './tools.js';
 import { OpenAICompatProvider, OpenAIResponsesProvider, AnthropicMessagesProvider, GeminiProvider, createLLMProvider } from './llm.js';
 import { createFluxServer } from './server.js';
+import { createZipBuffer, readZipBuffer, encodeSessionArchiveZip, decodeSessionArchiveZip } from './session.js';
 import type { FiberStreamEvent, LLMStreamDelta, ContentPart, LLMInferInput, LLMInferOutput,
   LLMProvider, LLMToolCall, SpawnPriority, UserInputOptions, TraceEventType, WsServerMessage } from './types.js';
 
@@ -134,9 +135,15 @@ check('peer plan superseded', peersState.blackboard.activeEntries.filter(e => e.
 check('peer steering', peersState.blackboard.activeEntries.some(e => e.type === 'steering_summary' && e.createdBy === 'T2'));
 check('peer can surface', peersState.surfaces.passed.map(s => s.thoughtId).join() === 'T2,T3');
 check('no fake synthesis', !events(peers.engine, 'RESONANCE_FIRE').length);
-const observer = scenario(i => i.packet.parentId ? 'checkpoint' : [write('decision', 'evidence')], 100, { enableQuiescenceGuard: true });
-await observer.finish();
+const observer = scenario(i => i.packet.parentId ? [action('lookup', { key: 'blocked' }), surface('checkpoint')] :
+  [write('decision', 'evidence')], 10, { tools, enableQuiescenceGuard: true });
+const observed = await observer.finish();
+check('observer fired', events(observer.engine, 'RESONANCE_FIRE')[0]?.data?.ruleId === 'quiescence_synthesis');
 check('observer on silent evidence', observer.inputs.length === 2 && observer.inputs[1]?.packet.focusPrompt.includes('未完成'));
+check('observer system calls only', observer.inputs[1]?.tools.map(t => t.name).join() === 'write_board,surface,spawn');
+assert.deepEqual(observer.inputs[1]?.packet.constraints, { allowSurface: true, allowedTools: [] });
+check('observer lookup blocked', !events(observer.engine, 'TOOL_DISPATCH').length);
+check('observer checkpoint passed', observed.surfaces.passed[0]?.message === 'checkpoint');
 const scaled = scenario(i => i.packet.parentId ? [] : [spawn('core', 'high'), spawn('other', 'normal'), spawn('core', 'high')]);
 await scaled.finish();
 check('duplicate before division', events(scaled.engine, 'THOUGHT_DEDUP').length === 1);
@@ -229,6 +236,8 @@ const linear = scenario(i => [action('lookup', { key: i.packet.id })], 210, { to
 await linear.finish();
 check('20 sequential relays', events(linear.engine, 'TOOL_DONE').length === 20);
 check('linear conservation', linear.inputs.every((i, n) => i.packet.energy === 210 - n * 10));
+check('single default relay prefix', linear.inputs.length === 21 && linear.inputs.slice(1).every(i =>
+  i.packet.focusPrompt === 'Review the completed tools on the blackboard and continue: test'));
 const branching = scenario(({ packet }) => Array.from({ length: 5 }, (_, n) => spawn(packet.id + ' branch ' + n)), 210);
 await branching.finish();
 check('five-way extinction', branching.inputs.length === 6 && events(branching.engine, 'ENERGY_DROP').length === 25);
@@ -236,12 +245,35 @@ const unlimited = scenario(() => [spawn('repeat', 'low')], 1, { unlimitedEnergy:
 await unlimited.finish();
 check('unlimited SDK', unlimited.inputs.length === 5 && unlimited.inputs.every(i => i.packet.energy === 100));
 check('depth safety', events(unlimited.engine, 'ENERGY_DROP')[0]?.data?.reason === 'max_relay_depth');
-for (const call of [write('plan_anchor', 'plan'), surface('stage', 'milestone'), surface('chunk', 'stream_chunk')]) {
-  const orphan = scenario(i => i.packet.parentId ? 'done' : [call]);
+for (const kind of ['fact', 'hypothesis', 'decision', 'conclusion', 'steering_summary', 'plan_anchor', 'milestone', 'stream_chunk']) {
+  const call = kind === 'milestone' || kind === 'stream_chunk' ? surface('stage', kind) : write(kind, 'evidence');
+  const energy = kind === 'fact' ? 330 : 100;
+  const orphan = scenario(i => i.packet.parentId ? 'done' : [call], energy, { enableQuiescenceGuard: true });
   await orphan.finish();
-  check('one automatic continuation ' + call.name, orphan.inputs.length === 2 && orphan.inputs[1]?.packet.focusPrompt.startsWith('[自动续接]'));
-  check('automatic allocation ' + call.name, orphan.inputs[1]?.packet.energy === 90);
+  check('one automatic continuation ' + kind, orphan.inputs.length === 2 && orphan.inputs[1]?.packet.focusPrompt.startsWith('[自动续接]'));
+  check('automatic allocation ' + kind, orphan.inputs[1]?.packet.energy === energy - 10);
+  check('no synthesis for ' + kind, !events(orphan.engine, 'RESONANCE_FIRE').length);
 }
+
+const factWrites = (engine: FluxEngine) => events(engine, 'BOARD_WRITE').filter(e => e.data?.entryType === 'fact').length;
+const repeat = scenario(({ packet }) => packet.parentId === 'resonance:quiescence_synthesis' ? [surface('checkpoint')] :
+  [write('fact', packet.id)], 100, { tools, enableQuiescenceGuard: true });
+await repeat.finish();
+check('only one automatic continuation after repeated writes', repeat.inputs.length === 3 &&
+  repeat.inputs[1]?.packet.focusPrompt.startsWith('[自动续接]') && factWrites(repeat.engine) === 2);
+check('silent continuation falls back to synthesis', repeat.inputs[2]?.packet.parentId === 'resonance:quiescence_synthesis' &&
+  events(repeat.engine, 'RESONANCE_FIRE').length === 1);
+assert.deepEqual(repeat.inputs[2]?.packet.constraints, { allowSurface: true, allowedTools: [] });
+
+const tail = scenario(({ packet }) => !packet.parentId ? [spawn('answer'), spawn('record')] :
+  packet.focusPrompt === 'answer' ? [surface('done')] : [write('fact', 'late')], 100, { maxConcurrency: 1 });
+const tailState = await tail.finish();
+check('late fact cannot revive a finished epoch', tail.inputs.length === 3 && tail.inputs[2]?.packet.focusPrompt === 'record' &&
+  tailState.surfaces.passed[0]?.urgency === 'final' && factWrites(tail.engine) === 1);
+
+const silent = scenario(() => [write('fact', 'evidence')], { energy: 100, constraints: { allowSurface: false } });
+await silent.finish();
+check('no automatic continuation for restricted worker', silent.inputs.length === 1 && factWrites(silent.engine) === 1);
 
 let writes = 0;
 tools.register({ name: 'mutate', effect: 'write', description: '', parametersSchema: { properties: {} },
@@ -824,4 +856,140 @@ try {
 } finally {
   globalThis.fetch = realFetch;
 }
+{
+  const zip = createZipBuffer([{ name: '资料/说明.md', data: '中文正文' }, { name: 'empty', data: '' }]);
+  assert.equal(readZipBuffer(new Uint8Array(zip)).get('资料/说明.md')?.toString(), '中文正文');
+  assert.throws(() => readZipBuffer(zip, { maxEntries: 1 }), /limit/);
+  assert.throws(() => readZipBuffer(createZipBuffer([{ name: 'large', data: 'x'.repeat(65536) }]),
+    { maxTotalBytes: 1024 }), /limit/);
+  for (const name of ['../evil.txt', '/absolute', 'C:/path', 'a\\b', 'a\0b']) {
+    assert.throws(() => createZipBuffer([{ name, data: '' }]), /Unsafe/);
+  }
+  const unsafe = createZipBuffer([{ name: 'aa/evil.txt', data: '' }]);
+  unsafe.write('..', unsafe.lastIndexOf('aa/evil.txt'));
+  assert.throws(() => readZipBuffer(unsafe), /Unsafe/);
+  assert.throws(() => decodeSessionArchiveZip(Buffer.from('bad')), /Invalid ZIP/);
+  for (const data of ['{', '{}', '{"format":"flux-mind-session-archive","formatVersion":2}']) {
+    assert.throws(() => decodeSessionArchiveZip(createZipBuffer([{ name: 'manifest.json', data }])), /Invalid JSON|Unsupported/);
+  }
+  check('ZIP guards and UTF-8 paths', readZipBuffer(zip).size === 2);
+}
+
+{
+  const original = createLiveDemoTools();
+  const path = '笔记/结果.md';
+  const run = scenario(({ packet }) => packet.incomingRelay ? [surface('saved')] : [
+    write('fact', 'archive fact'), action('write_workspace_doc', { path, title: '结果', content: '# 正文\n' }),
+  ], 100, { tools: original.tools });
+  await run.finish();
+  const archive = run.engine.exportSession({ mode: 'mock' }, original.workspace.list());
+  const zip = encodeSessionArchiveZip(archive);
+  const files = readZipBuffer(zip);
+  for (const name of ['manifest.json', 'main.jsonl', 'blackboard.jsonl', 'traces.jsonl',
+    'nodes/01-T1.jsonl', 'nodes/02-T2.jsonl', 'workspace/' + path]) assert.ok(files.has(name), name);
+  assert.equal(files.get('workspace/' + path)?.toString(), '# 正文\n');
+  assert.equal(archive.session.title, 'test');
+  assert.ok(archive.blackboard.entries.some(e => e.content === 'archive fact'));
+  assert.equal(archive.surfaces.passed[0]?.message, 'saved');
+  const decoded = decodeSessionArchiveZip(zip);
+  const normalized = (value: unknown) => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(normalized(decoded), normalized(archive));
+  const restored = createLiveDemoTools();
+  restored.workspace.importDocs(decoded.workspaceDocs);
+  const engine = new FluxEngine({ tools: restored.tools, traceFilePath: null, quiet: true,
+    provider: { name: 'offline', async inferStep({ packet }) {
+      return { content: '', toolCalls: packet.incomingRelay ? [surface('continued')] : [action('read_workspace_doc', { path })] };
+    } },
+  });
+  engine.importSession({ ...decoded, counters: undefined });
+  assert.ok(engine.isQuiescent());
+  assert.deepEqual(normalized(engine.exportBlackboard()), normalized(archive.blackboard));
+  assert.deepEqual(normalized(engine.gate.exportState()), normalized(archive.surfaces));
+  assert.deepEqual(engine.getTraceEvents(), decoded.traces);
+  assert.deepEqual(normalized(restored.workspace.list()), normalized(archive.workspaceDocs));
+  assert.deepEqual(engine.getEnergyLedger(), archive.energyLedger);
+  assert.equal(engine.getStatus().totalToolsExecuted, 1);
+  engine.injectUserInput('continue');
+  await engine.waitForQuiescence(2000);
+  assert.deepEqual(events(engine, 'THOUGHT_START').map(e => e.thoughtId), ['T1', 'T2', 'T3', 'T4']);
+  assert.deepEqual(events(engine, 'TOOL_DISPATCH').map(e => e.data?.dispatchId), ['D1', 'D2']);
+  check('session resumes without ID reuse', engine.gate.getPassedOutputs().at(-1)?.message === 'continued');
+  engine.dispose();
+  run.engine.dispose();
+
+  const http = createFluxServer({ port: 0, quiet: true, traceFilePath: null });
+  try {
+    const url = 'http://127.0.0.1:' + await http.start() + '/api/session/';
+    const send = (mime: string, body: string | Uint8Array<ArrayBuffer>) =>
+      fetch(url + 'import', { method: 'POST', headers: { 'Content-Type': mime }, body });
+    const empty = await fetch(url + 'export');
+    assert.equal(empty.status, 400);
+    assert.deepEqual(await empty.json(), { error: 'No active session to export.' });
+    for (const reply of [
+      await send('application/json', JSON.stringify(archive)),
+      await send('application/json', JSON.stringify({ archive })),
+      await send('application/octet-stream', new Uint8Array(zip)),
+      await send('application/zip', new Uint8Array(zip)),
+    ]) {
+      assert.equal(reply.status, 200);
+      assert.deepEqual(await reply.json(), { ok: true, mode: 'mock', format: archive.format,
+        session: archive.session, counts: { entries: archive.blackboard.entries.length,
+          traces: archive.traces.length, surfaces: 1, docs: 1 } });
+    }
+    assert.equal((await send('application/zip', 'broken')).status, 400);
+    const exported = await fetch(url + 'export');
+    assert.equal(exported.status, 200);
+    assert.equal(exported.headers.get('content-type'), 'application/zip');
+    assert.match(exported.headers.get('content-disposition')!, /flux-mind-session-\d+\.zip/);
+    const roundTrip = decodeSessionArchiveZip(new Uint8Array(await exported.arrayBuffer()));
+    assert.deepEqual(roundTrip.workspaceDocs, decoded.workspaceDocs);
+    assert.deepEqual(roundTrip.traces, decoded.traces);
+    check('HTTP archive import and export', roundTrip.session.id === archive.session.id);
+  } finally {
+    await http.close();
+  }
+}
+
+{
+  const lines = (...records: object[]) => records.map(r => JSON.stringify(r)).join('\n');
+  const archive = decodeSessionArchiveZip(createZipBuffer([
+    { name: 'manifest.json', data: lines({ format: 'allmind-session-archive', formatVersion: 1,
+      session: { id: 'external', createdAt: 1, title: 'Imported' } }) },
+    { name: 'main.jsonl', data: lines({ type: 'user', text: 'hello', timestamp: 1 },
+      { type: 'user', epoch: 2, text: 'next', timestamp: 2 }, { type: 'surface', text: 'reply', timestamp: 5 }) },
+    { name: 'blackboard.jsonl', data: lines(
+      { type: 'board_entry', entry: { type: 'root_intent', id: 'bb_1', epoch: 1,
+        content: 'hello\n\n<referenced_file path="notes.txt">notes</referenced_file>' } },
+      { type: 'board_entry', entry: { type: 'fact', id: 'bb_8', epoch: 2, content: 'old' }, superseded: true }) },
+    { name: 'nodes/01-T1.jsonl', data: lines({ type: 'node_meta', id: 'T1', focusPrompt: 'hello', baseEpoch: 2 },
+      { type: 'step', timestamp: 3, provider: 'offline' },
+      { type: 'tool', toolName: 'lookup', dispatchId: 'D21', result: 'ok', timestamp: 4 }) },
+    { name: 'nodes/02-T2.jsonl', data: lines({ type: 'node_meta', id: 'T2', relayFromThoughtId: 'T1',
+      baseEpoch: 2, energy: 90, startedAt: 5 },
+      { type: 'surface', epoch: 2, message: 'reply', timestamp: 5 }) },
+  ]));
+  assert.deepEqual(archive.blackboard.supersededIds, ['bb_8']);
+  assert.deepEqual(archive.blackboard.entries.map(e => e.type), ['root_intent', 'fact', 'user_impulse']);
+  assert.equal(archive.blackboard.epoch, 2);
+  assert.equal(archive.blackboard.seq, 9);
+  assert.equal(archive.counters?.dispatchSeq, 21);
+  assert.equal(archive.surfaces.passed.length, 1);
+  assert.equal(archive.surfaces.passed[0]?.thoughtId, 'T2');
+  assert.equal(archive.surfaces.passed[0]?.epoch, 2);
+  for (const type of ['TOOL_DISPATCH', 'TOOL_DONE']) {
+    const data = archive.traces.find(e => e.type === type)?.data;
+    assert.equal(data?.relayThoughtId, 'T2');
+    assert.equal(data?.relayEnergy, 90);
+  }
+  assert.deepEqual(archive.surfaces.passed.map(s => s.message), ['reply']);
+  assert.deepEqual(archive.traces.map(e => e.type), ['BOARD_WRITE', 'EPOCH_BUMP', 'THOUGHT_SPAWN',
+    'THOUGHT_START', 'TOOL_DISPATCH', 'TOOL_DONE', 'THOUGHT_DIE',
+    'THOUGHT_SPAWN', 'THOUGHT_START', 'SURFACE_PASS', 'THOUGHT_DIE']);
+  const engine = new FluxEngine({ quiet: true, traceFilePath: null,
+    provider: { name: 'offline', async inferStep() { throw new Error('Unexpected inference'); } } });
+  engine.importSession(archive);
+  check('ALLMIND restores idle DAG', engine.isQuiescent() && engine.getStatus().rootIntentId === 'bb_1');
+  engine.dispose();
+}
+
 console.log(checks + ' offline checks passed');

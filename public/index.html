@@ -132,6 +132,12 @@
           <span class="ctrl-label">触发池</span>
           <span id="resonance-pool-text" class="mono-val">120</span>
         </div>
+
+        <div class="session-actions" role="group" aria-label="会话归档">
+          <button id="btn-export-session" class="hud-action-btn" type="button" disabled title="导出当前会话归档（.zip，含黑板、节点轨迹与工作区）">导出</button>
+          <button id="btn-import-session" class="hud-action-btn" type="button" title="导入会话归档（支持 flux-mind 与 ALLMIND .zip / .json）">导入</button>
+          <input id="session-file-input" type="file" accept=".zip,.json,application/zip,application/json" hidden />
+        </div>
       </div>
     </header>
 

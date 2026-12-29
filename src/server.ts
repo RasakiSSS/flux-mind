@@ -6,7 +6,9 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { DEPTH_BUDGETS, FluxEngine } from './engine.js';
 import { MockScenarioProvider, createLLMProvider, resolveLLMConfigFromEnv, parseReasoningEffort, installMockImpulses } from './llm.js';
 import { createProdSlowQueryResonanceRule } from './resonance.js';
-import { clampTimeScale, createDefaultTools, createLiveDemoTools, type InMemoryWorkspace, ToolRegistry } from './tools.js';
+import { clampTimeScale, createDefaultTools, createLiveDemoTools, InMemoryWorkspace, ToolRegistry } from './tools.js';
+import { decodeSessionArchiveZip, encodeSessionArchiveZip, validateSessionFormat } from './session.js';
+import type { SessionArchiveData, SessionArchiveMeta } from './types.js';
 import type {
   EngineSnapshot,
   LLMProvider,
@@ -213,6 +215,7 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
   let currentMode: 'mock' | 'live' | 'idle' = 'idle';
   let currentScenario: 's1' | 's2' = 's2';
   let currentTimeScale = 1;
+  let currentMeta: Partial<SessionArchiveMeta> = {};
   let lastSnapshotSentAt = 0;
   let pendingSnapshotTimer: NodeJS.Timeout | null = null;
 
@@ -245,7 +248,9 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
 
     if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
       res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Not Found', endpoints: ['/', '/health', '/api/config', '/ws'] }));
+      res.end(JSON.stringify({ error: 'Not Found', endpoints: [
+        '/', '/health', '/api/config', '/api/session/export', '/api/session/import', '/ws',
+      ] }));
       return;
     }
 
@@ -265,12 +270,70 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
     const reqUrl = new URL(rawUrl, `http://${req.headers.host ?? 'localhost'}`);
 
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
+      return;
+    }
+
+    const json = (status: number, body: unknown) => {
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(body));
+    };
+    if (req.method === 'GET' && reqUrl.pathname === '/api/session/export') {
+      if (!currentEngine) return json(400, { error: 'No active session to export.' });
+      try {
+        const archive = currentEngine.exportSession({
+          ...currentMeta, mode: currentMode, scenario: currentScenario, timeScale: currentTimeScale,
+        }, currentWorkspace?.list());
+        const zip = encodeSessionArchiveZip(archive);
+        res.writeHead(200, { 'Content-Type': 'application/zip',
+          'Content-Disposition': 'attachment; filename="flux-mind-session-' + Date.now() + '.zip"',
+          'Content-Length': zip.length });
+        res.end(zip);
+      } catch (error) {
+        json(500, { error: error instanceof Error ? error.message : 'Session export failed.' });
+      }
+      return;
+    }
+    if (req.method === 'POST' && reqUrl.pathname === '/api/session/import') {
+      const limit = 16 * 1024 * 1024;
+      const mime = req.headers['content-type']?.split(';')[0]?.trim().toLowerCase();
+      const tooLarge = () => json(413, { error: 'Archive exceeds 16 MiB.' });
+      if (Number(req.headers['content-length']) > limit) {
+        req.resume();
+        return tooLarge();
+      }
+      if (mime !== 'application/json' && mime !== 'application/zip' && mime !== 'application/octet-stream') {
+        req.resume();
+        return json(415, { error: 'Expected ZIP or JSON.' });
+      }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      req.on('data', (chunk: Buffer) => {
+        if (res.writableEnded) return;
+        size += chunk.length;
+        if (size > limit) return tooLarge();
+        chunks.push(chunk);
+      });
+      req.on('error', () => {
+        if (!res.writableEnded) json(400, { error: 'Incomplete request.' });
+      });
+      req.on('end', () => {
+        if (res.writableEnded) return;
+        try {
+          const body = Buffer.concat(chunks);
+          const payload = mime === 'application/json' ? JSON.parse(body.toString()) : decodeSessionArchiveZip(body);
+          const archive = payload?.archive ?? payload;
+          validateSessionFormat(archive);
+          json(200, importArchive(archive));
+        } catch (error) {
+          json(400, { error: error instanceof Error ? error.message : 'Session import failed.' });
+        }
+      });
       return;
     }
 
@@ -351,7 +414,8 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
 
   const buildSnapshot = (): EngineSnapshot => {
     if (!currentEngine) return createIdleSnapshot();
-    const snapshot = currentEngine.getSnapshot(currentMode, 120, { scenario: currentScenario, timeScale: currentTimeScale });
+    const recentTraceLimit = Math.min(2000, Math.max(400, currentEngine.getTraceEvents().length));
+    const snapshot = currentEngine.getSnapshot(currentMode, recentTraceLimit, { scenario: currentScenario, timeScale: currentTimeScale });
     return { ...snapshot, workspaceDocs: currentWorkspace?.list() ?? snapshot.workspaceDocs ?? [] };
   };
 
@@ -392,6 +456,42 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
     const { protocol = resolveLLMConfigFromEnv().protocol, model, reasoningEffort, stream } = params;
     if (!hasLiveApiKey(protocol)) throw new Error('Missing API key for ' + protocol);
     return createLLMProvider({ protocol, model, reasoningEffort, stream });
+  };
+
+  const importArchive = (archive: SessionArchiveData) => {
+    const { session, workspaceDocs, energyLedger } = archive;
+    if (!session || typeof session.id !== 'string' || !Array.isArray(archive.traces) ||
+        !Array.isArray(archive.surfaces?.passed) || !Array.isArray(archive.surfaces?.blocked) ||
+        ![energyLedger?.totalEnergyInjected, energyLedger?.resonanceEnergyPool, energyLedger?.resonanceEnergyUsed]
+          .every(value => Number.isFinite(value) && value >= 0)) {
+      throw new Error('Invalid session archive data.');
+    }
+    const protocol = session.protocol ?? resolveLLMConfigFromEnv().protocol;
+    const mode = session.mode === 'live' && protocols.includes(protocol) && hasLiveApiKey(protocol) ? 'live' : 'mock';
+    const scenario = session.scenario === 's1' ? 's1' : 's2';
+    const timeScale = mode === 'live' ? 1 : clampTimeScale(session.timeScale);
+    const workspace = new InMemoryWorkspace();
+    workspace.importDocs(workspaceDocs ?? []);
+    const provider = createProvider({ mode, scenario, timeScale, protocol, model: session.model,
+      reasoningEffort: session.reasoningEffort, prompt: session.title, initialEnergy: 0,
+      unlimitedEnergy: energyLedger.unlimitedEnergy });
+    const tools = mode === 'live' ? options.tools ?? createLiveDemoTools({ workspace }).tools : createDefaultTools({ timeScale });
+    const engine = new FluxEngine({ provider, tools, traceFilePath, quiet,
+      unlimitedEnergy: energyLedger.unlimitedEnergy, maxSessionEnergy: options.maxSessionEnergy,
+      enableQuiescenceGuard: mode === 'live', autoReplenishOnIdle: mode === 'live' && options.maxSessionEnergy == null });
+    try {
+      engine.importSession(archive);
+    } catch (error) {
+      engine.dispose();
+      throw error;
+    }
+    currentScenario = scenario;
+    currentTimeScale = timeScale;
+    bindEngine(engine, true, mode, workspace);
+    return { ok: true, format: archive.format, session, mode, counts: {
+      traces: archive.traces.length, entries: archive.blackboard.entries.length,
+      surfaces: archive.surfaces.passed.length, docs: workspace.list().length,
+    } };
   };
 
   const createDefaultEngine = (params: CreateEngineParams) => {
@@ -443,6 +543,7 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
     currentWorkspace = workspace;
     currentEngineOwned = owned;
     currentMode = mode;
+    currentMeta = {};
     lastSnapshotSentAt = 0;
 
     const unsubTrace = engine.onTrace((event) => {
@@ -529,6 +630,7 @@ export function createFluxServer(options: FluxServerOptions = {}): FluxServerHan
         currentScenario = scenario;
         currentTimeScale = timeScale;
         bindEngine(engine, true, mode, workspace);
+        currentMeta = { protocol: params.protocol, model: params.model, reasoningEffort: params.reasoningEffort };
         if (!engine.getStatus().rootIntentId) engine.startIntent(prompt, parts.length ? { energy: initialEnergy, parts } : initialEnergy);
         scheduleSnapshotBroadcast(true);
       } catch (err) {
