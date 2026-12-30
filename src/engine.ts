@@ -1507,7 +1507,11 @@ export class FluxEngine {
     for (const part of parts ?? []) {
       if (part.type === 'text') { if (part.text) textParts.push(part.text); continue; }
       mediaParts.push(structuredClone(part));
-      const asset = part.type === 'asset_ref' ? part.asset : {
+      const asset = part.type === 'asset_ref' ? part.asset : part.type === 'input_file' ? {
+        id: 'asset_' + (++this.assetSeq), kind: 'file' as const,
+        mimeType: part.input_file.mimeType, label: part.label ?? part.input_file.filename,
+        byteLength: part.input_file.data.length,
+      } : {
         id: 'asset_' + (++this.assetSeq), kind: part.type === 'input_audio' ? 'audio' as const : 'image' as const,
         ...(part.type === 'image_url' && part.mimeType ? { mimeType: part.mimeType } : {}),
         ...(part.label ? { label: part.label } : {}),

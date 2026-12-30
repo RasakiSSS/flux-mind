@@ -29,25 +29,25 @@ function normalizeTags(tags?: string[]): string[] {
 
 export function sanitizeAssets(assets?: AssetRef[]): AssetRef[] | undefined {
   if (!Array.isArray(assets)) return undefined;
-  const result: AssetRef[] = [];
+  const result = new Map<string, AssetRef>();
   for (const raw of assets) {
     if (!raw || typeof raw !== 'object') continue;
     const id = typeof raw.id === 'string' ? raw.id.trim() : '';
     const kind = raw.kind;
     if (!id || (kind !== 'image' && kind !== 'audio' && kind !== 'file')) continue;
-    const asset: AssetRef = { id, kind: kind as AssetKind };
-    if (typeof raw.mimeType === 'string' && raw.mimeType.trim()) asset.mimeType = raw.mimeType.trim();
-    if (typeof raw.label === 'string' && raw.label.trim()) asset.label = raw.label.trim();
+    const asset: AssetRef = result.get(id) ?? { id, kind: kind as AssetKind };
+    if (typeof raw.mimeType === 'string' && raw.mimeType.trim()) asset.mimeType ??= raw.mimeType.trim();
+    if (typeof raw.label === 'string' && raw.label.trim()) asset.label ??= raw.label.trim();
     if (typeof raw.byteLength === 'number' && Number.isFinite(raw.byteLength) && raw.byteLength >= 0) {
-      asset.byteLength = Math.floor(raw.byteLength);
+      asset.byteLength ??= Math.floor(raw.byteLength);
     }
     if (typeof raw.url === 'string' && raw.url) {
       if (raw.url.startsWith('data:') || raw.url.length > 512) asset.byteLength ??= raw.url.length;
-      else asset.url = raw.url;
+      else asset.url ??= raw.url;
     }
-    result.push(asset);
+    result.set(id, asset);
   }
-  return result.length ? result : undefined;
+  return result.size ? [...result.values()] : undefined;
 }
 
 function normalizeSupersedes(supersedes?: string | string[]): string[] | undefined {

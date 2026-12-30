@@ -31,6 +31,7 @@ export type ContentPart =
   | { type: 'text'; text: string }
   | { type: 'image_url'; image_url: { url: string; detail?: 'auto' | 'low' | 'high' }; label?: string; mimeType?: string }
   | { type: 'input_audio'; input_audio: { data: string; format: 'wav' | 'mp3' }; label?: string }
+  | { type: 'input_file'; input_file: { data: string; mimeType: string; filename?: string }; label?: string }
   | { type: 'asset_ref'; asset: AssetRef };
 
 export interface ToolExecutionResult {

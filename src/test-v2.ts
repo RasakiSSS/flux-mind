@@ -49,6 +49,23 @@ function scenario(script: Script, energy: number | UserInputOptions = 100, optio
   } };
 }
 const imagePart: ContentPart = { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA', detail: 'low' } };
+const pdfPart: ContentPart = { type: 'input_file', input_file: {
+  data: 'JVBE\nRg==', mimeType: 'application/pdf', filename: 'report.pdf',
+} };
+const pdfRef: ContentPart = { type: 'asset_ref', asset: {
+  id: 'pdf', kind: 'file', mimeType: 'application/pdf', label: 'later', byteLength: 4, url: 'https://example.org/report.pdf',
+} };
+const files = scenario(() => 'done', {
+  assets: [{ id: ' pdf ', kind: 'file', label: 'first', byteLength: 0 }, { id: 'other', kind: 'image' }],
+  parts: [pdfRef, pdfPart],
+});
+const fileRoot = (await files.finish()).blackboard.activeEntries.find(e => e.type === 'root_intent');
+assert.deepEqual(fileRoot?.assets, [
+  { ...pdfRef.asset, label: 'first', byteLength: 0 },
+  { id: 'other', kind: 'image' },
+  { id: 'asset_1', kind: 'file', mimeType: 'application/pdf', label: 'report.pdf', byteLength: pdfPart.input_file.data.length },
+], 'startIntent merges duplicate references in order and records native file metadata');
+
 function envelope(input: LLMInferInput) {
   const content = input.messages[0]!.content;
   return JSON.parse(typeof content === 'string' ? content : content[0]?.type === 'text' ? content[0].text : '');
@@ -785,6 +802,35 @@ try {
     follow.url === '/models/gemini-3-pro:generateContent' && follow.body.generationConfig.thinkingConfig.thinkingLevel === 'HIGH' &&
     follow.body.contents.length === 3 && follow.body.contents[2].parts[1].functionResponse.name === 'lookup_extra' &&
     follow.body.contents[2].parts[2].inlineData.data === 'AAAA' && g3.content === 'next');
+
+  const fileOptions = { ...options, stream: false, resolveAsset: (): ContentPart => ({
+    type: 'input_file', input_file: { mimeType: 'application/pdf', data: ' data:application/pdf;base64,QU JD\n' },
+  }) };
+  const fileInput: LLMInferInput = { ...sample, messages: [{ role: 'user', content: [pdfPart, pdfRef] }] };
+  const direct = { filename: 'report.pdf', file_data: 'data:application/pdf;base64,JVBERg==' };
+  const resolved = { file_data: 'data:application/pdf;base64,QUJD' };
+  reply = jsonReply({ choices: [{ message: { content: 'ok' } }] });
+  await new OpenAICompatProvider(fileOptions).inferStep(fileInput);
+  assert.deepEqual(lastRequest().body.messages.at(-1).content, [
+    { type: 'file', file: direct }, { type: 'file', file: resolved },
+  ]);
+  reply = jsonReply({ output: [], output_text: 'ok' });
+  await new OpenAIResponsesProvider(fileOptions).inferStep(fileInput);
+  assert.deepEqual(lastRequest().body.input[0].content, [
+    { type: 'input_file', ...direct }, { type: 'input_file', ...resolved },
+  ]);
+  reply = jsonReply({ content: [{ type: 'text', text: 'ok' }] });
+  await new AnthropicMessagesProvider(fileOptions).inferStep(fileInput);
+  assert.deepEqual(lastRequest().body.messages[0].content, [
+    { type: 'document', title: 'report.pdf', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERg==' } },
+    { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'QUJD' } },
+  ]);
+  reply = jsonReply({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] });
+  await new GeminiProvider(fileOptions).inferStep(fileInput);
+  assert.deepEqual(lastRequest().body.contents[0].parts, [
+    { inlineData: { mimeType: 'application/pdf', data: 'JVBERg==' } },
+    { inlineData: { mimeType: 'application/pdf', data: 'QUJD' } },
+  ]);
 
   const offBodies: Record<string, any>[] = [];
   const cappedInput = { ...sample, maxTokens: 321 };

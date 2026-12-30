@@ -176,6 +176,16 @@ async function* parseSseEvents(body: ReadableStream<Uint8Array>, signal: AbortSi
 
 // Provider JSON is decoded at the protocol boundary. Only normalized outputs enter the engine.
 type Wire = Record<string, any>;
+
+function fileBase64(data: string): string {
+  return data.trim().replace(/^data:[^,]*;base64,/i, '').replace(/\s+/g, '');
+}
+
+function openAIFile({ data, mimeType, filename }: Extract<ContentPart, { type: 'input_file' }>['input_file']) {
+  const trimmed = data.trim();
+  const file_data = /^data:/i.test(trimmed) ? trimmed.replace(/\s+/g, '') : 'data:' + mimeType + ';base64,' + fileBase64(trimmed);
+  return { ...(filename ? { filename } : {}), file_data };
+}
 type Emit = NonNullable<LLMInferInput['onDelta']>;
 interface Decoder {
   consume(value: Wire, streaming: boolean): void;
@@ -441,6 +451,7 @@ export class OpenAICompatProvider extends HttpProvider {
       });
       else if (Array.isArray(m.content)) messages.push({ role: m.role, content: (await this.hydrate(m.content)).map(p =>
         p.type === 'image_url' ? { type: p.type, image_url: p.image_url } :
+        p.type === 'input_file' ? { type: 'file', file: openAIFile(p.input_file) } :
         p.type === 'input_audio' ? { type: p.type, input_audio: p.input_audio } : p) });
       else messages.push(m);
     }
@@ -497,6 +508,7 @@ export class OpenAIResponsesProvider extends HttpProvider {
       if (m.role === 'user') {
         const content = (await this.hydrate(m.content)).map(p => {
           if (p.type === 'text') return { type: 'input_text', text: p.text };
+          if (p.type === 'input_file') return { type: p.type, ...openAIFile(p.input_file) };
           if (p.type === 'image_url') return { type: 'input_image', image_url: p.image_url.url, detail: p.image_url.detail };
           return { type: 'input_audio', input_audio: p.input_audio };
         });
@@ -599,6 +611,11 @@ export class AnthropicMessagesProvider extends HttpProvider {
         for (const t of m.toolCalls ?? []) blocks.push({ type: 'tool_use', id: t.id, name: t.name, input: t.args });
       } else for (const p of await this.hydrate(m.content)) {
         if (p.type === 'text') blocks.push(p);
+        else if (p.type === 'input_file') {
+          const { data, mimeType, filename } = p.input_file;
+          blocks.push({ type: 'document', source: { type: 'base64', media_type: mimeType, data: fileBase64(data) },
+            ...(filename ? { title: filename } : {}) });
+        }
         else if (p.type === 'input_audio') blocks.push({ type: 'text', text: '[Audio attachment (' + p.input_audio.format + ')]' });
         else {
           const url = p.image_url.url;
@@ -698,6 +715,9 @@ export class GeminiProvider extends HttpProvider {
       } else if (m.role === 'tool') parts.push({ functionResponse: { name: m.name, response: { result: m.content } } });
       else for (const p of await this.hydrate(m.content)) {
         if (p.type === 'text') parts.push({ text: p.text });
+        else if (p.type === 'input_file') parts.push({ inlineData: {
+          mimeType: p.input_file.mimeType, data: fileBase64(p.input_file.data),
+        } });
         else if (p.type === 'input_audio') parts.push({ inlineData: {
           mimeType: p.input_audio.format === 'mp3' ? 'audio/mp3' : 'audio/wav', data: p.input_audio.data,
         } });

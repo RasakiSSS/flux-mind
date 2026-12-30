@@ -121,6 +121,12 @@ function sanitizeContentParts(value: unknown): ContentPart[] {
       const audio = part.input_audio as Record<string, unknown>;
       if (typeof audio.data !== 'string' || (audio.format !== 'wav' && audio.format !== 'mp3')) continue;
       parts.push({ type: 'input_audio', input_audio: { data: audio.data, format: audio.format }, ...(typeof part.label === 'string' ? { label: part.label } : {}) });
+    } else if (part.type === 'input_file' && part.input_file && typeof part.input_file === 'object') {
+      const file = part.input_file as Record<string, unknown>;
+      if (typeof file.data !== 'string' || !file.data.trim() || typeof file.mimeType !== 'string' || !file.mimeType.trim()) continue;
+      parts.push({ type: 'input_file', input_file: { data: file.data, mimeType: file.mimeType.trim(),
+        ...(typeof file.filename === 'string' ? { filename: file.filename } : {}) },
+        ...(typeof part.label === 'string' ? { label: part.label } : {}) });
     } else if (part.type === 'asset_ref' && part.asset && typeof part.asset === 'object') {
       const asset = part.asset as Record<string, unknown>;
       if (typeof asset.id !== 'string' || !asset.id.trim() || !['image', 'audio', 'file'].includes(String(asset.kind))) continue;
